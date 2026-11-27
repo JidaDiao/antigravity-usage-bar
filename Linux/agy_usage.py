@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, ROUND_HALF_UP
 import fcntl
 import http.client
@@ -22,7 +23,7 @@ import sys
 import tempfile
 from threading import Event, Thread
 from time import monotonic
-from unicodedata import combining, east_asian_width
+from unicodedata import category as unicode_category, combining, east_asian_width
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -51,8 +52,11 @@ ACCOUNT_LIMIT = 1024 * 1024
 INTERVAL = 5
 MAX_SNAPSHOT_AGE = 3 * INTERVAL
 SNAPSHOT_VERSION = 4
-ACCOUNT_INTERVAL = 60
+ACCOUNT_INTERVAL = 30
 MAX_STORED_STEPS = 200
+HEARTBEAT_FILE = "heartbeat.json"
+SKIPPED_CLI_DIRS = frozenset({".git", "node_modules"})
+EPOCH = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
 CORE_REPORT_FIELDS = ("overall", "models", "sources", "file_count", "read_failures")
 REPORT_FIELDS = ("overall", "models", "sources", "tasks", "file_count", "read_failures")
 
@@ -104,38 +108,39 @@ def _format_decimal_compact(magnitude, fixed_scale=None):
             tier_index += 1
             continue
 
-        integer_part = int(rounded)
         if rounded >= Decimal(1000):
             text = f"{rounded:,.{scale}f}"
         else:
             text = f"{rounded:.{scale}f}"
         if "." in text:
             text = text.rstrip("0").rstrip(".")
-        return f"{text}{suffix}" if integer_part >= 0 else text
+        return f"{text}{suffix}"
+
+
+def _format_compact_number(value, fixed_scale=None):
+    if isinstance(value, float) and not math.isfinite(value):
+        return "0"
+    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not decimal_value.is_finite():
+        return "0"
+    negative = decimal_value < 0
+    magnitude = -decimal_value if negative else decimal_value
+    sign = "-" if negative else ""
+    if magnitude < Decimal(1000):
+        rounded_int = int(magnitude.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        if rounded_int < 1000:
+            return sign + str(rounded_int)
+        # Values like 999.6 round up to 1,000 and should promote cleanly to 1K.
+        return sign + _format_decimal_compact(Decimal(rounded_int), fixed_scale=fixed_scale)
+    return sign + _format_decimal_compact(magnitude, fixed_scale=fixed_scale)
 
 
 def compact_tokens(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return "0"
-    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
-    negative = decimal_value < 0
-    magnitude = -decimal_value if negative else decimal_value
-    sign = "-" if negative else ""
-    if magnitude < Decimal(1000):
-        return sign + exact_tokens(magnitude)
-    return sign + _format_decimal_compact(magnitude)
+    return _format_compact_number(value, fixed_scale=None)
 
 
 def compact_axis(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return "0"
-    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
-    negative = decimal_value < 0
-    magnitude = -decimal_value if negative else decimal_value
-    sign = "-" if negative else ""
-    if magnitude < Decimal(1000):
-        return sign + str(int(magnitude.quantize(Decimal(1), rounding=ROUND_HALF_UP)))
-    return sign + _format_decimal_compact(magnitude, fixed_scale=1)
+    return _format_compact_number(value, fixed_scale=1)
 
 
 def format_tokens(value, compact=True):
@@ -153,6 +158,13 @@ def _parse_timestamp(raw_time):
 
 
 def parse_line(line, session_id=""):
+    # Skip full JSON decoding for large non-usage entries such as TOOL_RESULT or THOUGHT.
+    if isinstance(line, (bytes, bytearray)):
+        if b"PLANNER_RESPONSE" not in line and b"USER_INPUT" not in line:
+            return None
+    elif isinstance(line, str):
+        if "PLANNER_RESPONSE" not in line and "USER_INPUT" not in line:
+            return None
     try:
         record = json.loads(line, parse_float=Decimal)
         if not isinstance(record, dict):
@@ -255,7 +267,11 @@ class SessionMetadataReader:
         merged = {}
         for source, path in self.databases:
             wal_path = Path(str(path) + "-wal")
-            current_stamp = (regular_stamp(path), regular_stamp(wal_path))
+            shm_path = Path(str(path) + "-shm")
+            if is_directory(path.parent):
+                current_stamp = (regular_stamp(path), regular_stamp(wal_path), regular_stamp(shm_path))
+            else:
+                current_stamp = (None, None, None)
             previous = self.cache.get(source)
             if previous is not None and previous[0] == current_stamp:
                 for session_id, item in previous[1].items():
@@ -265,13 +281,17 @@ class SessionMetadataReader:
             if current_stamp[0] is not None:
                 loaded = self._read_database(path)
                 if loaded is None:
-                    loaded = previous[1] if previous is not None else {}
+                    # Keep the previous stamp so transient locks or checkpoints retry on the next poll.
+                    if previous is not None:
+                        for session_id, item in previous[1].items():
+                            merged[(source, session_id)] = item
+                    continue
             else:
                 loaded = {}
 
-            if previous is None or previous[1] != loaded:
-                if loaded or (previous is not None and previous[1]):
-                    changed = True
+            previous_data = previous[1] if previous is not None else {}
+            if previous_data != loaded:
+                changed = True
             self.cache[source] = (current_stamp, loaded)
             for session_id, item in loaded.items():
                 merged[(source, session_id)] = item
@@ -279,6 +299,8 @@ class SessionMetadataReader:
 
     @staticmethod
     def _read_database(path):
+        if regular_stamp(path) is None:
+            return None
         uri = f"file:{quote(str(path), safe='/')}?mode=ro"
         connection = None
         try:
@@ -383,13 +405,21 @@ def _highest_active_ancestor(key, active_sessions, session_metadata):
     return found
 
 
+def _timestamp_us(dt):
+    return int((dt.astimezone(dt_timezone.utc) - EPOCH) // timedelta(microseconds=1))
+
+
 def _sort_steps(entries):
     ordered = sorted(
         entries,
-        key=lambda item: (item[1]["time"], item[1]["step_index"] if item[1]["step_index"] is not None else -1, item[0]),
+        key=lambda item: (
+            _timestamp_us(item[1]),
+            item[2]["step_index"] if item[2]["step_index"] is not None else -1,
+            item[0],
+        ),
         reverse=True,
     )
-    return [step for _, step in ordered[:MAX_STORED_STEPS]], len(ordered)
+    return [step for _, _, step in ordered[:MAX_STORED_STEPS]], len(ordered)
 
 
 def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None):
@@ -429,7 +459,7 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
             if start is not None and not start <= user_input.time < end:
                 continue
             overall.user_prompts += 1
-            session_prompts[(source, session_id)] += 1
+            session_prompts[(source, user_input.session_id or session_id)] += 1
 
         for response in responses:
             if start is not None and not start <= response.time < end:
@@ -454,7 +484,7 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
             if response.time > acc["last_activity_at"]:
                 acc["last_activity_at"] = response.time
             input_tokens, output_tokens, cache_read_tokens = response.tokens
-            acc["steps"].append((sequence, {
+            acc["steps"].append((sequence, response.time, {
                 "time": response.time.isoformat(),
                 "step_index": response.step_index,
                 "model": response.model,
@@ -509,7 +539,7 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
         last_activity_at = root["last_activity_at"]
         root_steps, root_step_count = _sort_steps(root["steps"])
 
-        subagents = []
+        subagent_entries = []
         for child_key in children_by_root.get(root_key, ()):
             child_source, child_id = child_key
             child = sessions[child_key]
@@ -524,20 +554,27 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
                 or (child_meta.title if child_meta else None)
                 or short_session_label(child_id)
             )
-            subagents.append({
-                "id": f"{SOURCES[child_source]}:{child_id}",
-                "source": SOURCES[child_source],
-                "session_id": child_id,
-                "display_name": display_name,
-                "title": child_meta.title if child_meta else None,
-                "agent_name": child_meta.agent_name if child_meta else None,
-                **child["subtotal"].fields(),
-                "last_activity_at": child["last_activity_at"].isoformat(),
-                "step_count": child_step_count,
-                "steps": child_steps,
-            })
+            subagent_id = f"{SOURCES[child_source]}:{child_id}"
+            subagent_entries.append((
+                -_timestamp_us(child["last_activity_at"]),
+                -child["subtotal"].total_tokens,
+                subagent_id,
+                {
+                    "id": subagent_id,
+                    "source": SOURCES[child_source],
+                    "session_id": child_id,
+                    "display_name": display_name,
+                    "title": child_meta.title if child_meta else None,
+                    "agent_name": child_meta.agent_name if child_meta else None,
+                    **child["subtotal"].fields(),
+                    "last_activity_at": child["last_activity_at"].isoformat(),
+                    "step_count": child_step_count,
+                    "steps": child_steps,
+                },
+            ))
 
-        subagents.sort(key=lambda item: (item["last_activity_at"], item["total_tokens"]), reverse=True)
+        subagent_entries.sort(key=lambda item: item[:3])
+        subagents = [item[3] for item in subagent_entries]
 
         parent_title = None
         if meta is not None and meta.parent_session_id:
@@ -551,29 +588,36 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
         else:
             display_title = short_session_label(session_id)
 
-        tasks.append({
-            "id": f"{SOURCES[source]}:{session_id}",
-            "name": display_title,
-            "source": SOURCES[source],
-            "session_id": session_id,
-            "agent_name": standalone_agent,
-            "parent_title": parent_title,
-            **total_subtotal.fields(),
-            "direct_responses": root["subtotal"].responses,
-            "last_activity_at": last_activity_at.isoformat(),
-            "step_count": root_step_count,
-            "steps": root_steps,
-            "subagents": subagents,
-            "trend": combined_trend,
-        })
+        task_id = f"{SOURCES[source]}:{session_id}"
+        tasks.append((
+            -_timestamp_us(last_activity_at),
+            -total_subtotal.total_tokens,
+            task_id,
+            {
+                "id": task_id,
+                "name": display_title,
+                "source": SOURCES[source],
+                "session_id": session_id,
+                "agent_name": standalone_agent,
+                "parent_title": parent_title,
+                **total_subtotal.fields(),
+                "direct_responses": root["subtotal"].responses,
+                "last_activity_at": last_activity_at.isoformat(),
+                "step_count": root_step_count,
+                "steps": root_steps,
+                "subagents": subagents,
+                "trend": combined_trend,
+            },
+        ))
 
-    tasks.sort(key=lambda item: (item["last_activity_at"], item["total_tokens"]), reverse=True)
+    tasks.sort(key=lambda item: item[:3])
+    ordered_tasks = [item[3] for item in tasks]
 
     return {
         "overall": overall.fields(),
         "models": groups(models, model_trends),
         "sources": groups(sources, source_trends),
-        "tasks": tasks,
+        "tasks": ordered_tasks,
         "file_count": file_count,
         "read_failures": read_failures,
         "trend": {"start": trend_start.isoformat(), **overall_trend},
@@ -588,6 +632,7 @@ class Scanner:
         self.previous_day = None
         self.previous_failures = None
         self.reports = None
+        self.last_changed = True
 
     def _cli_session_id(self, cli_root, path):
         try:
@@ -623,7 +668,8 @@ class Scanner:
 
         try:
             if is_directory(cli_root):
-                for directory, _, filenames in os.walk(cli_root, onerror=cli_error):
+                for directory, dirnames, filenames in os.walk(cli_root, onerror=cli_error):
+                    dirnames[:] = [name for name in dirnames if name not in SKIPPED_CLI_DIRS]
                     if TRANSCRIPT in filenames:
                         path = Path(directory) / TRANSCRIPT
                         yield path, "cli", self._cli_session_id(cli_root, path)
@@ -654,7 +700,9 @@ class Scanner:
         changed = changed or self.cache.keys() != next_cache.keys()
         self.cache = next_cache
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if changed or today != self.previous_day or failures != self.previous_failures or self.reports is None:
+        rebuilt = changed or today != self.previous_day or failures != self.previous_failures or self.reports is None
+        self.last_changed = rebuilt
+        if rebuilt:
             self.previous_day = today
             self.previous_failures = failures
             by_source = {
@@ -699,15 +747,36 @@ def runtime_directory(create=False):
     return path
 
 
-def write_snapshot(directory, snapshot):
+def _write_json_atomic(directory, filename, payload):
     with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as scratch:
         temporary = Path(scratch.name)
         try:
-            json.dump(snapshot, scratch, ensure_ascii=True)
+            json.dump(payload, scratch, ensure_ascii=False)
             scratch.close()
-            temporary.replace(directory / "usage.json")
+            temporary.replace(directory / filename)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def write_snapshot(directory, snapshot):
+    _write_json_atomic(directory, "usage.json", snapshot)
+    (directory / HEARTBEAT_FILE).unlink(missing_ok=True)
+
+
+def write_heartbeat(directory, root, now):
+    _write_json_atomic(directory, HEARTBEAT_FILE, {
+        "version": SNAPSHOT_VERSION,
+        "gemini_root": str(root),
+        "generated_at": now.isoformat(),
+    })
+
+
+def _read_regular_json(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        return json.load(stream)
 
 
 def load_snapshot(root, now):
@@ -715,16 +784,27 @@ def load_snapshot(root, now):
         directory = runtime_directory()
         if directory is None:
             return None
-        descriptor = os.open(directory / "usage.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, encoding="utf-8") as stream:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                return None
-            snapshot = json.load(stream)
+        snapshot = _read_regular_json(directory / "usage.json")
+        if not isinstance(snapshot, dict):
+            return None
         generated = datetime.fromisoformat(snapshot["generated_at"])
         if (snapshot["version"] not in (1, 2, 3, SNAPSHOT_VERSION) or snapshot["gemini_root"] != str(root)
                 or not isinstance(snapshot.get("reports"), dict)
-                or generated.date() != now.date()
-                or not 0 <= (now - generated).total_seconds() <= MAX_SNAPSHOT_AGE):
+                or generated.date() != now.date()):
+            return None
+        effective_generated = generated
+        try:
+            heartbeat = _read_regular_json(directory / HEARTBEAT_FILE)
+            if (isinstance(heartbeat, dict)
+                    and heartbeat.get("version") == snapshot["version"]
+                    and heartbeat.get("gemini_root") == str(root)):
+                hb_generated = datetime.fromisoformat(heartbeat["generated_at"])
+                if hb_generated.date() == now.date() and hb_generated > effective_generated:
+                    effective_generated = hb_generated
+                    snapshot["generated_at"] = heartbeat["generated_at"]
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            pass
+        if not 0 <= (now - effective_generated).total_seconds() <= MAX_SNAPSHOT_AGE:
             return None
         return snapshot
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -759,12 +839,24 @@ def serve(root, timezone):
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         signal.signal(signal.SIGINT, lambda *_: stopped.set())
         scanner = Scanner(root)
+        snapshot_written = False
         try:
             while not stopped.is_set():
-                write_snapshot(directory, scanner.scan(datetime.now(timezone)))
+                try:
+                    now = datetime.now(timezone)
+                    snapshot = scanner.scan(now)
+                    if not snapshot_written or scanner.last_changed or not (directory / "usage.json").exists():
+                        write_snapshot(directory, snapshot)
+                        snapshot_written = True
+                    else:
+                        # Avoid re-serializing multi-megabyte snapshots when nothing changed.
+                        write_heartbeat(directory, root, now)
+                except OSError as error:
+                    print(f"agy-usage serve: {error}", file=sys.stderr)
                 stopped.wait(INTERVAL)
         finally:
             (directory / "usage.json").unlink(missing_ok=True)
+            (directory / HEARTBEAT_FILE).unlink(missing_ok=True)
 
 
 def daemon_endpoint(path):
@@ -774,7 +866,10 @@ def daemon_endpoint(path):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o022 or info.st_size > 65536):
             return None
-        endpoint = json.loads(stream.read(65537))
+        raw = stream.read(65537)
+        if len(raw) > 65536:
+            return None
+        endpoint = json.loads(raw)
     pid, port, csrf = endpoint["pid"], endpoint["httpPort"], endpoint["csrfToken"]
     if (type(pid) is not int or pid <= 1 or type(port) is not int or not 1 <= port <= 65535
             or not isinstance(csrf, str) or not csrf or not csrf.isascii() or not csrf.isprintable()):
@@ -784,48 +879,78 @@ def daemon_endpoint(path):
     return port, csrf
 
 
+def _query_account_endpoint(path):
+    try:
+        endpoint = daemon_endpoint(path)
+        if endpoint is None:
+            return None
+        port, csrf = endpoint
+        # Direct loopback connection. The daemon's request token stays inside this process.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            conn.request("POST", ACCOUNT_PATH, body=b"{}", headers={
+                "Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                "x-codeium-csrf-token": csrf,
+            })
+            response = conn.getresponse()
+            if response.status != 200:
+                return None
+            payload = response.read(ACCOUNT_LIMIT + 1)
+            if len(payload) > ACCOUNT_LIMIT:
+                return None
+            status = json.loads(payload)["userStatus"]
+            name = status["name"].strip()
+            email = status["email"].strip()
+            if name and re.fullmatch(r"[^@\s]+@[^@\s]+", email) and email.isprintable():
+                return {"name": name, "email": email}
+        finally:
+            conn.close()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
+            http.client.HTTPException):
+        # Stale descriptors, logged-out sessions and incompatible versions produce no identity.
+        return None
+    return None
+
+
 def current_accounts(root):
     directory = root / "antigravity" / "daemon"
-    accounts = {}
     try:
         if not is_directory(directory.parent) or not is_directory(directory):
             return []
-        paths = sorted(directory.iterdir())
+        candidates = [path for path in sorted(directory.iterdir()) if DAEMON_FILE.fullmatch(path.name) is not None]
     except OSError:
         return []
-    for path in paths:
-        if DAEMON_FILE.fullmatch(path.name) is None:
-            continue
+    if not candidates:
+        return []
+    if len(candidates) == 1:
+        results = [_query_account_endpoint(candidates[0])]
+    else:
+        results = []
+        pool = ThreadPoolExecutor(max_workers=min(8, len(candidates)))
         try:
-            endpoint = daemon_endpoint(path)
-            if endpoint is None:
-                continue
-            port, csrf = endpoint
-            # Direct loopback connection. The daemon's request token stays inside this process.
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            futures = [pool.submit(_query_account_endpoint, path) for path in candidates]
             try:
-                conn.request("POST", ACCOUNT_PATH, body=b"{}", headers={
-                    "Content-Type": "application/json", "Connect-Protocol-Version": "1",
-                    "x-codeium-csrf-token": csrf,
-                })
-                response = conn.getresponse()
-                if response.status != 200:
-                    continue
-                payload = response.read(ACCOUNT_LIMIT + 1)
-                if len(payload) > ACCOUNT_LIMIT:
-                    continue
-                status = json.loads(payload)["userStatus"]
-                name = status["name"].strip()
-                email = status["email"].strip()
-                if name and re.fullmatch(r"[^@\s]+@[^@\s]+", email) and email.isprintable():
-                    accounts.setdefault(email.casefold(), {"name": name, "email": email})
-            finally:
-                conn.close()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
-                http.client.HTTPException):
-            # Stale descriptors, logged-out sessions and incompatible versions produce no identity.
-            continue
-    return sorted(accounts.values(), key=lambda account: (account["name"], account["email"]))
+                for future in as_completed(futures, timeout=3.0):
+                    try:
+                        results.append(future.result())
+                    except Exception:
+                        continue
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    # Sort before case-insensitive deduplication so concurrent probe order stays deterministic.
+    deduped = []
+    seen = set()
+    for account in sorted(
+        (item for item in results if item is not None),
+        key=lambda item: (item["name"], item["email"]),
+    ):
+        key = account["email"].casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(account)
+    return deduped
 
 
 def printable(value):
@@ -938,7 +1063,12 @@ HELP_LINES = (
 def clip_cells(text, width):
     used = 0
     for index, character in enumerate(text):
-        size = 0 if combining(character) else 2 if east_asian_width(character) in ("W", "F") else 1
+        if combining(character) or unicode_category(character) == "Cf":
+            size = 0
+        elif east_asian_width(character) in ("W", "F"):
+            size = 2
+        else:
+            size = 1
         if used + size > width:
             return text[:index], used
         used += size
@@ -1196,7 +1326,7 @@ class Dashboard:
                     self.work.put(("usage", (snapshot, True)))
                 else:
                     self.work.put(("usage", (self.scanner.scan(now), False)))
-            except (OSError, ValueError, KeyError, TypeError):
+            except Exception:
                 self.work.put(("usage", None))
 
         Thread(target=read, daemon=True).start()
@@ -1207,7 +1337,10 @@ class Dashboard:
             self.pending_accounts = True
 
             def read():
-                self.work.put(("account", current_accounts(self.root)))
+                try:
+                    self.work.put(("account", current_accounts(self.root)))
+                except Exception:
+                    self.work.put(("account", None))
 
             Thread(target=read, daemon=True).start()
 
@@ -1219,7 +1352,10 @@ class Dashboard:
                 break
             if kind == "account":
                 self.pending_accounts = False
-                self.accounts = result
+                if result is not None:
+                    self.accounts = result
+                elif self.accounts is None:
+                    self.accounts = []
                 continue
             self.pending_usage = False
             self.spinning = self.force_refresh
@@ -1227,8 +1363,12 @@ class Dashboard:
             if result is None:
                 continue
             snapshot, via_service = result
-            if self.snapshot is not None and via_service and snapshot["generated_at"] < self.snapshot["generated_at"]:
-                continue
+            if self.snapshot is not None and via_service:
+                try:
+                    if datetime.fromisoformat(snapshot["generated_at"]) < datetime.fromisoformat(self.snapshot["generated_at"]):
+                        continue
+                except (ValueError, KeyError, TypeError):
+                    pass
             before = self.view()
             self.snapshot = snapshot
             after = self.view()
@@ -1408,11 +1548,22 @@ class Dashboard:
         self.help_open = not self.help_open
         self.drawer = Tween(self.drawer.value(now), 1 if self.help_open else 0, now, 0.18)
 
+    def snapshot_now(self):
+        if self.snapshot is not None:
+            try:
+                return datetime.fromisoformat(self.snapshot["generated_at"]).astimezone(self.timezone)
+            except (ValueError, KeyError, TypeError):
+                pass
+        return datetime.now(self.timezone)
+
     def cursor_index(self, view):
         count = len(view["values"])
+        if count <= 0:
+            return 0
         index = self.cursor.get(self.range)
         if index is None:
-            index = datetime.now(self.timezone).hour if self.range == "today" else count - 1
+            snap_now = self.snapshot_now()
+            index = snap_now.hour if (self.range == "today" and snap_now.date() == view["start"].date()) else count - 1
         return max(0, min(count - 1, index))
 
     # ---- regions ----------------------------------------------------------------------------
@@ -1521,7 +1672,9 @@ class Dashboard:
 
         text = self.fmt(max(0, round(self.total.value(now))))
         for index in range(max(len(text), len(self.hero_text))):
-            if text[-1 - index:len(text) - index] != self.hero_text[-1 - index:len(self.hero_text) - index]:
+            new_char = text[-1 - index] if index < len(text) else ""
+            old_char = self.hero_text[-1 - index] if index < len(self.hero_text) else ""
+            if new_char != old_char:
                 self.flash[index] = now
         self.hero_text = text
 
@@ -1543,7 +1696,8 @@ class Dashboard:
                 third_value = f"{prompts:,} · {sub_count} 子任务"
             else:
                 third_label = "用户提问"
-                third_value = f"{prompts:,} 次" if prompts else "子任务"
+                is_subtask = bool(task.get("agent_name") or task.get("parent_title"))
+                third_value = f"{prompts:,} 次" if prompts else ("子任务" if is_subtask else "0 次")
         else:
             peak = max(range(len(values)), key=values.__getitem__) if any(values) else None
             if peak is None:
@@ -1572,7 +1726,8 @@ class Dashboard:
             label_col = left + width - stat_width
             for line, (label, value) in enumerate(stats):
                 screen.put(row + 1 + line, label_col, label, "label")
-                screen.right(row + 1 + line, left + width, value, "text", bold=True)
+                max_value_width = max(1, stat_width - cells(label) - 1)
+                screen.right(row + 1 + line, left + width, ellipsize(value, max_value_width), "text", bold=True)
         else:
             col = left
             for position, character in enumerate(text):
@@ -1744,6 +1899,9 @@ class Dashboard:
         baseline, labels_row = top + plot_rows, top + plot_rows + 1
         values, responses, start = view["values"], view["responses"], view["start"]
         count = len(values)
+        if count <= 0:
+            screen.put(top, inner, "暂无用量", "dim")
+            return
         # Equal integer slots keep bar gaps even. When bars no longer fit with a gap (30 days in a
         # narrow panel), spread single-cell bars over the full width instead of leaving it empty.
         slot_width = (inner_width - 6) // count
@@ -1754,7 +1912,10 @@ class Dashboard:
         if len(shown) != count:
             shown = values
         scale = self.scale.value(now)
-        hour = datetime.now(self.timezone).hour
+        snap_now = self.snapshot_now()
+        # Anchor "future hours" to the snapshot timestamp so a stale pre-midnight snapshot
+        # does not hide completed hours right after midnight.
+        hour = snap_now.hour if (today and snap_now.date() == start.date()) else count
         cursor = self.cursor_index(view)
         middle = top + plot_rows // 2
 
@@ -1882,7 +2043,10 @@ class Dashboard:
             return
         top_total = max((item["total_tokens"] for item in rows), default=0) or 1
         whole = report["overall"]["total_tokens"]
-        for position, group in enumerate(rows[self.offset:self.offset + self.visible_rows]):
+        page = rows[self.offset:self.offset + self.visible_rows]
+        rank_width = max(1, len(str(self.offset + len(page))))
+        name_offset = rank_width + 2
+        for position, group in enumerate(page):
             index = self.offset + position
             y = row + 1 + position * 2
             selected = focused and index == self.selection
@@ -1891,14 +2055,15 @@ class Dashboard:
             if selected:
                 screen.put(y, left + 1, "▌", "accent")
                 screen.put(y + 1, left + 1, "▌", "accent")
-            screen.put(y, inner, "◆" if drilled else str(index + 1),
+            rank_label = "◆" if drilled else str(index + 1)
+            screen.put(y, inner, rank_label.rjust(rank_width),
                        "accent" if drilled else "accent2" if selected else "faint")
             value = self.fmt(group["total_tokens"])
             raw_name = printable(group["name"]) if group["name"] is not None else "未知模型"
             if is_tasks and group.get("source") == "CLI":
                 raw_name = f"[CLI] {raw_name}"
             name_color = "accent2" if drilled else "strong" if selected else "dim" if muted else "text"
-            screen.put(y, inner + 3, ellipsize(raw_name or "—", max(1, inner_width - 5 - cells(value))),
+            screen.put(y, inner + name_offset, ellipsize(raw_name or "—", max(1, inner_width - name_offset - 2 - cells(value))),
                        name_color, bold=selected or drilled)
             screen.right(y, inner + inner_width, value, "dim" if muted else "strong" if selected else "text", bold=not muted)
 
@@ -1922,16 +2087,16 @@ class Dashboard:
                 )
                 info = [(percent(group["total_tokens"], whole), "label"), (calls_text, "dim")]
 
-            meter_width = max(0, min(22, inner_width - 5 - sum(cells(part[0]) for part in info)))
+            meter_width = max(0, min(22, inner_width - name_offset - 2 - sum(cells(part[0]) for part in info)))
             if meter_width:
                 grow = max(0.0, min(1.0, (now - self.meter_at - position * 0.045) / 0.45))
                 filled = group["total_tokens"] / top_total * (1 - (1 - grow) ** 3) * meter_width
                 full, half = int(filled), filled - int(filled) >= 0.5
                 meter_color = "dim" if muted else 183 if selected or drilled else "accent"
-                screen.hline(y + 1, inner + 3, full, "━", meter_color)
+                screen.hline(y + 1, inner + name_offset, full, "━", meter_color)
                 if half:
-                    screen.put(y + 1, inner + 3 + full, "╸", meter_color)
-                screen.hline(y + 1, inner + 3 + full + half, meter_width - full - half, "─", "track")
+                    screen.put(y + 1, inner + name_offset + full, "╸", meter_color)
+                screen.hline(y + 1, inner + name_offset + full + half, meter_width - full - half, "─", "track")
             screen.right_parts(y + 1, inner + inner_width, info)
         if len(rows) > self.visible_rows and height - 2 > self.visible_rows * 2:
             end = min(self.offset + self.visible_rows, len(rows))

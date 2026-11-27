@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 import fcntl
 import json
 import os
@@ -13,11 +14,41 @@ import sys
 import tempfile
 import termios
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import agy_usage as usage
+
+
+class FakeWindow:
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.erase()
+
+    def getmaxyx(self):
+        return self.rows, self.cols
+
+    def erase(self):
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+
+    def addstr(self, row, col, text, attr=0):
+        for ch in text:
+            if col >= self.cols:
+                break
+            self.grid[row][col] = ch
+            if usage.east_asian_width(ch) in ("W", "F") and col + 1 < self.cols:
+                self.grid[row][col + 1] = ""
+                col += 2
+            else:
+                col += 1
+
+    def noutrefresh(self):
+        pass
+
+    def lines(self):
+        return ["".join(row).rstrip() for row in self.grid]
 
 
 class UsageTests(unittest.TestCase):
@@ -271,34 +302,6 @@ class UsageTests(unittest.TestCase):
 
     @unittest.skipIf(usage.curses is None, "curses unavailable")
     def test_dashboard_responsive_layouts_and_compact_focus(self):
-        class FakeWindow:
-            def __init__(self, rows, cols):
-                self.rows, self.cols = rows, cols
-                self.erase()
-
-            def getmaxyx(self):
-                return self.rows, self.cols
-
-            def erase(self):
-                self.grid = [[" "] * self.cols for _ in range(self.rows)]
-
-            def addstr(self, row, col, text, attr=0):
-                for ch in text:
-                    if col >= self.cols:
-                        break
-                    self.grid[row][col] = ch
-                    if usage.east_asian_width(ch) in ("W", "F") and col + 1 < self.cols:
-                        self.grid[row][col + 1] = ""
-                        col += 2
-                    else:
-                        col += 1
-
-            def noutrefresh(self):
-                pass
-
-            def lines(self):
-                return ["".join(row).rstrip() for row in self.grid]
-
         self.write(self.app_path, self.response(self.now.isoformat(), "gemini-3-pro", input_tokens=123456) + "\n")
         snapshot = usage.Scanner(self.gemini).scan(self.now)
         tz = ZoneInfo("Asia/Shanghai")
@@ -367,6 +370,8 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(usage.compact_axis(5_000_000), "5M")
         self.assertEqual(usage.compact_axis(15_000_000), "15M")
         self.assertEqual(usage.compact_axis(999_960), "1M")
+        self.assertEqual(usage.compact_axis(999.6), "1K")
+        self.assertEqual(usage.compact_tokens(Decimal("999.6")), "1K")
         self.assertEqual(usage.compact_axis(float("nan")), "0")
 
     def _write_summaries_db(self, db_path, rows):
@@ -494,34 +499,6 @@ class UsageTests(unittest.TestCase):
 
     @unittest.skipIf(usage.curses is None, "curses unavailable")
     def test_dashboard_units_toggle_and_task_trace_drilldown(self):
-        class FakeWindow:
-            def __init__(self, rows, cols):
-                self.rows, self.cols = rows, cols
-                self.erase()
-
-            def getmaxyx(self):
-                return self.rows, self.cols
-
-            def erase(self):
-                self.grid = [[" "] * self.cols for _ in range(self.rows)]
-
-            def addstr(self, row, col, text, attr=0):
-                for ch in text:
-                    if col >= self.cols:
-                        break
-                    self.grid[row][col] = ch
-                    if usage.east_asian_width(ch) in ("W", "F") and col + 1 < self.cols:
-                        self.grid[row][col + 1] = ""
-                        col += 2
-                    else:
-                        col += 1
-
-            def noutrefresh(self):
-                pass
-
-            def lines(self):
-                return ["".join(row).rstrip() for row in self.grid]
-
         parent_path = self.gemini / "antigravity/brain/p1/.system_generated/logs/transcript_full.jsonl"
         child_path = self.gemini / "antigravity/brain/c1/.system_generated/logs/transcript_full.jsonl"
         self.write(parent_path, "\n".join([
@@ -605,3 +582,218 @@ class UsageTests(unittest.TestCase):
             self.assertFalse(board.showing_trace())
             board.render(9.0)
             self.assertIn("用量走势", "\n".join(win.lines()))
+
+    def test_metadata_reader_retries_after_transient_database_error(self):
+        session_path = self.gemini / "antigravity/brain/p1/.system_generated/logs/transcript_full.jsonl"
+        self.write(session_path, self.response("2026-01-01T16:20:01Z", input_tokens=100) + "\n")
+        db_path = self.gemini / "antigravity/conversation_summaries.db"
+        self._write_summaries_db(db_path, [("p1", "初始标题", "", "")])
+
+        scanner = usage.Scanner(self.gemini)
+        first = scanner.scan(self.now)["reports"]["all"]["today"]
+        self.assertEqual(first["tasks"][0]["name"], "初始标题")
+
+        self._write_summaries_db(db_path, [("p1", "恢复后标题", "", "")])
+        with patch.object(usage.SessionMetadataReader, "_read_database", return_value=None):
+            failed = scanner.scan(self.now)["reports"]["all"]["today"]
+            self.assertEqual(failed["tasks"][0]["name"], "初始标题")
+
+        # Without any further DB writes, the next poll must retry and load the new title.
+        recovered = scanner.scan(self.now)["reports"]["all"]["today"]
+        self.assertEqual(recovered["tasks"][0]["name"], "恢复后标题")
+
+    def test_cross_timezone_sorting_and_user_input_session_id(self):
+        t_earlier_plus8 = usage._parse_timestamp("2026-01-02T08:05:00+08:00")
+        t_later_utc = usage._parse_timestamp("2026-01-02T00:10:00Z")
+        t_other_plus8 = usage._parse_timestamp("2026-01-02T08:08:00+08:00")
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        entries = [
+            (
+                "app",
+                "",
+                [
+                    usage.Response(t_earlier_plus8, "m1", (10, 0, 0), "s1", 1),
+                    usage.Response(t_later_utc, "m1", (20, 0, 0), "s1", 2),
+                    usage.Response(t_other_plus8, "m1", (50, 0, 0), "s2", 1),
+                ],
+                [usage.UserInput(t_earlier_plus8, "s1")],
+            )
+        ]
+        report = usage.make_report(entries, 0, today, 1, 0)
+        self.assertEqual([task["session_id"] for task in report["tasks"]], ["s1", "s2"])
+        self.assertEqual([step["step_index"] for step in report["tasks"][0]["steps"]], [2, 1])
+        self.assertEqual(report["tasks"][0]["user_prompts"], 1)
+        self.assertEqual(report["tasks"][1]["user_prompts"], 0)
+
+    def test_heartbeat_keeps_snapshot_fresh_and_still_expires_at_midnight(self):
+        runtime = self.root / "run"
+        runtime.mkdir(mode=0o700)
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}):
+            directory = usage.runtime_directory(create=True)
+            scanner = usage.Scanner(self.gemini)
+            t0 = self.now
+            usage.write_snapshot(directory, scanner.scan(t0))
+            hb_time = t0 + timedelta(seconds=12)
+            usage.write_heartbeat(directory, self.gemini, hb_time)
+
+            # Even past usage.json's own 15s window, the recent heartbeat keeps it fresh.
+            loaded = usage.load_snapshot(self.gemini, t0 + timedelta(seconds=20))
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["generated_at"], hb_time.isoformat())
+
+            # Past heartbeat age it expires.
+            self.assertIsNone(usage.load_snapshot(self.gemini, t0 + timedelta(seconds=30)))
+
+            # Across midnight it still expires even if a heartbeat is written right before midnight.
+            before_midnight = self.now.replace(hour=23, minute=59, second=50)
+            usage.write_snapshot(directory, scanner.scan(before_midnight))
+            usage.write_heartbeat(directory, self.gemini, before_midnight + timedelta(seconds=8))
+            self.assertIsNone(usage.load_snapshot(self.gemini, before_midnight + timedelta(seconds=12)))
+
+    def test_current_accounts_reads_mock_daemon_and_rejects_unsafe_files(self):
+        class FakeResponse:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+
+            def read(self, limit=-1):
+                return self._body[:limit] if limit >= 0 else self._body
+
+        class FakeConnection:
+            def __init__(self, host, port, timeout=None):
+                self.host = host
+                self.port = port
+                self._response = FakeResponse(404, b"")
+
+            def request(self, method, path, body=None, headers=None):
+                token = (headers or {}).get("x-codeium-csrf-token")
+                if self.host != "127.0.0.1" or path != usage.ACCOUNT_PATH or method != "POST":
+                    self._response = FakeResponse(404, b"")
+                elif token == "good-token-1":
+                    self._response = FakeResponse(200, json.dumps({"userStatus": {"name": "Alice", "email": "alice@example.test"}}).encode())
+                elif token == "good-token-dup":
+                    self._response = FakeResponse(200, json.dumps({"userStatus": {"name": "Alice", "email": "ALICE@example.test"}}).encode())
+                elif token == "good-token-2":
+                    self._response = FakeResponse(200, json.dumps({"userStatus": {"name": "Bob", "email": "bob@example.test"}}).encode())
+                elif token == "oversize-token":
+                    self._response = FakeResponse(200, b"{" + b" " * (usage.ACCOUNT_LIMIT + 10) + b"}")
+                else:
+                    self._response = FakeResponse(403, b"")
+
+            def getresponse(self):
+                return self._response
+
+            def close(self):
+                pass
+
+        daemon_dir = self.gemini / "antigravity" / "daemon"
+        daemon_dir.mkdir(parents=True, exist_ok=True)
+        pid = os.getpid()
+
+        def write_endpoint(name, token, mode=0o600):
+            path = daemon_dir / name
+            path.write_text(json.dumps({"pid": pid, "httpPort": 45123, "csrfToken": token}), encoding="utf-8")
+            path.chmod(mode)
+            return path
+
+        valid = write_endpoint("ls_1111.json", "good-token-1", 0o600)
+        write_endpoint("hub_2222.json", "good-token-dup", 0o600)
+        write_endpoint("ls_3333.json", "good-token-2", 0o600)
+        write_endpoint("ls_4444.json", "oversize-token", 0o600)
+        # Group-writable endpoint must be rejected.
+        write_endpoint("ls_5555.json", "good-token-2", 0o660)
+        (daemon_dir / "ls_6666.json").symlink_to(valid)
+
+        original_stat = Path.stat
+
+        def fake_stat(path_self, *args, **kwargs):
+            if str(path_self) == f"/proc/{pid}":
+                return SimpleNamespace(st_uid=os.geteuid())
+            return original_stat(path_self, *args, **kwargs)
+
+        with patch.object(Path, "stat", fake_stat), \
+                patch.object(usage.http.client, "HTTPConnection", FakeConnection):
+            accounts = usage.current_accounts(self.gemini)
+
+        self.assertEqual(accounts, [
+            {"name": "Alice", "email": "ALICE@example.test"},
+            {"name": "Bob", "email": "bob@example.test"},
+        ])
+
+    @unittest.skipIf(usage.curses is None, "curses unavailable")
+    def test_dashboard_error_recovery_and_tui_edge_cases(self):
+        # Create a main task with 0 user prompts in today's window plus 105 models for 3-digit rank width.
+        lines = []
+        for idx in range(105):
+            lines.append(self.response("2026-01-01T23:30:00+08:00", f"model-{idx:03d}", input_tokens=105 - idx))
+        self.write(self.app_path, "\n".join(lines) + "\n")
+        self._write_summaries_db(
+            self.gemini / "antigravity/conversation_summaries.db",
+            [("same", "昨日提问今日续跑主任务", "", "")],
+        )
+
+        # Snapshot generated at 23:59 on Jan 1 Shanghai time.
+        snap_time = datetime(2026, 1, 1, 23, 59, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        snapshot = usage.Scanner(self.gemini).scan(snap_time)
+        tz = ZoneInfo("Asia/Shanghai")
+
+        with patch.object(usage.curses, "has_colors", lambda: False), \
+                patch.object(usage.curses, "doupdate", lambda: None), \
+                patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True):
+            win = FakeWindow(26, 108)
+            board = usage.Dashboard(win, self.gemini, tz, "today", "all")
+            board.screen.ascii = False
+            board.snapshot = snapshot
+            board.retarget(0, "intro")
+
+            # 1. Even if wall-clock just crossed midnight (00:01 Jan 2), trend bars at 23h must remain visible.
+            after_midnight = datetime(2026, 1, 2, 0, 1, 0, tzinfo=tz)
+            with patch.object(usage, "datetime") as mock_dt:
+                mock_dt.now.return_value = after_midnight
+                mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+                board.render(5.0)
+            rendered = "\n".join(win.lines())
+            self.assertIn("23时", rendered)
+            self.assertNotIn("尚未到达", rendered)
+
+            # 2. Shortening hero_text must not trigger wrap-around flash indices beyond len(hero_text).
+            board.hero_text = "12.34M"
+            board.flash.clear()
+            board.total = usage.Tween(1500, 1500, 5.0, 0.1)
+            board.hero(6, 2, 100, board.view(), 6.0, big=False)
+            self.assertEqual(board.hero_text, "1.5K")
+            self.assertEqual(set(board.flash.keys()), {0, 1, 2, 3, 4, 5})
+
+            # 3. Drilled main task with 0 prompts in range must show "0 次", not "子任务".
+            board.breakdown = "tasks"
+            board.drill = ("tasks", "App:same")
+            board.retarget(6.5, "switch")
+            board.render(7.5)
+            task_rendered = "\n".join(win.lines())
+            self.assertIn("0 次", task_rendered)
+            self.assertNotIn("用户提问          子任务", task_rendered)
+
+            # 4. 3-digit rank indices (100+) must not collide with model names.
+            board.drill = None
+            board.breakdown = "models"
+            board.selection = 104
+            board.render(8.0)
+            rank_rendered = "\n".join(win.lines())
+            self.assertIn("105  model-104", rank_rendered)
+
+            # 5. Unexpected background thread exceptions must never deadlock pending flags.
+            board.pending_usage = False
+            board.pending_accounts = False
+            with patch.object(board.scanner, "scan", side_effect=RuntimeError("boom")), \
+                    patch.object(usage, "current_accounts", side_effect=RuntimeError("boom")):
+                board.request_usage(force=True)
+                board.request_accounts()
+                deadline = time.monotonic() + 3.0
+                while (board.pending_usage or board.pending_accounts) and time.monotonic() < deadline:
+                    board.update(time.monotonic())
+                    time.sleep(0.02)
+            self.assertFalse(board.pending_usage)
+            self.assertFalse(board.pending_accounts)
+            self.assertTrue(board.refresh_error)
+            self.assertEqual(board.accounts, [])
