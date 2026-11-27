@@ -81,33 +81,67 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
 final class UsageStore {
     private let scanner = TranscriptScanner()
     private let accountReader = AppAccountReader()
+    private var pollingTask: Task<Void, Never>?
+    private var isPanelVisible = false
+    private var pendingForceAccount = false
     private var lastAccountRefresh: ContinuousClock.Instant?
     private(set) var snapshot: UsageSnapshot?
     private(set) var appAccounts: [AppAccountIdentity]?
     private(set) var isRefreshing = false
 
     func start() {
-        Task {
-            while !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(for: .seconds(5))
+        guard pollingTask == nil else { return }
+        pollingTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                await self.refresh()
+                // Keep live 5s polling while the popover is open; back off to 30s in the background.
+                let interval: Duration = self.isPanelVisible ? .seconds(5) : .seconds(30)
+                try? await Task.sleep(for: interval)
             }
         }
     }
 
+    func setPanelVisible(_ visible: Bool) {
+        let becameVisible = visible && !isPanelVisible
+        isPanelVisible = visible
+        if becameVisible {
+            Task { await refresh() }
+        }
+    }
+
     func refresh(forceAccount: Bool = false) async {
-        guard !isRefreshing else { return }
+        if isRefreshing {
+            if forceAccount {
+                pendingForceAccount = true
+            }
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
-        let now = ContinuousClock.now
-        let refreshAccount = forceAccount || lastAccountRefresh.map { $0.duration(to: now) >= .seconds(30) } ?? true
-        if refreshAccount { lastAccountRefresh = now }
-        async let accounts = refreshAccount ? accountReader.currentAccounts() : nil
-        if let next = await scanner.refresh() {
-            snapshot = next
-        }
-        if let accounts = await accounts {
-            appAccounts = accounts
+
+        var nextForceAccount = forceAccount
+        while true {
+            let now = ContinuousClock.now
+            let shouldRefreshAccount = nextForceAccount
+                || ((isPanelVisible || appAccounts == nil)
+                    && (lastAccountRefresh.map { $0.duration(to: now) >= .seconds(30) } ?? true))
+            if shouldRefreshAccount {
+                lastAccountRefresh = now
+            }
+            async let accounts = shouldRefreshAccount ? accountReader.currentAccounts() : nil
+            if let next = await scanner.refresh() {
+                snapshot = next
+            }
+            if let accounts = await accounts {
+                appAccounts = accounts
+            }
+
+            if pendingForceAccount {
+                pendingForceAccount = false
+                nextForceAccount = true
+                continue
+            }
+            break
         }
     }
 }

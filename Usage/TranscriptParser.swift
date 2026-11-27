@@ -137,16 +137,24 @@ enum TranscriptParser {
             }
         }
 
+        private static let fractionalISO8601 = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        private static let standardISO8601 = Date.ISO8601FormatStyle()
+
         private static func parseTimestamp(from fields: KeyedDecodingContainer<CodingKeys>) throws -> Date {
             let timestamp = try fields.decode(String.self, forKey: .time)
-            let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-            return try (try? fractional.parse(timestamp)) ?? Date.ISO8601FormatStyle().parse(timestamp)
+            if timestamp.contains(".") {
+                return try (try? fractionalISO8601.parse(timestamp)) ?? standardISO8601.parse(timestamp)
+            }
+            return try (try? standardISO8601.parse(timestamp)) ?? fractionalISO8601.parse(timestamp)
         }
     }
 
     private enum SkippedRecord: Error {
         case irrelevant
     }
+
+    private static let plannerResponseMarker = Data("PLANNER_RESPONSE".utf8)
+    private static let userInputMarker = Data("USER_INPUT".utf8)
 
     static func parse(_ data: Data, source: UsageSource, sessionID: String = "") -> [UsageResponse] {
         parseTranscript(data, source: source, sessionID: sessionID).responses
@@ -160,22 +168,27 @@ enum TranscriptParser {
 
         // A writer may have appended a valid JSON object without committing its newline yet.
         while let newline = data[start...].firstIndex(of: 0x0A) {
-            if newline > start, let line = try? decoder.decode(ParsedLine.self, from: data[start..<newline]) {
-                switch line {
-                case let .response(time, model, tokens, stepIndex, toolCalls):
-                    responses.append(
-                        UsageResponse(
-                            time: time,
-                            model: model,
-                            source: source,
-                            tokens: tokens,
-                            sessionID: sessionID,
-                            stepIndex: stepIndex,
-                            toolCalls: toolCalls
+            if newline > start {
+                let lineData = data[start..<newline]
+                // Skip full JSON decoding for large non-usage entries such as TOOL_RESULT or THOUGHT.
+                if (lineData.range(of: plannerResponseMarker) != nil || lineData.range(of: userInputMarker) != nil),
+                   let line = try? decoder.decode(ParsedLine.self, from: lineData) {
+                    switch line {
+                    case let .response(time, model, tokens, stepIndex, toolCalls):
+                        responses.append(
+                            UsageResponse(
+                                time: time,
+                                model: model,
+                                source: source,
+                                tokens: tokens,
+                                sessionID: sessionID,
+                                stepIndex: stepIndex,
+                                toolCalls: toolCalls
+                            )
                         )
-                    )
-                case let .userInput(time):
-                    userInputs.append(UsageUserInput(time: time, source: source, sessionID: sessionID))
+                    case let .userInput(time):
+                        userInputs.append(UsageUserInput(time: time, source: source, sessionID: sessionID))
+                    }
                 }
             }
             start = data.index(after: newline)

@@ -61,21 +61,41 @@ actor AppAccountReader {
 
     private let directory: URL
     private let session: URLSession
+    private let ownsSession: Bool
 
-    init(geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini")) {
+    init(
+        geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini"),
+        session: URLSession? = nil
+    ) {
         directory = geminiRoot.appending(path: "antigravity/daemon", directoryHint: .isDirectory)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.connectionProxyDictionary = [
-            "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
-            "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
-        ]
-        configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 3
-        session = URLSession(configuration: configuration, delegate: LocalSessionDelegate(), delegateQueue: nil)
+        if let session {
+            self.session = session
+            ownsSession = false
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.connectionProxyDictionary = [
+                "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+                "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
+            ]
+            configuration.httpShouldSetCookies = false
+            configuration.timeoutIntervalForRequest = 2
+            configuration.timeoutIntervalForResource = 3
+            self.session = URLSession(configuration: configuration, delegate: LocalSessionDelegate(), delegateQueue: nil)
+            ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     func currentAccounts() async -> [AppAccountIdentity] {
+        guard FileSystemProbe.isDirectory(directory.deletingLastPathComponent()),
+              FileSystemProbe.isDirectory(directory) else {
+            return []
+        }
         let paths = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         let requests = paths.filter {
             $0.lastPathComponent.wholeMatch(of: /(?:hub|ls)_[a-f0-9-]+\.json/) != nil
@@ -117,6 +137,9 @@ actor AppAccountReader {
                 return nil
             }
             var data = Data()
+            if response.expectedContentLength > 0 {
+                data.reserveCapacity(Int(response.expectedContentLength))
+            }
             for try await byte in bytes {
                 guard data.count < limit else { return nil }
                 data.append(byte)

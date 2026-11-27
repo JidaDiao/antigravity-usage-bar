@@ -1,6 +1,33 @@
+import Darwin
 import Foundation
+import os
 import SQLite3
 import XCTest
+
+private final class MockAccountURLProtocol: URLProtocol, @unchecked Sendable {
+    static let handlerLock = OSAllocatedUnfairLock<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(initialState: nil)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler = Self.handlerLock.withLock { $0 }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
 
 @MainActor
 final class UsageTests: XCTestCase {
@@ -169,6 +196,8 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(TokenFormatter.compactAxis(5_000_000), "5M")
         XCTAssertEqual(TokenFormatter.compactAxis(15_000_000), "15M")
         XCTAssertEqual(TokenFormatter.compactAxis(999_960), "1M")
+        XCTAssertEqual(TokenFormatter.compactAxis(999.6), "1K")
+        XCTAssertEqual(TokenFormatter.compact(Decimal(string: "999.6")!), "1K")
         XCTAssertEqual(TokenFormatter.compactAxis(.nan), "0")
     }
 
@@ -301,6 +330,139 @@ final class UsageTests: XCTestCase {
         let updatedRefresh = await scanner.refresh(now: now)
         let refreshed = try XCTUnwrap(updatedRefresh)
         XCTAssertEqual(refreshed.reports[.today]?.tasks.first?.displayTitle, "已更新标题")
+    }
+
+    func testSessionMetadataReaderRetriesAfterTransientReadFailure() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let parentPath = "antigravity/brain/parent-1/.system_generated/logs/transcript_full.jsonl"
+        try write(response("2026-01-01T16:20:01Z", fields: #","input_tokens":100"#) + "\n", to: parentPath, under: root)
+        let dbURL = root.appending(path: "antigravity/conversation_summaries.db")
+        try writeSummariesDatabase(at: dbURL, rows: [("parent-1", "旧标题", "", "")])
+
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let initialRefresh = await scanner.refresh(now: now)
+        let initial = try XCTUnwrap(initialRefresh)
+        XCTAssertEqual(initial.reports[.today]?.tasks.first?.displayTitle, "旧标题")
+
+        try updateSummaryTitle(at: dbURL, conversationID: "parent-1", title: "恢复后标题")
+        let dbPath = dbURL.path(percentEncoded: false)
+        XCTAssertEqual(chmod(dbPath, 0o000), 0)
+        defer { _ = chmod(dbPath, 0o644) }
+
+        // Read fails while unreadable, preserving the old title without advancing the cached stamp.
+        let failed = await scanner.refresh(now: now)
+        XCTAssertNil(failed)
+
+        // Restoring read permission without changing file size/mtime must trigger a retry on the next poll.
+        XCTAssertEqual(chmod(dbPath, 0o644), 0)
+        let recoveredRefresh = await scanner.refresh(now: now)
+        let recovered = try XCTUnwrap(recoveredRefresh)
+        XCTAssertEqual(recovered.reports[.today]?.tasks.first?.displayTitle, "恢复后标题")
+    }
+
+    func testTranscriptParserHandlesNanosecondsOffsetsAndSkipsLargeNonUsageLines() {
+        let hugePayload = String(repeating: "x", count: 8192)
+        let lines = [
+            #"{"type":"TOOL_RESULT","created_at":"2026-01-01T16:10:00Z","content":"\#(hugePayload)"}"#,
+            response("2026-01-01T16:10:01.123456789Z", fields: #","input_tokens":12"#),
+            response("2026-01-02T00:10:02+0800", fields: #","output_tokens":34"#),
+            response("2026-01-01T16:10:03Z", fields: #","input_tokens":-5"#),
+            "",
+        ]
+        let parsed = TranscriptParser.parseTranscript(Data(lines.joined(separator: "\n").utf8), source: .app, sessionID: "s1")
+        XCTAssertEqual(parsed.responses.count, 2)
+        XCTAssertEqual(parsed.responses[0].tokens.input, 12)
+        XCTAssertEqual(parsed.responses[1].tokens.output, 34)
+    }
+
+    func testReportCapsStoredStepsAndHandlesExtremeTimestamps() throws {
+        let base = try Date.ISO8601FormatStyle().parse("2026-01-01T16:00:00Z")
+        let extreme = try Date.ISO8601FormatStyle().parse("9999-12-31T23:59:59Z")
+        var responses = (0..<210).map { idx in
+            UsageResponse(
+                time: base.addingTimeInterval(Double(idx)),
+                model: model,
+                source: .app,
+                tokens: TokenCounts(input: 1),
+                sessionID: "long-session",
+                stepIndex: idx
+            )
+        }
+        responses.append(
+            UsageResponse(
+                time: extreme,
+                model: model,
+                source: .app,
+                tokens: TokenCounts(input: 5),
+                sessionID: "extreme-session",
+                stepIndex: 0
+            )
+        )
+
+        let todayReport = UsageReport(responses: responses, range: .today, now: now)
+        let longTask = try XCTUnwrap(todayReport.tasks.first { $0.sessionID == "long-session" })
+        XCTAssertEqual(longTask.totalStepCount, 210)
+        XCTAssertEqual(longTask.steps.count, UsageReport.maxStoredSteps)
+        XCTAssertEqual(longTask.steps.first?.stepIndex, 209)
+
+        let allReport = UsageReport(responses: responses, range: .all, now: now)
+        XCTAssertEqual(allReport.overall.responses, 211)
+    }
+
+    func testAppAccountReaderValidatesPermissionsAndReadsMockSession() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let daemonDir = root.appending(path: "antigravity/daemon", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: daemonDir, withIntermediateDirectories: true)
+        let pid = getpid()
+
+        func writeEndpoint(_ name: String, token: String, mode: mode_t) throws -> URL {
+            let url = daemonDir.appending(path: name)
+            let payload = #"{"pid":\#(pid),"httpPort":45123,"csrfToken":"\#(token)"}"#
+            try Data(payload.utf8).write(to: url)
+            XCTAssertEqual(chmod(url.path(percentEncoded: false), mode), 0)
+            return url
+        }
+
+        let valid = try writeEndpoint("ls_aaaa.json", token: "tok-1", mode: 0o600)
+        _ = try writeEndpoint("hub_bbbb.json", token: "tok-dup", mode: 0o600)
+        _ = try writeEndpoint("ls_cccc.json", token: "tok-2", mode: 0o600)
+        _ = try writeEndpoint("ls_dddd.json", token: "tok-2", mode: 0o660) // Group-writable: must reject.
+        try FileManager.default.createSymbolicLink(at: daemonDir.appending(path: "ls_eeee.json"), withDestinationURL: valid)
+
+        MockAccountURLProtocol.handlerLock.withLock { handler in
+            handler = { request in
+                let token = request.value(forHTTPHeaderField: "x-codeium-csrf-token")
+                let json: String
+                switch token {
+                case "tok-1": json = #"{"userStatus":{"name":"Alice","email":"alice@example.test"}}"#
+                case "tok-dup": json = #"{"userStatus":{"name":"Alice","email":"ALICE@example.test"}}"#
+                case "tok-2": json = #"{"userStatus":{"name":"Bob","email":"bob@example.test"}}"#
+                default: json = "{}"
+                }
+                let data = Data(json.utf8)
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json", "Content-Length": "\(data.count)"]
+                )!
+                return (response, data)
+            }
+        }
+        defer { MockAccountURLProtocol.handlerLock.withLock { $0 = nil } }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAccountURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        defer { mockSession.invalidateAndCancel() }
+
+        let reader = AppAccountReader(geminiRoot: root, session: mockSession)
+        let accounts = await reader.currentAccounts()
+        XCTAssertEqual(accounts.map(\.email), ["ALICE@example.test", "bob@example.test"])
     }
 
     private func writeSummariesDatabase(at url: URL, rows: [(String, String, String, String)]) throws {

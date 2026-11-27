@@ -3,7 +3,9 @@ import Foundation
 enum UsageCalendar {
     static let shanghai: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            ?? TimeZone(secondsFromGMT: 8 * 3600)
+            ?? .gmt
         calendar.locale = Locale(identifier: "zh_CN")
         return calendar
     }()
@@ -27,8 +29,11 @@ enum UsageRange: String, CaseIterable, Identifiable, Sendable {
         case .month: daysBack = 29
         case .all: return nil
         }
-        let start = calendar.date(byAdding: .day, value: -daysBack, to: today)!
-        let end = calendar.date(byAdding: .day, value: 1, to: today)!
+        guard let start = calendar.date(byAdding: .day, value: -daysBack, to: today),
+              let end = calendar.date(byAdding: .day, value: 1, to: today),
+              start < end else {
+            return nil
+        }
         return start..<end
     }
 }
@@ -106,6 +111,7 @@ struct UsageSubagent: Identifiable, Equatable, Sendable {
     let agentName: String?
     let subtotal: UsageSubtotal
     let steps: [UsageStep]
+    let totalStepCount: Int
     let lastActivityAt: Date
 }
 
@@ -119,12 +125,14 @@ struct UsageTask: Identifiable, Equatable, Sendable {
     let directSubtotal: UsageSubtotal
     let totalSubtotal: UsageSubtotal
     let steps: [UsageStep]
+    let totalStepCount: Int
     let subagents: [UsageSubagent]
     let lastActivityAt: Date
-    let models: [String]
 }
 
 struct UsageReport: Equatable, Sendable {
+    static let maxStoredSteps = 200
+
     let overall: UsageSubtotal
     let models: [UsageGroup]
     let sources: [UsageGroup]
@@ -136,7 +144,6 @@ struct UsageReport: Equatable, Sendable {
         let key: SessionKey
         var subtotal = UsageSubtotal()
         var steps: [(sequence: Int, step: UsageStep)] = []
-        var modelTotals: [String: Decimal] = [:]
         var lastActivityAt: Date
     }
 
@@ -167,8 +174,9 @@ struct UsageReport: Equatable, Sendable {
             overall.add(response.tokens, toolCalls: toolCount)
             models[response.model, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             sources[response.source.rawValue, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
-            let start = calendar.dateInterval(of: range.chartUnit, for: response.time)!.start
-            buckets[start, default: 0] += response.tokens.total
+            if let start = calendar.dateInterval(of: range.chartUnit, for: response.time)?.start {
+                buckets[start, default: 0] += response.tokens.total
+            }
 
             let key = SessionKey(source: response.source, sessionID: response.sessionID)
             let stepID = "\(response.source.rawValue):\(response.sessionID):\(response.stepIndex ?? sequence):\(sequence)"
@@ -183,7 +191,6 @@ struct UsageReport: Equatable, Sendable {
             if var existing = sessions[key] {
                 existing.subtotal.add(response.tokens, toolCalls: toolCount)
                 existing.steps.append((sequence, step))
-                existing.modelTotals[step.modelName, default: 0] += response.tokens.total
                 if response.time > existing.lastActivityAt {
                     existing.lastActivityAt = response.time
                 }
@@ -193,7 +200,6 @@ struct UsageReport: Equatable, Sendable {
                     key: key,
                     subtotal: UsageSubtotal(),
                     steps: [(sequence, step)],
-                    modelTotals: [step.modelName: response.tokens.total],
                     lastActivityAt: response.time
                 )
                 accumulator.subtotal.add(response.tokens, toolCalls: toolCount)
@@ -212,8 +218,10 @@ struct UsageReport: Equatable, Sendable {
         series = buckets.map { UsagePoint(time: $0.key, total: $0.value) }.sorted { $0.time < $1.time }
         if let interval {
             chartInterval = interval
-        } else if let first = series.first, let last = series.last {
-            let end = calendar.date(byAdding: .day, value: 1, to: last.time)!
+        } else if let first = series.first,
+                  let last = series.last,
+                  let end = calendar.date(byAdding: .day, value: 1, to: last.time),
+                  first.time < end {
             chartInterval = first.time..<end
         } else {
             chartInterval = nil
@@ -248,10 +256,9 @@ struct UsageReport: Equatable, Sendable {
         return rootKeys.compactMap { rootKey -> UsageTask? in
             guard let root = sessions[rootKey] else { return nil }
             let meta = metadata[rootKey]
-            let rootSteps = sortedSteps(root.steps)
+            let (rootSteps, rootTotalSteps) = sortedSteps(root.steps)
             var totalSubtotal = root.subtotal
             var lastActivityAt = root.lastActivityAt
-            var combinedModels = root.modelTotals
 
             let subagents: [UsageSubagent] = (childrenByRoot[rootKey] ?? []).compactMap { childKey in
                 guard let child = sessions[childKey] else { return nil }
@@ -260,12 +267,10 @@ struct UsageReport: Equatable, Sendable {
                 if child.lastActivityAt > lastActivityAt {
                     lastActivityAt = child.lastActivityAt
                 }
-                for (model, tokens) in child.modelTotals {
-                    combinedModels[model, default: 0] += tokens
-                }
                 let displayName = childMeta?.agentName
                     ?? childMeta?.title
                     ?? shortSessionLabel(childKey.sessionID)
+                let (childSteps, childTotalSteps) = sortedSteps(child.steps)
                 return UsageSubagent(
                     id: "\(childKey.source.rawValue):\(childKey.sessionID)",
                     source: childKey.source,
@@ -274,7 +279,8 @@ struct UsageReport: Equatable, Sendable {
                     title: childMeta?.title,
                     agentName: childMeta?.agentName,
                     subtotal: child.subtotal,
-                    steps: sortedSteps(child.steps),
+                    steps: childSteps,
+                    totalStepCount: childTotalSteps,
                     lastActivityAt: child.lastActivityAt
                 )
             }.sorted { lhs, rhs in
@@ -302,11 +308,6 @@ struct UsageReport: Equatable, Sendable {
                 displayTitle = shortSessionLabel(rootKey.sessionID)
             }
 
-            let orderedModels = combinedModels.sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                return lhs.key < rhs.key
-            }.map(\.key)
-
             return UsageTask(
                 id: "\(rootKey.source.rawValue):\(rootKey.sessionID)",
                 source: rootKey.source,
@@ -317,9 +318,9 @@ struct UsageReport: Equatable, Sendable {
                 directSubtotal: root.subtotal,
                 totalSubtotal: totalSubtotal,
                 steps: rootSteps,
+                totalStepCount: rootTotalSteps,
                 subagents: subagents,
-                lastActivityAt: lastActivityAt,
-                models: orderedModels
+                lastActivityAt: lastActivityAt
             )
         }.sorted { lhs, rhs in
             if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
@@ -350,14 +351,15 @@ struct UsageReport: Equatable, Sendable {
         return foundAncestor
     }
 
-    private static func sortedSteps(_ entries: [(sequence: Int, step: UsageStep)]) -> [UsageStep] {
-        entries.sorted { lhs, rhs in
+    private static func sortedSteps(_ entries: [(sequence: Int, step: UsageStep)]) -> ([UsageStep], Int) {
+        let ordered = entries.sorted { lhs, rhs in
             if lhs.step.time != rhs.step.time { return lhs.step.time > rhs.step.time }
             let leftIndex = lhs.step.stepIndex ?? -1
             let rightIndex = rhs.step.stepIndex ?? -1
             if leftIndex != rightIndex { return leftIndex > rightIndex }
             return lhs.sequence > rhs.sequence
-        }.map(\.step)
+        }
+        return (Array(ordered.prefix(maxStoredSteps).map(\.step)), ordered.count)
     }
 
     private static func shortSessionLabel(_ sessionID: String) -> String {

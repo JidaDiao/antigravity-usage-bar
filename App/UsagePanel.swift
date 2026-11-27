@@ -18,6 +18,7 @@ struct UsagePanel: View {
     @State private var expandedTasks: Set<String>
     @State private var expandedSubagents: Set<String>
     @State private var fullStepTasks: Set<String> = []
+    @State private var fullStepSubagents: Set<String> = []
     @State private var loginStatus = SMAppService.Status.notRegistered
     @State private var loginError: String?
     @AppStorage("compactTokenNumbers") private var compactNumbers = true
@@ -75,7 +76,25 @@ struct UsagePanel: View {
         .frame(width: 400)
         .background(Color(red: 0.08, green: 0.09, blue: 0.12).ignoresSafeArea())
         .tint(accent)
-        .onAppear(perform: updateLoginStatus)
+        .onAppear {
+            updateLoginStatus()
+            store.setPanelVisible(true)
+        }
+        .onDisappear {
+            store.setPanelVisible(false)
+        }
+        .onChange(of: range) {
+            fullStepTasks.removeAll()
+            fullStepSubagents.removeAll()
+        }
+        .onChange(of: report?.tasks.map(\.id) ?? []) { _, activeTaskIDs in
+            let activeSet = Set(activeTaskIDs)
+            expandedTasks.formIntersection(activeSet)
+            fullStepTasks.formIntersection(activeSet)
+            let activeSubagentIDs = Set(report?.tasks.flatMap { $0.subagents.map(\.id) } ?? [])
+            expandedSubagents.formIntersection(activeSubagentIDs)
+            fullStepSubagents.formIntersection(activeSubagentIDs)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             updateLoginStatus()
         }
@@ -412,7 +431,7 @@ struct UsagePanel: View {
 
             if !task.steps.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(task.subagents.isEmpty ? "调用过程（\(task.steps.count) 次）" : "主会话调用（\(task.steps.count) 次）")
+                    Text(task.subagents.isEmpty ? "调用过程（\(task.totalStepCount) 次）" : "主会话调用（\(task.totalStepCount) 次）")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ForEach(visibleSteps) { step in
@@ -425,6 +444,11 @@ struct UsagePanel: View {
                         .buttonStyle(.link)
                         .font(.caption2)
                     }
+                    if showAll, task.totalStepCount > task.steps.count {
+                        Text("仅展示最近 \(task.steps.count) / \(task.totalStepCount) 次调用")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
         }
@@ -435,6 +459,9 @@ struct UsagePanel: View {
 
     private func subagentSection(_ subagent: UsageSubagent) -> some View {
         let isExpanded = expandedSubagents.contains(subagent.id)
+        let showAll = fullStepSubagents.contains(subagent.id)
+        let stepLimit = 25
+        let visibleSteps = showAll ? subagent.steps : Array(subagent.steps.prefix(stepLimit))
         return VStack(alignment: .leading, spacing: 5) {
             Button {
                 if isExpanded {
@@ -465,8 +492,20 @@ struct UsagePanel: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 5) {
-                    ForEach(subagent.steps) { step in
+                    ForEach(visibleSteps) { step in
                         stepRow(step)
+                    }
+                    if !showAll, subagent.steps.count > stepLimit {
+                        Button("显示全部 \(subagent.steps.count) 次调用") {
+                            fullStepSubagents.insert(subagent.id)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                    }
+                    if showAll, subagent.totalStepCount > subagent.steps.count {
+                        Text("仅展示最近 \(subagent.steps.count) / \(subagent.totalStepCount) 次子任务调用")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .padding(.leading, 12)

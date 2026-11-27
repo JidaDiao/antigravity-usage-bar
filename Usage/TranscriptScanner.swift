@@ -14,26 +14,12 @@ actor TranscriptScanner {
         let sessionID: String
     }
 
-    private struct FileStamp: Equatable {
-        let size: off_t
-        let seconds: Int
-        let nanoseconds: Int
-        let inode: ino_t
-        let device: dev_t
-
-        init(_ info: stat) {
-            size = info.st_size
-            seconds = info.st_mtimespec.tv_sec
-            nanoseconds = info.st_mtimespec.tv_nsec
-            inode = info.st_ino
-            device = info.st_dev
-        }
-    }
-
     private struct CachedTranscript {
         let stamp: FileStamp
         let parsed: ParsedTranscript
     }
+
+    private static let skippedDirectories: Set<String> = [".git", "node_modules"]
 
     private let appRoot: URL
     private let cliRoot: URL
@@ -57,8 +43,7 @@ actor TranscriptScanner {
         var changed = metadataChanged
 
         for file in files {
-            guard let info = metadata(file.url), (info.st_mode & S_IFMT) == S_IFREG else { continue }
-            let stamp = FileStamp(info)
+            guard let stamp = FileSystemProbe.regularFileStamp(at: file.url) else { continue }
             let previous = cache[file]
             if let previous, previous.stamp == stamp {
                 nextCache[file] = previous
@@ -108,14 +93,15 @@ actor TranscriptScanner {
         var files: [Transcript] = []
         var failures = 0
 
-        if isDirectory(appRoot) {
+        if FileSystemProbe.isDirectory(appRoot.deletingLastPathComponent()),
+           FileSystemProbe.isDirectory(appRoot) {
             do {
                 for session in try manager.contentsOfDirectory(at: appRoot, includingPropertiesForKeys: nil)
-                where isDirectory(session) {
+                where FileSystemProbe.isDirectory(session) {
                     let generated = session.appending(path: ".system_generated", directoryHint: .isDirectory)
-                    guard isDirectory(generated) else { continue }
+                    guard FileSystemProbe.isDirectory(generated) else { continue }
                     let logs = generated.appending(path: "logs", directoryHint: .isDirectory)
-                    guard isDirectory(logs) else { continue }
+                    guard FileSystemProbe.isDirectory(logs) else { continue }
                     files.append(
                         Transcript(
                             url: logs.appending(path: filename),
@@ -129,7 +115,7 @@ actor TranscriptScanner {
             }
         }
 
-        if isDirectory(cliRoot) {
+        if FileSystemProbe.isDirectory(cliRoot) {
             if let entries = manager.enumerator(
                 at: cliRoot,
                 includingPropertiesForKeys: nil,
@@ -138,14 +124,27 @@ actor TranscriptScanner {
                     return true
                 }
             ) {
-                for case let url as URL in entries where url.lastPathComponent == filename {
-                    files.append(
-                        Transcript(
-                            url: url,
-                            source: .cli,
-                            sessionID: cliSessionID(for: url)
+                for case let url as URL in entries {
+                    let name = url.lastPathComponent
+                    guard let info = FileSystemProbe.lstatInfo(url) else { continue }
+                    let fileType = info.st_mode & S_IFMT
+                    if fileType == S_IFDIR {
+                        // Only skip descendants on real directories; calling skipDescendants() on
+                        // non-directories skips the remaining siblings of the parent directory.
+                        if Self.skippedDirectories.contains(name) {
+                            entries.skipDescendants()
+                        }
+                        continue
+                    }
+                    if fileType == S_IFREG, name == filename {
+                        files.append(
+                            Transcript(
+                                url: url,
+                                source: .cli,
+                                sessionID: cliSessionID(for: url)
+                            )
                         )
-                    )
+                    }
                 }
             } else {
                 failures += 1
@@ -172,19 +171,6 @@ actor TranscriptScanner {
             return directoryParts.joined(separator: "/")
         }
         return url.deletingLastPathComponent().lastPathComponent
-    }
-
-    private func isDirectory(_ url: URL) -> Bool {
-        guard let info = metadata(url) else { return false }
-        return (info.st_mode & S_IFMT) == S_IFDIR
-    }
-
-    private func metadata(_ url: URL) -> stat? {
-        var info = stat()
-        let result = url.withUnsafeFileSystemRepresentation { path in
-            path.map { lstat($0, &info) } ?? -1
-        }
-        return result == 0 ? info : nil
     }
 
     private func read(_ url: URL, matching stamp: FileStamp) throws -> Data {
