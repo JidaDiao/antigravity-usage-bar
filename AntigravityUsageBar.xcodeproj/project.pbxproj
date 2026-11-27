@@ -1,0 +1,240 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		100000000000000000000001 /* AntigravityUsageApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* AntigravityUsageApp.swift */; };
+		100000000000000000000002 /* UsagePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* UsagePanel.swift */; };
+		100000000000000000000003 /* TranscriptParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* TranscriptParser.swift */; };
+		100000000000000000000004 /* TranscriptScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* TranscriptScanner.swift */; };
+		100000000000000000000005 /* UsageReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* UsageReport.swift */; };
+		100000000000000000000006 /* TranscriptParser.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* TranscriptParser.swift */; };
+		100000000000000000000007 /* TranscriptScanner.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* TranscriptScanner.swift */; };
+		100000000000000000000008 /* UsageReport.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* UsageReport.swift */; };
+		100000000000000000000009 /* UsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000006 /* UsageTests.swift */; };
+		100000000000000000000010 /* AntigravityUsageBar.icns in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000010 /* AntigravityUsageBar.icns */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		200000000000000000000001 /* AntigravityUsageApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityUsageApp.swift; sourceTree = "<group>"; };
+		200000000000000000000002 /* UsagePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsagePanel.swift; sourceTree = "<group>"; };
+		200000000000000000000003 /* TranscriptParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptParser.swift; sourceTree = "<group>"; };
+		200000000000000000000004 /* TranscriptScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptScanner.swift; sourceTree = "<group>"; };
+		200000000000000000000005 /* UsageReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageReport.swift; sourceTree = "<group>"; };
+		200000000000000000000006 /* UsageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageTests.swift; sourceTree = "<group>"; };
+		200000000000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		200000000000000000000008 /* Antigravity Usage Bar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Antigravity Usage Bar.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		200000000000000000000009 /* AntigravityUsageBarTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AntigravityUsageBarTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		200000000000000000000010 /* AntigravityUsageBar.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AntigravityUsageBar.icns; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		300000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				300000000000000000000002 /* App */,
+				300000000000000000000003 /* Usage */,
+				300000000000000000000004 /* Tests */,
+				300000000000000000000005 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		300000000000000000000002 /* App */ = {
+			isa = PBXGroup;
+			children = (200000000000000000000001, 200000000000000000000002, 200000000000000000000007, 200000000000000000000010);
+			path = App;
+			sourceTree = "<group>";
+		};
+		300000000000000000000003 /* Usage */ = {
+			isa = PBXGroup;
+			children = (200000000000000000000003, 200000000000000000000004, 200000000000000000000005);
+			path = Usage;
+			sourceTree = "<group>";
+		};
+		300000000000000000000004 /* Tests */ = {
+			isa = PBXGroup;
+			children = (200000000000000000000006);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		300000000000000000000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (200000000000000000000008, 200000000000000000000009);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		400000000000000000000001 /* AntigravityUsageBar */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 800000000000000000000002;
+			buildPhases = (600000000000000000000001, 600000000000000000000003);
+			buildRules = ();
+			dependencies = ();
+			name = AntigravityUsageBar;
+			productName = "Antigravity Usage Bar";
+			productReference = 200000000000000000000008 /* Antigravity Usage Bar.app */;
+			productType = "com.apple.product-type.application";
+		};
+		400000000000000000000002 /* AntigravityUsageBarTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 800000000000000000000003;
+			buildPhases = (600000000000000000000002);
+			buildRules = ();
+			dependencies = ();
+			name = AntigravityUsageBarTests;
+			productName = AntigravityUsageBarTests;
+			productReference = 200000000000000000000009 /* AntigravityUsageBarTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		500000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = YES; };
+			buildConfigurationList = 800000000000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base);
+			mainGroup = 300000000000000000000001;
+			productRefGroup = 300000000000000000000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (400000000000000000000001, 400000000000000000000002);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		600000000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (100000000000000000000010);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		600000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000004, 100000000000000000000005);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		600000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (100000000000000000000006, 100000000000000000000007, 100000000000000000000008, 100000000000000000000009);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		700000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		700000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		700000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jixiaojian.antigravity-usage-board";
+				PRODUCT_NAME = "Antigravity Usage Bar";
+			};
+			name = Debug;
+		};
+		700000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jixiaojian.antigravity-usage-board";
+				PRODUCT_NAME = "Antigravity Usage Bar";
+			};
+			name = Release;
+		};
+		700000000000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jixiaojian.antigravity-usage-board.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		700000000000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jixiaojian.antigravity-usage-board.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		800000000000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (700000000000000000000001, 700000000000000000000002);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		800000000000000000000002 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (700000000000000000000003, 700000000000000000000004);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		800000000000000000000003 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (700000000000000000000005, 700000000000000000000006);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 500000000000000000000001 /* Project object */;
+}
