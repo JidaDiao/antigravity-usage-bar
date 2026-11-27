@@ -1,28 +1,72 @@
 <p align="center">
-  <img src="docs/app-icon.png" width="120" height="120" alt="Antigravity Usage Bar 应用图标">
+  <img src="docs/app-icon.png" width="112" height="112" alt="Antigravity Usage Bar 应用图标">
 </p>
 
 <h1 align="center">Antigravity Usage Bar</h1>
 
-<p align="center">在 macOS 菜单栏查看本机 Antigravity App 和 CLI 的 Token 用量。</p>
-
 <p align="center">
-  <img src="docs/menu-bar-preview.png" width="360" alt="深色用量弹窗，包含 Token 汇总、小时用量图和模型明细">
+  在 <strong>macOS 菜单栏</strong> 或 <strong>Linux 终端（CLI / TUI）</strong> 实时查看 Antigravity Token 用量、任务调用过程与当前 App 登录账号。
 </p>
 
-<p align="center"><em>界面预览使用模拟数据。</em></p>
+<p align="center">
+  <code>macOS 15+ 原生 SwiftUI</code> · <code>Linux 终端 256 色 TUI &amp; CLI</code> · <code>纯本地只读</code> · <code>零第三方依赖</code>
+</p>
 
-## 使用
+---
 
-启动后，点击菜单栏的仪表图标。用「今天」「7 天」「30 天」「全部」切换范围，再用「模型」或「来源」查看明细。底部的「登录时启动」开关由 macOS 管理。
+## 效果预览
 
-- 时间范围使用 `Asia/Shanghai` 日历。今天按小时汇总，其余范围按天汇总。
-- 总 Token 为输入、输出和缓存读取之和。缓存占输入为缓存读取 ÷（输入 + 缓存读取）。分母为零时显示「—」。
-- 每 5 秒检查日志文件状态。只有文件变化时才重新读取，点击刷新按钮可以立即检查。
+### Linux 终端交互式仪表盘（CLI / TUI）
 
-## 构建并安装
+支持大号粗线框数字滚动、小时/按日梯度走势图、逐时段游标检视、`K/M` 与精确个位一键切换、按任务展开主会话与子 Agent 逐轮调用过程，以及侧边快捷键抽屉。
 
-需要 **macOS 15 或更新版本**和 **Xcode 16 或更新版本**。使用 SwiftUI、Charts 和 ServiceManagement，无第三方依赖。
+<p align="center">
+  <img src="docs/linux-tui-demo.gif" width="820" alt="Linux 终端仪表盘动画演示：包含大号数字入场、走势游标、K/M 与精确切换、任务逐轮调用过程及快捷键抽屉">
+</p>
+
+### macOS 菜单栏面板
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/menu-bar-preview.png" width="350" alt="macOS 深色用量弹窗：总 Token、输入输出缓存拆分、模型与工具调用、走势图与模型排行"><br>
+      <sub><b>总览与模型排行</b>（统一 K/M/B/T 单位，悬停查看精确原值）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/menu-bar-tasks-preview.png" width="350" alt="macOS 任务过程视图：按任务聚合主会话与子 Agent，并展开逐轮调用与工具明细"><br>
+      <sub><b>任务与调用过程</b>（父子 Agent 归组，展开查看每轮模型与工具）</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><em>以上界面截图与终端动画均使用模拟数据生成。</em></p>
+
+---
+
+## 核心特性
+
+- **专业统一的 Token 单位**：macOS 与 Linux 全界面（总览、输入/输出/缓存拆分、排行榜、走势图 Y 轴）统一采用 `K / M / B / T` 紧凑单位，同时支持一键切换精确个位（macOS 右上角 `K/M` 按钮 + 全字段悬停原值；Linux 仪表盘 `U` 键与 `--exact` 参数）。
+- **模型调用与工具调用拆分**：明确区分「模型调用（`PLANNER_RESPONSE` 轮次）」「工具调用（`tool_calls` 次数）」与「用户提问（`USER_INPUT` 次数）」，避免任务内多步并行工具调用带来的口径困惑。
+- **任务与子 Agent 调用过程可查**：只读结合 `conversation_summaries.db` 获取真实会话标题与父子关系，自动将子 Agent 归入所属主任务汇总（无重复计数）；点击/回车可展开逐轮调用明细（时间、`#step`、模型、入/出/缓 Token 及去重工具列表）。
+- **原生双端体验**：macOS 采用 SwiftUI + Charts + ServiceManagement；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
+- **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity App 显示名与邮箱；全部日志与数据库均以只读方式本地处理，不修改文件、不上传外部服务器。
+
+---
+
+## macOS 使用与安装
+
+### 使用说明
+
+启动后点击菜单栏仪表图标即可打开面板：
+
+- **时间范围**：支持「今天」「7 天」「30 天」「全部」，按 `Asia/Shanghai` 日历统计；今天按小时汇总，其余范围按天汇总。
+- **单位与精度**：默认显示 `K / M / B / T`，鼠标悬停任意数字可看精确个位；点击卡片右上角 `K/M` / `精确` 可全局切换显示模式。
+- **三维度明细**：在「模型」「任务」「来源」之间切换；在「任务」页签点击任意任务可展开该任务的 Token 拆分、子任务分组与逐轮调用过程。
+- **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮可立即更新；底部「登录时启动」由 macOS `SMAppService` 管理。
+
+### 构建并安装
+
+需要 **macOS 15 或更新版本** 和 **Xcode 16 或更新版本**。
 
 ```sh
 git clone https://github.com/JidaDiao/antigravity-usage-bar.git
@@ -34,28 +78,108 @@ xcodebuild -project AntigravityUsageBar.xcodeproj -scheme AntigravityUsageBar \
   -derivedDataPath "$build_dir" build
 ```
 
-首次安装时，把构建产物复制到用户的 Applications 目录并启动。
+复制到 `~/Applications` 并启动（升级时先退出旧进程再覆盖）：
 
 ```sh
+pkill -x "Antigravity Usage Bar" || true
 mkdir -p "$HOME/Applications"
 app="$HOME/Applications/Antigravity Usage Bar.app"
-test ! -e "$app" &&
-  ditto --noextattr --norsrc "$build_dir/Build/Products/Release/Antigravity Usage Bar.app" "$app" &&
-  open "$app"
+rm -rf "$app"
+ditto --noextattr --norsrc "$build_dir/Build/Products/Release/Antigravity Usage Bar.app" "$app"
+open "$app"
 ```
 
-也可用 Xcode 打开 `AntigravityUsageBar.xcodeproj`，选择 `AntigravityUsageBar` scheme 运行。用 **Product → Test** 可运行解析与聚合测试。
+也可用 Xcode 打开 `AntigravityUsageBar.xcodeproj`，选择 `AntigravityUsageBar` scheme 运行或通过 **Product → Test** 执行测试。
 
-## 数据来源
+---
 
-| 来源 | 读取范围 |
+## Linux 终端版本（CLI / TUI）
+
+### 安装与后台服务
+
+需要 **Python 3.9 或更新版本** 和系统 `tzdata`（无任何第三方 pip 依赖）。交互式仪表盘使用标准库 `curses` 与 UTF-8 终端；启用后台缓存服务时需 `systemd` 用户会话。请使用运行 Antigravity 的同一 Linux 用户安装：
+
+```sh
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+install -m 0755 Linux/agy_usage.py "$HOME/.local/bin/agy-usage"
+install -m 0644 Linux/agy-usage.service "$HOME/.config/systemd/user/agy-usage.service"
+systemctl --user daemon-reload
+systemctl --user enable --now agy-usage.service
+```
+
+> 升级旧版安装后，请执行 `systemctl --user restart agy-usage.service` 让后台快照升级到最新格式。
+
+### 交互式仪表盘快捷键
+
+将 `$HOME/.local/bin` 加入 `PATH` 后直接运行 `agy-usage` 即可进入全屏交互式仪表盘（后台服务未启动时自动回退直读本机日志）：
+
+| 按键 | 操作 |
 | --- | --- |
-| App | `~/.gemini/antigravity/brain/<session>/.system_generated/logs/transcript_full.jsonl` |
-| CLI | `~/.gemini/antigravity-cli` 下的 `transcript_full.jsonl` |
+| `1` – `4` | 切换今天 / 7 天 / 30 天 / 全部 |
+| `S` | 筛选全部来源 / App / CLI |
+| `U` | 切换 `K/M/B/T` 紧凑单位与精确个位显示 |
+| `Tab` | 在「用量走势 / 调用过程」与「Token 排行」之间切换焦点 |
+| `←` `→` / `h` `l` | 走势焦点：逐时段检视明细；排行焦点：切换 模型 / 任务 / 来源 |
+| `↑` `↓` / `k` `j` | 排行焦点：上下选择条目；调用过程焦点：上下滚动步骤与子任务 |
+| `Enter` | 模型/来源：只看选中项走势；任务：展开该任务的「调用过程」视图 |
+| `R` | 立即刷新用量与登录账号 |
+| `?` | 打开/关闭侧边快捷键抽屉 |
+| `Esc` / `Q` | 关闭抽屉 / 退出钻取返回全部 / 退出仪表盘 |
 
-只统计以换行结束且含 Token 字段的 `PLANNER_RESPONSE`。零 Token 响应仍计入响应次数，App 与 CLI 的同名会话各自计数，模型名保留日志原值。
+### 命令行一次性查询与 SSH 远程查看
 
-用量来自这些本机响应记录。应用不访问网络、不监听端口，也不读取会话正文、数据库或凭据。它不修改 Antigravity 的文件。
+```sh
+agy-usage                          # 启动全屏 256 色交互式仪表盘（默认今天）
+agy-usage --range 7d --source app  # 指定初始时间范围与来源
+agy-usage --plain                  # 一次性紧凑文本报告（含按模型 / 按任务 / 按来源）
+agy-usage --plain --exact          # 一次性精确个位文本报告
+agy-usage --range all --json       # 输出 JSON（含 overall、models、sources、tasks）
+agy-usage account                  # 查看当前本机 Antigravity App 显示名与邮箱
+agy-usage account --json
+```
+
+使用 Mac App 的 **Connect over SSH** 连接远端开发机时，用量日志写在 Linux 用户的 `~/.gemini`。在远端安装 `agy-usage` 后，即可直接通过 SSH 别名查看（若远端使用 Bash，建议将 `$HOME/.local/bin` 的 `PATH` 导出放在 `~/.bashrc` 交互式检查之前）：
+
+```sh
+ssh -t devbox agy-usage
+ssh devbox agy-usage --range 7d --plain
+ssh devbox agy-usage account
+```
+
+后台服务每 5 秒刷新一次快照；如需在断开最后一个 SSH 会话后继续保持采集，可执行 `loginctl enable-linger "$USER"`。常用服务管理命令：
+
+```sh
+systemctl --user status agy-usage.service
+systemctl --user restart agy-usage.service
+systemctl --user disable --now agy-usage.service
+```
+
+---
+
+## 数据来源与统计口径
+
+| 来源 | 用量日志 | 会话元数据（只读） |
+| --- | --- | --- |
+| App | `~/.gemini/antigravity/brain/<session>/.system_generated/logs/transcript_full.jsonl` | `~/.gemini/antigravity/conversation_summaries.db` |
+| CLI | `~/.gemini/antigravity-cli` 下的 `transcript_full.jsonl` | `~/.gemini/antigravity-cli/conversation_summaries.db` |
+
+- **总 Token** = 输入 + 输出 + 缓存读取；**缓存占输入** = 缓存读取 ÷（输入 + 缓存读取），分母为零时显示「—」。
+- 只统计以换行结束且含 Token 字段的 `PLANNER_RESPONSE`（每轮响应计 1 次模型调用，并累加其 `tool_calls` 数量）；同时统计 `USER_INPUT` 作为用户提问次数。
+- Antigravity 在单轮模型响应彻底结束并落盘后才写入 `transcript_full.jsonl`，因此长耗时思考/输出中的调用会在该轮完成后出现；未写入 `transcript_full.jsonl` 的内部辅助调用无法统计。
+- App 与 CLI 的同名会话独立计数；日志被 Antigravity 清理后，对应用量会从报表移除。
+
+---
+
+## 开发测试
+
+```sh
+# macOS 单元测试
+xcodebuild -project AntigravityUsageBar.xcodeproj -scheme AntigravityUsageBar \
+  -destination 'platform=macOS' test
+
+# Linux 单元测试
+python3 -B -m unittest discover -s Linux -v
+```
 
 ## 许可证
 
