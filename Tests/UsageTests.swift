@@ -1,10 +1,28 @@
 import Foundation
+import SQLite3
 import XCTest
 
 @MainActor
 final class UsageTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_767_312_000) // 2026-01-02 00:00 UTC
     private let model = "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"
+
+    func testAccountIdentityRequiresReportedNameAndEmail() throws {
+        let decoder = JSONDecoder()
+        let identity = try decoder.decode(AppAccountIdentity.self, from: Data(
+            #"{"name":" 测试账号 ","email":"developer@example.test","ignored":"other"}"#.utf8
+        ))
+        XCTAssertEqual(identity.name, "测试账号")
+        XCTAssertEqual(identity.email, "developer@example.test")
+
+        for identity in [
+            #"{"email":"developer@example.test"}"#,
+            #"{"name":"测试账号","email":"  "}"#,
+            #"{"name":"测试账号","email":"developer@example.test\nextra"}"#,
+        ] {
+            XCTAssertThrowsError(try decoder.decode(AppAccountIdentity.self, from: Data(identity.utf8)))
+        }
+    }
 
     func testOnlyCompleteResponseLinesWithTokenFieldsAreCounted() {
         let lines = [
@@ -128,6 +146,210 @@ final class UsageTests: XCTestCase {
         let removed = await scanner.refresh(now: now.addingTimeInterval(86_400))
         XCTAssertEqual(removed?.fileCount, 0)
         XCTAssertEqual(removed?.reports[.all]?.overall.responses, 0)
+    }
+
+    func testTokenFormatterCompactExactAndBoundaryPromotion() {
+        XCTAssertEqual(TokenFormatter.compact(0), "0")
+        XCTAssertEqual(TokenFormatter.compact(999), "999")
+        XCTAssertEqual(TokenFormatter.compact(1_000), "1K")
+        XCTAssertEqual(TokenFormatter.compact(1_500), "1.5K")
+        XCTAssertEqual(TokenFormatter.compact(23_207), "23.21K")
+        XCTAssertEqual(TokenFormatter.compact(294_757), "294.8K")
+        XCTAssertEqual(TokenFormatter.compact(999_960), "1M")
+        XCTAssertEqual(TokenFormatter.compact(5_000_000), "5M")
+        XCTAssertEqual(TokenFormatter.compact(14_509_447), "14.51M")
+        XCTAssertEqual(TokenFormatter.compact(999_960_000), "1B")
+        XCTAssertEqual(TokenFormatter.compact(1_234_567_890), "1.23B")
+        XCTAssertEqual(TokenFormatter.compact(1_500_000_000_000), "1.5T")
+        XCTAssertEqual(TokenFormatter.exact(Decimal(14_509_447)), "14,509,447")
+        XCTAssertEqual(TokenFormatter.exact(43), "43")
+
+        XCTAssertEqual(TokenFormatter.compactAxis(0), "0")
+        XCTAssertEqual(TokenFormatter.compactAxis(500), "500")
+        XCTAssertEqual(TokenFormatter.compactAxis(5_000_000), "5M")
+        XCTAssertEqual(TokenFormatter.compactAxis(15_000_000), "15M")
+        XCTAssertEqual(TokenFormatter.compactAxis(999_960), "1M")
+        XCTAssertEqual(TokenFormatter.compactAxis(.nan), "0")
+    }
+
+    func testTranscriptParserExtractsToolCallsStepIndexAndUserInputs() {
+        let lines = [
+            #"{"type":"USER_INPUT","step_index":0,"created_at":"2026-01-01T16:10:00Z","input_tokens":999}"#,
+            response(
+                "2026-01-01T16:10:01Z",
+                fields: #","step_index":1,"input_tokens":100,"output_tokens":50,"cache_read_tokens":200,"tool_calls":[{"name":"edit_file"},{"name":"read_file"},{"name":"edit_file"},{"name":"  "},{}]"#
+            ),
+            response(
+                "2026-01-01T16:10:05Z",
+                fields: #","step_index":4,"input_tokens":20,"tool_calls":17"#
+            ),
+            "",
+        ]
+        let parsed = TranscriptParser.parseTranscript(
+            Data(lines.joined(separator: "\n").utf8),
+            source: .app,
+            sessionID: "session-alpha"
+        )
+        XCTAssertEqual(parsed.userInputs.count, 1)
+        XCTAssertEqual(parsed.userInputs.first?.sessionID, "session-alpha")
+        XCTAssertEqual(parsed.responses.count, 2)
+        XCTAssertEqual(parsed.responses[0].stepIndex, 1)
+        XCTAssertEqual(parsed.responses[0].toolCalls, ["edit_file", "read_file", "edit_file"])
+        XCTAssertEqual(parsed.responses[1].stepIndex, 4)
+        XCTAssertEqual(parsed.responses[1].toolCalls, [])
+
+        let report = UsageReport(responses: parsed.responses, userInputs: parsed.userInputs, range: .today, now: now)
+        XCTAssertEqual(report.overall.userPrompts, 1)
+        XCTAssertEqual(report.overall.responses, 2)
+        XCTAssertEqual(report.overall.toolCalls, 3)
+        XCTAssertEqual(report.tasks.count, 1)
+        XCTAssertEqual(report.tasks[0].steps.map(\.stepIndex), [4, 1])
+        XCTAssertEqual(
+            report.tasks[0].steps.last?.toolSummaries,
+            [UsageToolSummary(name: "edit_file", count: 2), UsageToolSummary(name: "read_file", count: 1)]
+        )
+    }
+
+    func testReportGroupsSubagentsHandlesOrphansAndGuardsCycles() throws {
+        let t1 = try Date.ISO8601FormatStyle().parse("2026-01-01T16:10:00Z")
+        let t2 = try Date.ISO8601FormatStyle().parse("2026-01-01T16:11:00Z")
+        let t3 = try Date.ISO8601FormatStyle().parse("2026-01-01T16:12:00Z")
+        let t4 = try Date.ISO8601FormatStyle().parse("2026-01-01T16:13:00Z")
+
+        let responses = [
+            UsageResponse(time: t1, model: "gemini-4-neon", source: .app, tokens: TokenCounts(input: 100, output: 20, cache: 800), sessionID: "root", stepIndex: 1, toolCalls: ["invoke_subagent"]),
+            UsageResponse(time: t2, model: "gemini-4-flash", source: .app, tokens: TokenCounts(input: 50, output: 10, cache: 100), sessionID: "child", stepIndex: 1, toolCalls: ["read_file", "read_file"]),
+            UsageResponse(time: t3, model: "claude-opus", source: .app, tokens: TokenCounts(input: 40, output: 5, cache: 0), sessionID: "orphan", stepIndex: 1, toolCalls: []),
+            UsageResponse(time: t4, model: "gemini-4-neon", source: .app, tokens: TokenCounts(input: 10, output: 2, cache: 0), sessionID: "cycle-a", stepIndex: 1, toolCalls: []),
+        ]
+        let metadata: [SessionKey: SessionMetadata] = [
+            SessionKey(source: .app, sessionID: "root"): SessionMetadata(title: "主任务", parentSessionID: nil, agentName: nil),
+            SessionKey(source: .app, sessionID: "child"): SessionMetadata(title: nil, parentSessionID: "root", agentName: "research"),
+            SessionKey(source: .app, sessionID: "inactive-parent"): SessionMetadata(title: "昨天的任务", parentSessionID: nil, agentName: nil),
+            SessionKey(source: .app, sessionID: "orphan"): SessionMetadata(title: nil, parentSessionID: "inactive-parent", agentName: "browser"),
+            SessionKey(source: .app, sessionID: "cycle-a"): SessionMetadata(title: "循环测试", parentSessionID: "cycle-b", agentName: nil),
+            SessionKey(source: .app, sessionID: "cycle-b"): SessionMetadata(title: "循环B", parentSessionID: "cycle-a", agentName: nil),
+        ]
+
+        let report = UsageReport(responses: responses, sessionMetadata: metadata, range: .today, now: now)
+        XCTAssertEqual(report.tasks.count, 3)
+
+        let totalFromTasks = report.tasks.reduce(Decimal(0)) { $0 + $1.totalSubtotal.tokens.total }
+        XCTAssertEqual(totalFromTasks, report.overall.tokens.total)
+        XCTAssertEqual(report.tasks.reduce(0) { $0 + $1.totalSubtotal.responses }, report.overall.responses)
+        XCTAssertEqual(report.tasks.reduce(0) { $0 + $1.totalSubtotal.toolCalls }, report.overall.toolCalls)
+
+        let rootTask = try XCTUnwrap(report.tasks.first { $0.sessionID == "root" })
+        XCTAssertEqual(rootTask.displayTitle, "主任务")
+        XCTAssertEqual(rootTask.directSubtotal.responses, 1)
+        XCTAssertEqual(rootTask.totalSubtotal.responses, 2)
+        XCTAssertEqual(rootTask.totalSubtotal.toolCalls, 3)
+        XCTAssertEqual(rootTask.totalSubtotal.tokens.total, 1080)
+        XCTAssertEqual(rootTask.subagents.count, 1)
+        XCTAssertEqual(rootTask.subagents[0].displayName, "research")
+        XCTAssertEqual(rootTask.subagents[0].subtotal.tokens.total, 160)
+
+        let orphanTask = try XCTUnwrap(report.tasks.first { $0.sessionID == "orphan" })
+        XCTAssertEqual(orphanTask.displayTitle, "子任务 · browser")
+        XCTAssertEqual(orphanTask.agentName, "browser")
+        XCTAssertEqual(orphanTask.parentTitle, "昨天的任务")
+    }
+
+    func testScannerReadsSQLiteMetadataAndRefreshesWhenWALUpdates() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let parentPath = "antigravity/brain/parent-1/.system_generated/logs/transcript_full.jsonl"
+        let childPath = "antigravity/brain/child-1/.system_generated/logs/transcript_full.jsonl"
+        let parentLog = [
+            #"{"type":"USER_INPUT","step_index":0,"created_at":"2026-01-01T16:20:00Z"}"#,
+            response("2026-01-01T16:20:01Z", fields: #","step_index":1,"input_tokens":1000,"output_tokens":200,"tool_calls":[{"name":"invoke_subagent"}]"#),
+            "",
+        ].joined(separator: "\n")
+        let childLog = response(
+            "2026-01-01T16:20:05Z",
+            fields: #","step_index":1,"input_tokens":500,"cache_read_tokens":300,"tool_calls":[{"name":"read_file"}]"#
+        ) + "\n"
+        try write(parentLog, to: parentPath, under: root)
+        try write(childLog, to: childPath, under: root)
+
+        let dbURL = root.appending(path: "antigravity/conversation_summaries.db")
+        try writeSummariesDatabase(
+            at: dbURL,
+            rows: [
+                ("parent-1", "优化 macOS 统计面板", "", ""),
+                ("child-1", "", "parent-1", "research"),
+            ]
+        )
+
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let firstRefresh = await scanner.refresh(now: now)
+        let first = try XCTUnwrap(firstRefresh)
+        let report = try XCTUnwrap(first.reports[.today])
+        XCTAssertEqual(report.overall.userPrompts, 1)
+        XCTAssertEqual(report.overall.responses, 2)
+        XCTAssertEqual(report.overall.toolCalls, 2)
+        XCTAssertEqual(report.tasks.count, 1)
+        XCTAssertEqual(report.tasks[0].displayTitle, "优化 macOS 统计面板")
+        XCTAssertEqual(report.tasks[0].subagents.map(\.displayName), ["research"])
+        XCTAssertEqual(report.tasks[0].totalSubtotal.tokens.total, 2000)
+
+        let unchangedRefresh = await scanner.refresh(now: now)
+        XCTAssertNil(unchangedRefresh)
+
+        try updateSummaryTitle(at: dbURL, conversationID: "parent-1", title: "已更新标题")
+        let updatedRefresh = await scanner.refresh(now: now)
+        let refreshed = try XCTUnwrap(updatedRefresh)
+        XCTAssertEqual(refreshed.reports[.today]?.tasks.first?.displayTitle, "已更新标题")
+    }
+
+    private func writeSummariesDatabase(at url: URL, rows: [(String, String, String, String)]) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path(percentEncoded: false), &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(
+            sqlite3_exec(
+                db,
+                """
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT ''
+                );
+                """,
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+        let sql = "INSERT INTO conversation_summaries (conversation_id, title, parent_conversation_id, agent_name) VALUES (?, ?, ?, ?);"
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (id, title, parent, agent) in rows {
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, title, -1, transient)
+            sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            sqlite3_bind_text(stmt, 4, agent, -1, transient)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+    }
+
+    private func updateSummaryTitle(at url: URL, conversationID: String, title: String) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path(percentEncoded: false), &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?;"
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, title, -1, transient)
+        sqlite3_bind_text(stmt, 2, conversationID, -1, transient)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
     }
 
     private func response(_ timestamp: String, fields: String) -> String {

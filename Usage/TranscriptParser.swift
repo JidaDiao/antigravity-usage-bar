@@ -5,6 +5,11 @@ enum UsageSource: String, CaseIterable, Sendable {
     case cli = "CLI"
 }
 
+struct SessionKey: Hashable, Sendable {
+    let source: UsageSource
+    let sessionID: String
+}
+
 struct TokenCounts: Equatable, Sendable {
     var input: Decimal = 0
     var output: Decimal = 0
@@ -29,13 +34,48 @@ struct UsageResponse: Equatable, Sendable {
     let model: String?
     let source: UsageSource
     let tokens: TokenCounts
+    let sessionID: String
+    let stepIndex: Int?
+    let toolCalls: [String]
+
+    init(
+        time: Date,
+        model: String?,
+        source: UsageSource,
+        tokens: TokenCounts,
+        sessionID: String = "",
+        stepIndex: Int? = nil,
+        toolCalls: [String] = []
+    ) {
+        self.time = time
+        self.model = model
+        self.source = source
+        self.tokens = tokens
+        self.sessionID = sessionID
+        self.stepIndex = stepIndex
+        self.toolCalls = toolCalls
+    }
+}
+
+struct UsageUserInput: Equatable, Sendable {
+    let time: Date
+    let source: UsageSource
+    let sessionID: String
+}
+
+struct ParsedTranscript: Equatable, Sendable {
+    let responses: [UsageResponse]
+    let userInputs: [UsageUserInput]
 }
 
 enum TranscriptParser {
-    private struct Record: Decodable {
-        let time: Date
-        let model: String?
-        let tokens: TokenCounts
+    private struct ToolCallItem: Decodable {
+        let name: String?
+    }
+
+    private enum ParsedLine: Decodable {
+        case response(time: Date, model: String?, tokens: TokenCounts, stepIndex: Int?, toolCalls: [String])
+        case userInput(time: Date)
 
         private enum CodingKeys: String, CodingKey {
             case type, model
@@ -43,29 +83,64 @@ enum TranscriptParser {
             case input = "input_tokens"
             case output = "output_tokens"
             case cache = "cache_read_tokens"
+            case stepIndex = "step_index"
+            case toolCalls = "tool_calls"
         }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
-            guard try fields.decode(String.self, forKey: .type) == "PLANNER_RESPONSE" else {
+            let type = try fields.decode(String.self, forKey: .type)
+
+            switch type {
+            case "PLANNER_RESPONSE":
+                let input = try fields.decodeIfPresent(Int64.self, forKey: .input)
+                let output = try fields.decodeIfPresent(Int64.self, forKey: .output)
+                let cache = try fields.decodeIfPresent(Int64.self, forKey: .cache)
+                guard input != nil || output != nil || cache != nil,
+                      (input ?? 0) >= 0, (output ?? 0) >= 0, (cache ?? 0) >= 0 else {
+                    throw SkippedRecord.irrelevant
+                }
+                let time = try Self.parseTimestamp(from: fields)
+                let model = try fields.decodeIfPresent(String.self, forKey: .model)
+                let stepIndex = try? fields.decodeIfPresent(Int.self, forKey: .stepIndex)
+                let toolCalls: [String]
+                if let decodedTools = try? fields.decodeIfPresent([ToolCallItem].self, forKey: .toolCalls) {
+                    toolCalls = decodedTools.compactMap { item in
+                        guard let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !name.isEmpty else {
+                            return nil
+                        }
+                        return name
+                    }
+                } else {
+                    toolCalls = []
+                }
+                let tokens = TokenCounts(
+                    input: Decimal(input ?? 0),
+                    output: Decimal(output ?? 0),
+                    cache: Decimal(cache ?? 0)
+                )
+                self = .response(
+                    time: time,
+                    model: model,
+                    tokens: tokens,
+                    stepIndex: stepIndex,
+                    toolCalls: toolCalls
+                )
+
+            case "USER_INPUT":
+                let time = try Self.parseTimestamp(from: fields)
+                self = .userInput(time: time)
+
+            default:
                 throw SkippedRecord.irrelevant
             }
-            let input = try fields.decodeIfPresent(Int64.self, forKey: .input)
-            let output = try fields.decodeIfPresent(Int64.self, forKey: .output)
-            let cache = try fields.decodeIfPresent(Int64.self, forKey: .cache)
-            guard input != nil || output != nil || cache != nil,
-                  (input ?? 0) >= 0, (output ?? 0) >= 0, (cache ?? 0) >= 0 else {
-                throw SkippedRecord.irrelevant
-            }
+        }
+
+        private static func parseTimestamp(from fields: KeyedDecodingContainer<CodingKeys>) throws -> Date {
             let timestamp = try fields.decode(String.self, forKey: .time)
             let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-            time = try (try? fractional.parse(timestamp)) ?? Date.ISO8601FormatStyle().parse(timestamp)
-            model = try fields.decodeIfPresent(String.self, forKey: .model)
-            tokens = TokenCounts(
-                input: Decimal(input ?? 0),
-                output: Decimal(output ?? 0),
-                cache: Decimal(cache ?? 0)
-            )
+            return try (try? fractional.parse(timestamp)) ?? Date.ISO8601FormatStyle().parse(timestamp)
         }
     }
 
@@ -73,20 +148,38 @@ enum TranscriptParser {
         case irrelevant
     }
 
-    static func parse(_ data: Data, source: UsageSource) -> [UsageResponse] {
+    static func parse(_ data: Data, source: UsageSource, sessionID: String = "") -> [UsageResponse] {
+        parseTranscript(data, source: source, sessionID: sessionID).responses
+    }
+
+    static func parseTranscript(_ data: Data, source: UsageSource, sessionID: String = "") -> ParsedTranscript {
         let decoder = JSONDecoder()
         var responses: [UsageResponse] = []
+        var userInputs: [UsageUserInput] = []
         var start = data.startIndex
 
         // A writer may have appended a valid JSON object without committing its newline yet.
         while let newline = data[start...].firstIndex(of: 0x0A) {
-            if newline > start, let record = try? decoder.decode(Record.self, from: data[start..<newline]) {
-                responses.append(
-                    UsageResponse(time: record.time, model: record.model, source: source, tokens: record.tokens)
-                )
+            if newline > start, let line = try? decoder.decode(ParsedLine.self, from: data[start..<newline]) {
+                switch line {
+                case let .response(time, model, tokens, stepIndex, toolCalls):
+                    responses.append(
+                        UsageResponse(
+                            time: time,
+                            model: model,
+                            source: source,
+                            tokens: tokens,
+                            sessionID: sessionID,
+                            stepIndex: stepIndex,
+                            toolCalls: toolCalls
+                        )
+                    )
+                case let .userInput(time):
+                    userInputs.append(UsageUserInput(time: time, source: source, sessionID: sessionID))
+                }
             }
             start = data.index(after: newline)
         }
-        return responses
+        return ParsedTranscript(responses: responses, userInputs: userInputs)
     }
 }

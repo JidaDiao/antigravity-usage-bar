@@ -16,6 +16,12 @@
 		100000000000000000000008 /* UsageReport.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* UsageReport.swift */; };
 		100000000000000000000009 /* UsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000006 /* UsageTests.swift */; };
 		100000000000000000000010 /* AntigravityUsageBar.icns in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000010 /* AntigravityUsageBar.icns */; };
+		100000000000000000000011 /* AppAccountReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* AppAccountReader.swift */; };
+		100000000000000000000012 /* AppAccountReader.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* AppAccountReader.swift */; };
+		100000000000000000000013 /* TokenFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000012 /* TokenFormatter.swift */; };
+		100000000000000000000014 /* TokenFormatter.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000012 /* TokenFormatter.swift */; };
+		100000000000000000000015 /* SessionMetadataReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* SessionMetadataReader.swift */; };
+		100000000000000000000016 /* SessionMetadataReader.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* SessionMetadataReader.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -29,6 +35,9 @@
 		200000000000000000000008 /* Antigravity Usage Bar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Antigravity Usage Bar.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000000000000000000009 /* AntigravityUsageBarTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AntigravityUsageBarTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		200000000000000000000010 /* AntigravityUsageBar.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AntigravityUsageBar.icns; sourceTree = "<group>"; };
+		200000000000000000000011 /* AppAccountReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAccountReader.swift; sourceTree = "<group>"; };
+		200000000000000000000012 /* TokenFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TokenFormatter.swift; sourceTree = "<group>"; };
+		200000000000000000000013 /* SessionMetadataReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMetadataReader.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -50,7 +59,7 @@
 		};
 		300000000000000000000003 /* Usage */ = {
 			isa = PBXGroup;
-			children = (200000000000000000000003, 200000000000000000000004, 200000000000000000000005);
+			children = (200000000000000000000003, 200000000000000000000004, 200000000000000000000005, 200000000000000000000011, 200000000000000000000012, 200000000000000000000013);
 			path = Usage;
 			sourceTree = "<group>";
 		};
@@ -123,13 +132,13 @@
 		600000000000000000000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000004, 100000000000000000000005);
+			files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000004, 100000000000000000000005, 100000000000000000000011, 100000000000000000000013, 100000000000000000000015);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		600000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (100000000000000000000006, 100000000000000000000007, 100000000000000000000008, 100000000000000000000009);
+			files = (100000000000000000000006, 100000000000000000000007, 100000000000000000000008, 100000000000000000000009, 100000000000000000000012, 100000000000000000000014, 100000000000000000000016);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */

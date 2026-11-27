@@ -11,6 +11,7 @@ actor TranscriptScanner {
     private struct Transcript: Hashable {
         let url: URL
         let source: UsageSource
+        let sessionID: String
     }
 
     private struct FileStamp: Equatable {
@@ -31,12 +32,13 @@ actor TranscriptScanner {
 
     private struct CachedTranscript {
         let stamp: FileStamp
-        let responses: [UsageResponse]
+        let parsed: ParsedTranscript
     }
 
     private let appRoot: URL
     private let cliRoot: URL
     private let filename = "transcript_full.jsonl"
+    private var metadataReader: SessionMetadataReader
     private var cache: [Transcript: CachedTranscript] = [:]
     private var previousDay: Date?
     private var previousFailures = 0
@@ -44,13 +46,15 @@ actor TranscriptScanner {
     init(geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini")) {
         appRoot = geminiRoot.appending(path: "antigravity/brain", directoryHint: .isDirectory)
         cliRoot = geminiRoot.appending(path: "antigravity-cli", directoryHint: .isDirectory)
+        metadataReader = SessionMetadataReader(geminiRoot: geminiRoot)
     }
 
     func refresh(now: Date = .now) -> UsageSnapshot? {
         let (files, discoveryFailures) = discover()
+        let (sessionMetadata, metadataChanged) = metadataReader.refresh()
         var failures = discoveryFailures
         var nextCache: [Transcript: CachedTranscript] = [:]
-        var changed = false
+        var changed = metadataChanged
 
         for file in files {
             guard let info = metadata(file.url), (info.st_mode & S_IFMT) == S_IFREG else { continue }
@@ -65,7 +69,7 @@ actor TranscriptScanner {
                 let data = try read(file.url, matching: stamp)
                 nextCache[file] = CachedTranscript(
                     stamp: stamp,
-                    responses: TranscriptParser.parse(data, source: file.source)
+                    parsed: TranscriptParser.parseTranscript(data, source: file.source, sessionID: file.sessionID)
                 )
                 changed = true
             } catch {
@@ -82,9 +86,19 @@ actor TranscriptScanner {
         previousDay = day
         previousFailures = failures
 
-        let responses = cache.values.flatMap(\.responses)
+        let responses = cache.values.flatMap(\.parsed.responses)
+        let userInputs = cache.values.flatMap(\.parsed.userInputs)
         let reports = Dictionary(uniqueKeysWithValues: UsageRange.allCases.map { range in
-            (range, UsageReport(responses: responses, range: range, now: now))
+            (
+                range,
+                UsageReport(
+                    responses: responses,
+                    userInputs: userInputs,
+                    sessionMetadata: sessionMetadata,
+                    range: range,
+                    now: now
+                )
+            )
         })
         return UsageSnapshot(reports: reports, fileCount: cache.count, readFailures: failures)
     }
@@ -102,7 +116,13 @@ actor TranscriptScanner {
                     guard isDirectory(generated) else { continue }
                     let logs = generated.appending(path: "logs", directoryHint: .isDirectory)
                     guard isDirectory(logs) else { continue }
-                    files.append(Transcript(url: logs.appending(path: filename), source: .app))
+                    files.append(
+                        Transcript(
+                            url: logs.appending(path: filename),
+                            source: .app,
+                            sessionID: session.lastPathComponent
+                        )
+                    )
                 }
             } catch {
                 failures += 1
@@ -119,13 +139,39 @@ actor TranscriptScanner {
                 }
             ) {
                 for case let url as URL in entries where url.lastPathComponent == filename {
-                    files.append(Transcript(url: url, source: .cli))
+                    files.append(
+                        Transcript(
+                            url: url,
+                            source: .cli,
+                            sessionID: cliSessionID(for: url)
+                        )
+                    )
                 }
             } else {
                 failures += 1
             }
         }
         return (files, failures)
+    }
+
+    private func cliSessionID(for url: URL) -> String {
+        let rootParts = cliRoot.standardizedFileURL.pathComponents
+        let fileParts = url.standardizedFileURL.pathComponents
+        let relative = fileParts.starts(with: rootParts)
+            ? Array(fileParts.dropFirst(rootParts.count))
+            : fileParts
+
+        if let brainIndex = relative.firstIndex(of: "brain"), brainIndex + 1 < relative.count {
+            let candidate = relative[brainIndex + 1]
+            if candidate != filename, !candidate.isEmpty {
+                return candidate
+            }
+        }
+        let directoryParts = relative.dropLast()
+        if !directoryParts.isEmpty {
+            return directoryParts.joined(separator: "/")
+        }
+        return url.deletingLastPathComponent().lastPathComponent
     }
 
     private func isDirectory(_ url: URL) -> Bool {

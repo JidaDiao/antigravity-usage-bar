@@ -80,7 +80,10 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
 @Observable
 final class UsageStore {
     private let scanner = TranscriptScanner()
+    private let accountReader = AppAccountReader()
+    private var lastAccountRefresh: ContinuousClock.Instant?
     private(set) var snapshot: UsageSnapshot?
+    private(set) var appAccounts: [AppAccountIdentity]?
     private(set) var isRefreshing = false
 
     func start() {
@@ -92,12 +95,19 @@ final class UsageStore {
         }
     }
 
-    func refresh() async {
+    func refresh(forceAccount: Bool = false) async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        let now = ContinuousClock.now
+        let refreshAccount = forceAccount || lastAccountRefresh.map { $0.duration(to: now) >= .seconds(30) } ?? true
+        if refreshAccount { lastAccountRefresh = now }
+        async let accounts = refreshAccount ? accountReader.currentAccounts() : nil
         if let next = await scanner.refresh() {
             snapshot = next
+        }
+        if let accounts = await accounts {
+            appAccounts = accounts
         }
     }
 }
