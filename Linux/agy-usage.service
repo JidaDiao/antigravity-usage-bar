@@ -1,0 +1,15 @@
+[Unit]
+Description=Antigravity token usage monitor
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agy-usage serve
+RuntimeDirectory=agy-usage
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

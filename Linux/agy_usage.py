@@ -1,0 +1,2141 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+import fcntl
+import http.client
+import json
+import locale
+import math
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+import re
+import signal
+import sqlite3
+import stat
+import sys
+import tempfile
+from threading import Event, Thread
+from time import monotonic
+from unicodedata import combining, east_asian_width
+from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import curses
+except ImportError:
+    curses = None
+
+
+TRANSCRIPT = "transcript_full.jsonl"
+RANGES = {"today": 0, "7d": 6, "30d": 29, "all": None}
+RANGE_LABELS = {"today": "今天", "7d": "7 天", "30d": "30 天", "all": "全部"}
+SOURCES = {"app": "App", "cli": "CLI"}
+BREAKDOWNS = ("models", "tasks", "sources")
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens")
+TOKEN_TIERS = (
+    (Decimal(10**3), "K"),
+    (Decimal(10**6), "M"),
+    (Decimal(10**9), "B"),
+    (Decimal(10**12), "T"),
+)
+TIMESTAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|[+-][0-9]{2}:?[0-9]{2})")
+DAEMON_FILE = re.compile(r"(?:hub|ls)_[a-f0-9-]+\.json")
+ACCOUNT_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+ACCOUNT_LIMIT = 1024 * 1024
+INTERVAL = 5
+MAX_SNAPSHOT_AGE = 3 * INTERVAL
+SNAPSHOT_VERSION = 4
+ACCOUNT_INTERVAL = 60
+MAX_STORED_STEPS = 200
+CORE_REPORT_FIELDS = ("overall", "models", "sources", "file_count", "read_failures")
+REPORT_FIELDS = ("overall", "models", "sources", "tasks", "file_count", "read_failures")
+
+
+@dataclass(frozen=True)
+class Response:
+    time: datetime
+    model: str | None
+    tokens: tuple[int, int, int]
+    session_id: str = ""
+    step_index: int | None = None
+    tool_calls: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UserInput:
+    time: datetime
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class SessionMetadata:
+    title: str | None
+    parent_session_id: str | None
+    agent_name: str | None
+
+
+def exact_tokens(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return "0"
+    if isinstance(value, Decimal):
+        return f"{int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP)):,}"
+    return f"{int(round(value)):,}"
+
+
+def _format_decimal_compact(magnitude, fixed_scale=None):
+    tier_index = 0
+    while tier_index + 1 < len(TOKEN_TIERS) and magnitude >= TOKEN_TIERS[tier_index + 1][0]:
+        tier_index += 1
+
+    while True:
+        divisor, suffix = TOKEN_TIERS[tier_index]
+        scaled = magnitude / divisor
+        scale = fixed_scale if fixed_scale is not None else (2 if scaled < Decimal(100) else 1)
+        quant = Decimal("1") if scale == 0 else Decimal("1." + "0" * scale)
+        rounded = scaled.quantize(quant, rounding=ROUND_HALF_UP)
+
+        if rounded >= Decimal(1000) and tier_index + 1 < len(TOKEN_TIERS):
+            tier_index += 1
+            continue
+
+        integer_part = int(rounded)
+        if rounded >= Decimal(1000):
+            text = f"{rounded:,.{scale}f}"
+        else:
+            text = f"{rounded:.{scale}f}"
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return f"{text}{suffix}" if integer_part >= 0 else text
+
+
+def compact_tokens(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return "0"
+    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+    negative = decimal_value < 0
+    magnitude = -decimal_value if negative else decimal_value
+    sign = "-" if negative else ""
+    if magnitude < Decimal(1000):
+        return sign + exact_tokens(magnitude)
+    return sign + _format_decimal_compact(magnitude)
+
+
+def compact_axis(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return "0"
+    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+    negative = decimal_value < 0
+    magnitude = -decimal_value if negative else decimal_value
+    sign = "-" if negative else ""
+    if magnitude < Decimal(1000):
+        return sign + str(int(magnitude.quantize(Decimal(1), rounding=ROUND_HALF_UP)))
+    return sign + _format_decimal_compact(magnitude, fixed_scale=1)
+
+
+def format_tokens(value, compact=True):
+    return compact_tokens(value) if compact else exact_tokens(value)
+
+
+def _parse_timestamp(raw_time):
+    timestamp = TIMESTAMP.fullmatch(raw_time) if isinstance(raw_time, str) else None
+    if timestamp is None:
+        return None
+    base, fraction, offset = timestamp.groups()
+    fraction = (fraction or "").ljust(6, "0")[:6]
+    offset = "+00:00" if offset == "Z" else offset[:3] + ":" + offset[-2:]
+    return datetime.fromisoformat(f"{base}.{fraction}{offset}")
+
+
+def parse_line(line, session_id=""):
+    try:
+        record = json.loads(line, parse_float=Decimal)
+        if not isinstance(record, dict):
+            return None
+        record_type = record.get("type")
+        if record_type == "USER_INPUT":
+            time = _parse_timestamp(record.get("created_at"))
+            return UserInput(time, session_id) if time is not None else None
+        if record_type != "PLANNER_RESPONSE":
+            return None
+        counts = tuple(record.get(key) for key in TOKEN_FIELDS)
+        if all(value is None for value in counts):
+            return None
+        tokens = []
+        for value in counts:
+            if value is None:
+                tokens.append(0)
+            elif (type(value) in (int, Decimal) and 0 <= value <= 2**63 - 1
+                  and value == int(value)):
+                tokens.append(int(value))
+            else:
+                return None
+        time = _parse_timestamp(record.get("created_at"))
+        model = record.get("model")
+        if time is None or (model is not None and not isinstance(model, str)):
+            return None
+        raw_step = record.get("step_index")
+        step_index = raw_step if type(raw_step) is int else None
+        raw_tools = record.get("tool_calls")
+        tool_calls = []
+        if isinstance(raw_tools, list):
+            for item in raw_tools:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    name = item["name"].strip()
+                    if name:
+                        tool_calls.append(name)
+        return Response(time, model, tuple(tokens), session_id, step_index, tuple(tool_calls))
+    except (ValueError, ArithmeticError, RecursionError):
+        return None
+
+
+def parse_response(line, session_id=""):
+    parsed = parse_line(line, session_id)
+    return parsed if isinstance(parsed, Response) else None
+
+
+def stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def metadata(path):
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def is_directory(path):
+    info = metadata(path)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def regular_stamp(path):
+    info = metadata(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    return stamp(info)
+
+
+def read_transcript(path, expected_stamp, session_id=""):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or stamp(info) != expected_stamp:
+            raise OSError("Transcript changed before reading")
+        responses, user_inputs = [], []
+        for line in stream:
+            # The writer commits a JSONL record by appending its newline.
+            if line.endswith(b"\n"):
+                parsed = parse_line(line, session_id)
+                if isinstance(parsed, Response):
+                    responses.append(parsed)
+                elif isinstance(parsed, UserInput):
+                    user_inputs.append(parsed)
+        if stamp(os.fstat(descriptor)) != expected_stamp:
+            raise OSError("Transcript changed during reading")
+    return responses, user_inputs
+
+
+class SessionMetadataReader:
+    def __init__(self, root):
+        self.databases = (
+            ("app", root / "antigravity" / "conversation_summaries.db"),
+            ("cli", root / "antigravity-cli" / "conversation_summaries.db"),
+        )
+        self.cache = {}
+
+    def refresh(self):
+        changed = False
+        merged = {}
+        for source, path in self.databases:
+            wal_path = Path(str(path) + "-wal")
+            current_stamp = (regular_stamp(path), regular_stamp(wal_path))
+            previous = self.cache.get(source)
+            if previous is not None and previous[0] == current_stamp:
+                for session_id, item in previous[1].items():
+                    merged[(source, session_id)] = item
+                continue
+
+            if current_stamp[0] is not None:
+                loaded = self._read_database(path)
+                if loaded is None:
+                    loaded = previous[1] if previous is not None else {}
+            else:
+                loaded = {}
+
+            if previous is None or previous[1] != loaded:
+                if loaded or (previous is not None and previous[1]):
+                    changed = True
+            self.cache[source] = (current_stamp, loaded)
+            for session_id, item in loaded.items():
+                merged[(source, session_id)] = item
+        return merged, changed
+
+    @staticmethod
+    def _read_database(path):
+        uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+        connection = None
+        try:
+            connection = sqlite3.connect(uri, uri=True, timeout=0.15)
+            connection.execute("PRAGMA query_only = ON;")
+            rows = connection.execute(
+                "SELECT conversation_id, title, parent_conversation_id, agent_name "
+                "FROM conversation_summaries"
+            ).fetchall()
+            results = {}
+            for conversation_id, title, parent_id, agent_name in rows:
+                if not isinstance(conversation_id, str):
+                    continue
+                session_id = conversation_id.strip()
+                if not session_id:
+                    continue
+                clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+                clean_parent = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
+                clean_agent = agent_name.strip() if isinstance(agent_name, str) and agent_name.strip() else None
+                results[session_id] = SessionMetadata(clean_title, clean_parent, clean_agent)
+            return results
+        except (sqlite3.Error, OSError):
+            return None
+        finally:
+            if connection is not None:
+                connection.close()
+
+
+@dataclass
+class Subtotal:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    responses: int = 0
+    tool_calls: int = 0
+    user_prompts: int = 0
+
+    @property
+    def total_tokens(self):
+        return self.input_tokens + self.output_tokens + self.cache_read_tokens
+
+    def add(self, response):
+        input_tokens, output_tokens, cache_read_tokens = response.tokens
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+        self.cache_read_tokens += cache_read_tokens
+        self.responses += 1
+        self.tool_calls += len(response.tool_calls)
+
+    def merge(self, other):
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.cache_read_tokens += other.cache_read_tokens
+        self.responses += other.responses
+        self.tool_calls += other.tool_calls
+        self.user_prompts += other.user_prompts
+
+    def fields(self):
+        input_with_cache = self.input_tokens + self.cache_read_tokens
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "total_tokens": self.total_tokens,
+            "responses": self.responses,
+            "tool_calls": self.tool_calls,
+            "user_prompts": self.user_prompts,
+            "cache_share": self.cache_read_tokens / input_with_cache if input_with_cache else None,
+        }
+
+
+def summarize_tools(tool_calls):
+    counts = {}
+    order = []
+    for name in tool_calls:
+        if name not in counts:
+            order.append(name)
+            counts[name] = 1
+        else:
+            counts[name] += 1
+    return [{"name": name, "count": counts[name]} for name in order]
+
+
+def short_session_label(session_id):
+    return f"会话 {session_id[:8]}" if session_id else "未命名会话"
+
+
+def _highest_active_ancestor(key, active_sessions, session_metadata):
+    source, current_id = key
+    visited = {current_id}
+    found = None
+    while True:
+        meta = session_metadata.get((source, current_id))
+        parent_id = meta.parent_session_id if meta is not None else None
+        if not parent_id or parent_id in visited:
+            break
+        visited.add(parent_id)
+        parent_key = (source, parent_id)
+        if parent_key in active_sessions:
+            found = parent_key
+        current_id = parent_id
+    return found
+
+
+def _sort_steps(entries):
+    ordered = sorted(
+        entries,
+        key=lambda item: (item[1]["time"], item[1]["step_index"] if item[1]["step_index"] is not None else -1, item[0]),
+        reverse=True,
+    )
+    return [step for _, step in ordered[:MAX_STORED_STEPS]], len(ordered)
+
+
+def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None):
+    session_metadata = session_metadata or {}
+    start = today - timedelta(days=days_back) if days_back is not None else None
+    end = today + timedelta(days=1)
+    hourly = days_back == 0
+    trend_start = start if start is not None else today - timedelta(days=29)
+    buckets = 24 if hourly else (today - trend_start).days + 1
+
+    def empty_trend():
+        return {"values": [0] * buckets, "responses": [0] * buckets}
+
+    def merge_trends(left, right):
+        return {
+            "values": [a + b for a, b in zip(left["values"], right["values"])],
+            "responses": [a + b for a, b in zip(left["responses"], right["responses"])],
+        }
+
+    overall = Subtotal()
+    overall_trend = empty_trend()
+    models, sources = defaultdict(Subtotal), defaultdict(Subtotal)
+    # Per-group trends let the dashboard drill into a single model, source or task.
+    model_trends, source_trends = defaultdict(empty_trend), defaultdict(empty_trend)
+    sessions = {}
+    session_prompts = Counter()
+    sequence = 0
+
+    for entry in entries:
+        if len(entry) == 2:
+            source, responses = entry
+            session_id, user_inputs = "", ()
+        else:
+            source, session_id, responses, user_inputs = entry
+
+        for user_input in user_inputs:
+            if start is not None and not start <= user_input.time < end:
+                continue
+            overall.user_prompts += 1
+            session_prompts[(source, session_id)] += 1
+
+        for response in responses:
+            if start is not None and not start <= response.time < end:
+                continue
+            sequence += 1
+            label = SOURCES[source]
+            overall.add(response)
+            models[response.model].add(response)
+            sources[label].add(response)
+
+            key = (source, response.session_id or session_id)
+            acc = sessions.get(key)
+            if acc is None:
+                acc = {
+                    "subtotal": Subtotal(),
+                    "trend": empty_trend(),
+                    "steps": [],
+                    "last_activity_at": response.time,
+                }
+                sessions[key] = acc
+            acc["subtotal"].add(response)
+            if response.time > acc["last_activity_at"]:
+                acc["last_activity_at"] = response.time
+            input_tokens, output_tokens, cache_read_tokens = response.tokens
+            acc["steps"].append((sequence, {
+                "time": response.time.isoformat(),
+                "step_index": response.step_index,
+                "model": response.model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "total_tokens": input_tokens + output_tokens + cache_read_tokens,
+                "tool_calls": len(response.tool_calls),
+                "tool_summaries": summarize_tools(response.tool_calls),
+            }))
+
+            if trend_start <= response.time < end:
+                local_time = response.time.astimezone(today.tzinfo)
+                index = local_time.hour if hourly else (local_time.date() - trend_start.date()).days
+                step_total = sum(response.tokens)
+                for trend in (overall_trend, model_trends[response.model], source_trends[label], acc["trend"]):
+                    trend["values"][index] += step_total
+                    trend["responses"][index] += 1
+
+    for key, count in session_prompts.items():
+        if key in sessions:
+            sessions[key]["subtotal"].user_prompts = count
+
+    def groups(subtotals, trends):
+        sorted_groups = sorted(
+            subtotals.items(),
+            key=lambda item: (-item[1].total_tokens, item[0] if item[0] is not None else "未知模型", item[0] is not None),
+        )
+        return [{"name": name, **subtotal.fields(), "trend": trends.get(name) or empty_trend()}
+                for name, subtotal in sorted_groups]
+
+    children_by_root = defaultdict(list)
+    root_keys = []
+    for key in sessions:
+        ancestor = _highest_active_ancestor(key, sessions, session_metadata)
+        if ancestor is not None:
+            children_by_root[ancestor].append(key)
+        else:
+            root_keys.append(key)
+
+    tasks = []
+    for root_key in root_keys:
+        source, session_id = root_key
+        root = sessions[root_key]
+        meta = session_metadata.get(root_key)
+        total_subtotal = Subtotal()
+        total_subtotal.merge(root["subtotal"])
+        combined_trend = {
+            "values": list(root["trend"]["values"]),
+            "responses": list(root["trend"]["responses"]),
+        }
+        last_activity_at = root["last_activity_at"]
+        root_steps, root_step_count = _sort_steps(root["steps"])
+
+        subagents = []
+        for child_key in children_by_root.get(root_key, ()):
+            child_source, child_id = child_key
+            child = sessions[child_key]
+            child_meta = session_metadata.get(child_key)
+            total_subtotal.merge(child["subtotal"])
+            combined_trend = merge_trends(combined_trend, child["trend"])
+            if child["last_activity_at"] > last_activity_at:
+                last_activity_at = child["last_activity_at"]
+            child_steps, child_step_count = _sort_steps(child["steps"])
+            display_name = (
+                (child_meta.agent_name if child_meta else None)
+                or (child_meta.title if child_meta else None)
+                or short_session_label(child_id)
+            )
+            subagents.append({
+                "id": f"{SOURCES[child_source]}:{child_id}",
+                "source": SOURCES[child_source],
+                "session_id": child_id,
+                "display_name": display_name,
+                "title": child_meta.title if child_meta else None,
+                "agent_name": child_meta.agent_name if child_meta else None,
+                **child["subtotal"].fields(),
+                "last_activity_at": child["last_activity_at"].isoformat(),
+                "step_count": child_step_count,
+                "steps": child_steps,
+            })
+
+        subagents.sort(key=lambda item: (item["last_activity_at"], item["total_tokens"]), reverse=True)
+
+        parent_title = None
+        if meta is not None and meta.parent_session_id:
+            parent_meta = session_metadata.get((source, meta.parent_session_id))
+            parent_title = parent_meta.title if parent_meta is not None else None
+        standalone_agent = meta.agent_name if (meta is not None and meta.parent_session_id) else None
+        if meta is not None and meta.title:
+            display_title = meta.title
+        elif meta is not None and meta.agent_name:
+            display_title = f"子任务 · {meta.agent_name}"
+        else:
+            display_title = short_session_label(session_id)
+
+        tasks.append({
+            "id": f"{SOURCES[source]}:{session_id}",
+            "name": display_title,
+            "source": SOURCES[source],
+            "session_id": session_id,
+            "agent_name": standalone_agent,
+            "parent_title": parent_title,
+            **total_subtotal.fields(),
+            "direct_responses": root["subtotal"].responses,
+            "last_activity_at": last_activity_at.isoformat(),
+            "step_count": root_step_count,
+            "steps": root_steps,
+            "subagents": subagents,
+            "trend": combined_trend,
+        })
+
+    tasks.sort(key=lambda item: (item["last_activity_at"], item["total_tokens"]), reverse=True)
+
+    return {
+        "overall": overall.fields(),
+        "models": groups(models, model_trends),
+        "sources": groups(sources, source_trends),
+        "tasks": tasks,
+        "file_count": file_count,
+        "read_failures": read_failures,
+        "trend": {"start": trend_start.isoformat(), **overall_trend},
+    }
+
+
+class Scanner:
+    def __init__(self, root):
+        self.root = root
+        self.cache = {}
+        self.metadata_reader = SessionMetadataReader(root)
+        self.previous_day = None
+        self.previous_failures = None
+        self.reports = None
+
+    def _cli_session_id(self, cli_root, path):
+        try:
+            relative = path.relative_to(cli_root).parts
+        except ValueError:
+            return path.parent.name
+        if "brain" in relative:
+            index = relative.index("brain")
+            if index + 1 < len(relative) and relative[index + 1] != TRANSCRIPT:
+                return relative[index + 1]
+        directory_parts = relative[:-1]
+        return "/".join(directory_parts) if directory_parts else path.parent.name
+
+    def discover(self, failures):
+        app_root = self.root / "antigravity" / "brain"
+        try:
+            if is_directory(app_root.parent) and is_directory(app_root):
+                for session in app_root.iterdir():
+                    try:
+                        generated = session / ".system_generated"
+                        logs = generated / "logs"
+                        if is_directory(session) and is_directory(generated) and is_directory(logs):
+                            yield logs / TRANSCRIPT, "app", session.name
+                    except OSError:
+                        failures["app"] += 1
+        except OSError:
+            failures["app"] += 1
+
+        cli_root = self.root / "antigravity-cli"
+
+        def cli_error(_error):
+            failures["cli"] += 1
+
+        try:
+            if is_directory(cli_root):
+                for directory, _, filenames in os.walk(cli_root, onerror=cli_error):
+                    if TRANSCRIPT in filenames:
+                        path = Path(directory) / TRANSCRIPT
+                        yield path, "cli", self._cli_session_id(cli_root, path)
+        except OSError:
+            failures["cli"] += 1
+
+    def scan(self, now):
+        failures, next_cache = Counter(), {}
+        session_metadata, metadata_changed = self.metadata_reader.refresh()
+        changed = metadata_changed
+        for path, source, session_id in self.discover(failures):
+            key = (path, source, session_id)
+            previous = self.cache.get(key)
+            try:
+                info = metadata(path)
+                if info is None or not stat.S_ISREG(info.st_mode):
+                    continue
+                current_stamp = stamp(info)
+                if previous is not None and previous[0] == current_stamp:
+                    next_cache[key] = previous
+                    continue
+                next_cache[key] = current_stamp, read_transcript(path, current_stamp, session_id)
+                changed = True
+            except OSError:
+                failures[source] += 1
+                if previous is not None:
+                    next_cache[key] = previous
+        changed = changed or self.cache.keys() != next_cache.keys()
+        self.cache = next_cache
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if changed or today != self.previous_day or failures != self.previous_failures or self.reports is None:
+            self.previous_day = today
+            self.previous_failures = failures
+            by_source = {
+                source: [
+                    (source, session_id, parsed[0], parsed[1])
+                    for (_, item_source, session_id), (_, parsed) in self.cache.items()
+                    if item_source == source
+                ]
+                for source in SOURCES
+            }
+            by_source["all"] = by_source["app"] + by_source["cli"]
+            failure_counts = {**failures, "all": sum(failures.values())}
+            self.reports = {
+                source: {
+                    name: make_report(
+                        entries, days, today, len(entries), failure_counts.get(source, 0), session_metadata
+                    )
+                    for name, days in RANGES.items()
+                }
+                for source, entries in by_source.items()
+            }
+        return {
+            "version": SNAPSHOT_VERSION,
+            "gemini_root": str(self.root),
+            "generated_at": now.isoformat(),
+            "reports": self.reports,
+        }
+
+
+def runtime_directory(create=False):
+    location = os.environ.get("XDG_RUNTIME_DIR")
+    if not location or not Path(location).is_absolute():
+        return None
+    path = Path(location) / "agy-usage"
+    for directory in (path.parent, path):
+        if directory == path and create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        info = metadata(directory)
+        if (info is None or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            return None
+    return path
+
+
+def write_snapshot(directory, snapshot):
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as scratch:
+        temporary = Path(scratch.name)
+        try:
+            json.dump(snapshot, scratch, ensure_ascii=True)
+            scratch.close()
+            temporary.replace(directory / "usage.json")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def load_snapshot(root, now):
+    try:
+        directory = runtime_directory()
+        if directory is None:
+            return None
+        descriptor = os.open(directory / "usage.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return None
+            snapshot = json.load(stream)
+        generated = datetime.fromisoformat(snapshot["generated_at"])
+        if (snapshot["version"] not in (1, 2, 3, SNAPSHOT_VERSION) or snapshot["gemini_root"] != str(root)
+                or not isinstance(snapshot.get("reports"), dict)
+                or generated.date() != now.date()
+                or not 0 <= (now - generated).total_seconds() <= MAX_SNAPSHOT_AGE):
+            return None
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+def select_report(snapshot, source, usage_range):
+    try:
+        report = snapshot["reports"][source][usage_range]
+        if isinstance(report, dict) and all(field in report for field in CORE_REPORT_FIELDS):
+            return report
+    except (TypeError, KeyError):
+        pass
+    return None
+
+
+def cached_report(root, now, source, usage_range):
+    return select_report(load_snapshot(root, now), source, usage_range)
+
+
+def serve(root, timezone):
+    directory = runtime_directory(create=True)
+    if directory is None:
+        raise OSError("找不到可用的 XDG_RUNTIME_DIR，请通过 systemd 用户服务启动")
+    descriptor = os.open(directory / "service.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "r+b"):
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OSError("已有 agy-usage 服务在运行") from None
+        stopped = Event()
+        signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+        signal.signal(signal.SIGINT, lambda *_: stopped.set())
+        scanner = Scanner(root)
+        try:
+            while not stopped.is_set():
+                write_snapshot(directory, scanner.scan(datetime.now(timezone)))
+                stopped.wait(INTERVAL)
+        finally:
+            (directory / "usage.json").unlink(missing_ok=True)
+
+
+def daemon_endpoint(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or info.st_size > 65536):
+            return None
+        endpoint = json.loads(stream.read(65537))
+    pid, port, csrf = endpoint["pid"], endpoint["httpPort"], endpoint["csrfToken"]
+    if (type(pid) is not int or pid <= 1 or type(port) is not int or not 1 <= port <= 65535
+            or not isinstance(csrf, str) or not csrf or not csrf.isascii() or not csrf.isprintable()):
+        return None
+    if Path(f"/proc/{pid}").stat().st_uid != os.geteuid():
+        return None
+    return port, csrf
+
+
+def current_accounts(root):
+    directory = root / "antigravity" / "daemon"
+    accounts = {}
+    try:
+        if not is_directory(directory.parent) or not is_directory(directory):
+            return []
+        paths = sorted(directory.iterdir())
+    except OSError:
+        return []
+    for path in paths:
+        if DAEMON_FILE.fullmatch(path.name) is None:
+            continue
+        try:
+            endpoint = daemon_endpoint(path)
+            if endpoint is None:
+                continue
+            port, csrf = endpoint
+            # Direct loopback connection. The daemon's request token stays inside this process.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                conn.request("POST", ACCOUNT_PATH, body=b"{}", headers={
+                    "Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                    "x-codeium-csrf-token": csrf,
+                })
+                response = conn.getresponse()
+                if response.status != 200:
+                    continue
+                payload = response.read(ACCOUNT_LIMIT + 1)
+                if len(payload) > ACCOUNT_LIMIT:
+                    continue
+                status = json.loads(payload)["userStatus"]
+                name = status["name"].strip()
+                email = status["email"].strip()
+                if name and re.fullmatch(r"[^@\s]+@[^@\s]+", email) and email.isprintable():
+                    accounts.setdefault(email.casefold(), {"name": name, "email": email})
+            finally:
+                conn.close()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
+                http.client.HTTPException):
+            # Stale descriptors, logged-out sessions and incompatible versions produce no identity.
+            continue
+    return sorted(accounts.values(), key=lambda account: (account["name"], account["email"]))
+
+
+def printable(value):
+    return "".join(character if character.isprintable() else " " for character in value)
+
+
+def display_accounts(accounts):
+    if accounts:
+        for account in accounts:
+            print(f'App  {printable(account["name"])}  <{printable(account["email"])}>')
+    else:
+        print("App  当前账号不可用")
+    print("CLI  当前账号不可用")
+
+
+def public_report(report):
+    cleaned = {field: report[field] for field in REPORT_FIELDS if field in report}
+    for key in ("models", "sources", "tasks"):
+        if key in cleaned:
+            cleaned[key] = [{k: v for k, v in item.items() if k != "trend"} for item in cleaned[key]]
+    return cleaned
+
+
+def display_usage(report, usage_range, source, exact=False):
+    compact = not exact
+    overall = report["overall"]
+    total = overall["total_tokens"]
+    total_text = (
+        f"{compact_tokens(total)} ({exact_tokens(total)})" if compact and total >= 1000
+        else format_tokens(total, compact)
+    )
+    tool_calls = overall.get("tool_calls", 0)
+    user_prompts = overall.get("user_prompts", 0)
+    print(f"Antigravity 用量 · {usage_range} · {SOURCES.get(source, '全部来源')} · 上海时间")
+    summary_line = f'总 Token  {total_text}  ·  模型调用  {overall["responses"]:,}'
+    if tool_calls:
+        summary_line += f"  ·  工具调用  {tool_calls:,}"
+    if user_prompts:
+        summary_line += f"  ·  用户提问  {user_prompts:,}"
+    print(summary_line)
+    print(f'输入  {format_tokens(overall["input_tokens"], compact)}'
+          f'  ·  输出  {format_tokens(overall["output_tokens"], compact)}'
+          f'  ·  缓存读取  {format_tokens(overall["cache_read_tokens"], compact)}')
+    cache_share = overall["cache_share"]
+    print(f'缓存占输入  {f"{cache_share:.1%}" if cache_share is not None else "—"}')
+    for key, label in (("models", "按模型"), ("tasks", "按任务"), ("sources", "按来源")):
+        items = report.get(key) or []
+        if items:
+            print(f"\n{label}")
+            for item in items:
+                name = item["name"] if item["name"] is not None else "未知模型"
+                detail = f'{format_tokens(item["total_tokens"], compact)} Token  ·  {item["responses"]:,} 次'
+                if item.get("tool_calls"):
+                    detail += f'  ·  {item["tool_calls"]:,} 工具'
+                if key == "tasks" and item.get("subagents"):
+                    detail += f'  ·  {len(item["subagents"])} 子任务'
+                print(f'  {printable(name) or "—"}  {detail}')
+    if not report["file_count"] and not report["read_failures"]:
+        print("未找到 Antigravity 用量日志。")
+    elif not overall["responses"] and report["file_count"]:
+        print("此时间范围暂无用量记录。")
+    if report["read_failures"]:
+        print(f'部分日志读取失败（{report["read_failures"]}），统计可能不完整。', file=sys.stderr)
+
+
+# Dashboard palette as xterm-256 indexes. Backgrounds always stay on the terminal default.
+ROLES = {
+    "strong": 255, "text": 252, "label": 245, "dim": 242, "faint": 239,
+    "grid": 236, "track": 237, "border": 238,
+    "accent": 141, "accent2": 147, "accent_dim": 97, "highlight": 225,
+    "input": 111, "output": 218, "cache": 98, "green": 114, "amber": 215,
+}
+BAR_GRADIENT = (60, 60, 61, 97, 98, 141, 141, 183)
+FLASH_STEPS = (141, 147, 183, 189)
+LIVE_STEPS = (65, 71, 114)
+PULSE_STEPS = (141, 183, 189, 225)
+DELTA_STEPS = ((3.5, 114), (4.0, 71), (4.5, 65), (5.0, 239))
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+BLOCKS = " ▁▂▃▄▅▆▇█"
+WEEKDAYS = "一二三四五六日"
+BIG_DIGITS = {
+    "0": ("┏━┓", "┃ ┃", "┗━┛"), "1": ("╺┓ ", " ┃ ", "╺┻╸"), "2": ("╺━┓", "┏━┛", "┗━╸"),
+    "3": ("╺━┓", "╺━┫", "╺━┛"), "4": ("╻ ╻", "┗━┫", "  ╹"), "5": ("┏━╸", "┗━┓", "╺━┛"),
+    "6": ("┏━╸", "┣━┓", "┗━┛"), "7": ("╺━┓", "  ┃", "  ╹"), "8": ("┏━┓", "┣━┫", "┗━┛"),
+    "9": ("┏━┓", "┗━┫", "╺━┛"), ",": (" ", " ", "╻"), ".": (" ", " ", "▪"),
+    "K": ("┃╱ ", "┣╸ ", "┃╲ "), "M": ("┏┳┓", "┃┃┃", "┃ ┃"),
+    "B": ("┏━┓ ", "┣━┻┓", "┗━━┛"), "T": ("┏┳┓", " ┃ ", " ┃ "),
+}
+ASCII_FALLBACK = str.maketrans({
+    **dict.fromkeys("─━┄╸╺", "-"), **dict.fromkeys("│┃┊▌", "|"), **dict.fromkeys("╭╮╰╯", "+"),
+    **dict.fromkeys(BLOCKS[1:], "#"), **dict.fromkeys(SPINNER, "*"),
+    "·": ".", "●": "*", "○": "o", "◆": "*", "▲": "+", "…": ".", "›": ">",
+    "▪": ".", "╱": "/", "╲": "\\", "↳": ">", "⚙": "*",
+})
+HELP_LINES = (
+    ("1 2 3 4", "今天 / 7 天 / 30 天 / 全部"),
+    ("S", "全部来源 / App / CLI"),
+    ("U", "切换 K/M/B/T 与精确个位"),
+    ("Tab", "切换走势/调用过程 与 排行焦点"),
+    ("← →", "走势：逐时段查看"),
+    ("", "排行：模型 / 任务 / 来源"),
+    ("↑ ↓", "排行选择 / 滚动调用过程"),
+    ("Enter", "只看模型来源 / 展开任务过程"),
+    ("R", "立即刷新用量和账号"),
+    ("Esc", "关闭帮助 / 返回全部"),
+    ("Q", "退出"),
+)
+
+
+def clip_cells(text, width):
+    used = 0
+    for index, character in enumerate(text):
+        size = 0 if combining(character) else 2 if east_asian_width(character) in ("W", "F") else 1
+        if used + size > width:
+            return text[:index], used
+        used += size
+    return text, used
+
+
+def cells(text):
+    return clip_cells(text, len(text) * 2)[1]
+
+
+def ellipsize(text, width):
+    visible, _ = clip_cells(text, width)
+    if visible == text:
+        return text
+    return clip_cells(text, max(0, width - 1))[0] + "…"
+
+
+def percent(part, whole):
+    return f"{part / whole:.1%}" if whole else "—"
+
+
+def nice_ceiling(value):
+    if value <= 0:
+        return 0
+    exponent = 10 ** (len(str(int(value))) - 1)
+    for step in (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10):
+        if step * exponent >= value:
+            return step * exponent
+    return 10 * exponent
+
+
+def stepped(now, steps, period):
+    # Slow cosine "breathing" quantised to a few palette steps keeps redraws cheap over SSH.
+    phase = (now % period) / period
+    level = (1 - math.cos(2 * math.pi * phase)) / 2
+    return steps[min(len(steps) - 1, int(level * len(steps)))]
+
+
+def basic_color(index):
+    if index in (65, 71, 114, 157):
+        return curses.COLOR_GREEN
+    if index == 215:
+        return curses.COLOR_YELLOW
+    if index == 111:
+        return curses.COLOR_BLUE
+    if index == 218:
+        return curses.COLOR_RED
+    if index in (60, 61, 97, 98, 141, 147, 183, 189, 225):
+        return curses.COLOR_MAGENTA
+    return curses.COLOR_WHITE
+
+
+class Tween:
+    __slots__ = ("origin", "target", "start", "duration")
+
+    def __init__(self, origin, target, start, duration):
+        self.origin, self.target, self.start, self.duration = origin, target, start, duration
+
+    def value(self, now):
+        if now <= self.start:
+            return self.origin
+        progress = min(1.0, (now - self.start) / self.duration)
+        return self.origin + (self.target - self.origin) * (1 - (1 - progress) ** 3)
+
+    def active(self, now):
+        return now < self.start + self.duration
+
+
+class TerminalScreen:
+    def __init__(self, window):
+        self.window = window
+        self.pairs = {}
+        self.colored = curses.has_colors() and "NO_COLOR" not in os.environ
+        self.rich = False
+        self.dimmed = False
+        self.ascii = "UTF-8" not in locale.nl_langinfo(locale.CODESET).upper().replace("UTF8", "UTF-8")
+        self.background = curses.COLOR_BLACK
+        if self.colored:
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                self.background = -1
+            except curses.error:
+                pass
+            self.rich = curses.COLORS >= 256
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+    def style(self, color, bold=False):
+        index = ROLES.get(color, color)
+        style = 0
+        if self.colored:
+            foreground = index if self.rich else basic_color(index)
+            pair = self.pairs.get(foreground)
+            if pair is None:
+                number = len(self.pairs) + 1
+                pair = 0
+                if number < curses.COLOR_PAIRS:
+                    curses.init_pair(number, foreground, self.background)
+                    pair = curses.color_pair(number)
+                self.pairs[foreground] = pair
+            style |= pair
+        if (not self.rich and 232 <= index < 245) or self.dimmed:
+            style |= curses.A_DIM
+        return style | (curses.A_BOLD if bold else 0)
+
+    def put(self, row, col, text, color="text", bold=False, width=None):
+        height, columns = self.window.getmaxyx()
+        if not (0 <= row < height and 0 <= col < columns - 1):
+            return 0
+        if self.ascii:
+            text = text.translate(ASCII_FALLBACK)
+        available = columns - col - 1
+        segment, used = clip_cells(text, min(available, width) if width is not None else available)
+        if segment:
+            try:
+                self.window.addstr(row, col, segment, self.style(color, bold))
+            except (curses.error, UnicodeError):
+                # A resize can invalidate coordinates between getmaxyx() and addstr().
+                pass
+        return used
+
+    def right(self, row, edge, text, color="text", bold=False):
+        return self.put(row, edge - cells(text), text, color, bold)
+
+    def parts(self, row, col, parts, width=None):
+        limit = col + width if width is not None else None
+        for part in parts:
+            text = part[0]
+            color = part[1] if len(part) > 1 else "text"
+            bold = part[2] if len(part) > 2 else False
+            if limit is not None and col >= limit:
+                break
+            col += self.put(row, col, text, color, bold, None if limit is None else limit - col)
+        return col
+
+    def right_parts(self, row, edge, parts):
+        return self.parts(row, edge - sum(cells(part[0]) for part in parts), parts)
+
+    def hline(self, row, col, width, character, color):
+        self.put(row, col, character * max(0, width), color)
+
+    def box(self, row, col, height, width, color):
+        self.put(row, col, "╭" + "─" * (width - 2) + "╮", color)
+        for offset in range(1, height - 1):
+            self.put(row + offset, col, "│", color)
+            self.put(row + offset, col + width - 1, "│", color)
+        self.put(row + height - 1, col, "╰" + "─" * (width - 2) + "╯", color)
+
+
+class Dashboard:
+    def __init__(self, window, root, timezone, usage_range, source):
+        self.screen = TerminalScreen(window)
+        self.root = root
+        self.timezone = timezone
+        self.range = usage_range
+        self.source = source
+        self.scanner = Scanner(root)
+        self.snapshot = None
+        self.work = SimpleQueue()
+        self.pending_usage = False
+        self.force_refresh = False
+        self.next_refresh = 0
+        self.refresh_error = False
+        self.spinning = False
+        self.accounts = None
+        self.pending_accounts = False
+        self.next_accounts = 0
+        self.help_open = False
+        self.compact_units = True
+        self.breakdown = "models"
+        self.focus = "chart"
+        self.chart_visible = True
+        self.cursor = {}
+        self.selection = 0
+        self.offset = 0
+        self.visible_rows = 1
+        self.trace_offset = 0
+        self.trace_visible = 1
+        self.drill = None
+        self.total = None
+        self.bars = []
+        self.scale = None
+        self.composition = None
+        self.underline = None
+        self.drawer = Tween(0, 0, 0, 0.001)
+        self.meter_at = 0
+        self.flash = {}
+        self.hero_text = ""
+        self.delta = 0
+        self.delta_at = -1e9
+        self.live_at = -1e9
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)
+
+    # ---- data -------------------------------------------------------------------------------
+
+    def fmt(self, value):
+        return format_tokens(value, self.compact_units)
+
+    def report(self):
+        return select_report(self.snapshot, self.source, self.range)
+
+    def drill_key(self, kind, item):
+        return item["id"] if kind == "tasks" else item["name"]
+
+    def drilled_task(self, report):
+        if report is None or self.drill is None or self.drill[0] != "tasks":
+            return None
+        return next((item for item in report.get("tasks", ()) if item["id"] == self.drill[1]), None)
+
+    def view(self):
+        report = self.report()
+        if report is None:
+            return None
+        overall, trend = report["overall"], report["trend"]
+        values = trend["values"]
+        responses = trend.get("responses") or [0] * len(values)
+        task = None
+        if self.drill is not None:
+            kind, target = self.drill
+            items = report.get(kind, ())
+            group = next((item for item in items if self.drill_key(kind, item) == target), None)
+            overall = group if group is not None else Subtotal().fields()
+            group_trend = (group or {}).get("trend") or {}
+            values = group_trend.get("values") or [0] * len(values)
+            responses = group_trend.get("responses") or [0] * len(values)
+            if kind == "tasks":
+                task = group
+        return {
+            "report": report, "overall": overall, "values": values, "responses": responses,
+            "start": datetime.fromisoformat(trend["start"]), "task": task,
+        }
+
+    def request_usage(self, force=False):
+        self.spinning |= force
+        if self.pending_usage:
+            self.force_refresh |= force
+            return
+        self.pending_usage = True
+        self.next_refresh = monotonic() + INTERVAL
+
+        def read():
+            try:
+                now = datetime.now(self.timezone)
+                snapshot = None if force else load_snapshot(self.root, now)
+                if snapshot is not None and snapshot["version"] == SNAPSHOT_VERSION and all(
+                    (select_report(snapshot, source, usage_range) or {}).get("trend")
+                    and "tasks" in (select_report(snapshot, source, usage_range) or {})
+                    for source in ("all", *SOURCES)
+                    for usage_range in RANGES
+                ):
+                    self.work.put(("usage", (snapshot, True)))
+                else:
+                    self.work.put(("usage", (self.scanner.scan(now), False)))
+            except (OSError, ValueError, KeyError, TypeError):
+                self.work.put(("usage", None))
+
+        Thread(target=read, daemon=True).start()
+
+    def request_accounts(self):
+        self.next_accounts = monotonic() + ACCOUNT_INTERVAL
+        if not self.pending_accounts:
+            self.pending_accounts = True
+
+            def read():
+                self.work.put(("account", current_accounts(self.root)))
+
+            Thread(target=read, daemon=True).start()
+
+    def update(self, now):
+        while True:
+            try:
+                kind, result = self.work.get_nowait()
+            except Empty:
+                break
+            if kind == "account":
+                self.pending_accounts = False
+                self.accounts = result
+                continue
+            self.pending_usage = False
+            self.spinning = self.force_refresh
+            self.refresh_error = result is None
+            if result is None:
+                continue
+            snapshot, via_service = result
+            if self.snapshot is not None and via_service and snapshot["generated_at"] < self.snapshot["generated_at"]:
+                continue
+            before = self.view()
+            self.snapshot = snapshot
+            after = self.view()
+            if after is None:
+                continue
+            if before is None:
+                self.retarget(now, "intro")
+            elif before["overall"] != after["overall"] or before["values"] != after["values"]:
+                gained = after["overall"]["total_tokens"] - before["overall"]["total_tokens"]
+                if gained > 0:
+                    self.delta, self.delta_at, self.live_at = gained, now, now
+                self.retarget(now, "live")
+        if self.force_refresh and not self.pending_usage:
+            self.force_refresh = False
+            self.request_usage(force=True)
+        elif now >= self.next_refresh and not self.pending_usage:
+            self.request_usage()
+        if now >= self.next_accounts:
+            self.request_accounts()
+
+    # ---- animation --------------------------------------------------------------------------
+
+    def retarget(self, now, mode):
+        view = self.view()
+        if view is None:
+            return
+        intro = mode == "intro"
+        overall, values = view["overall"], view["values"]
+        origin = 0 if intro or self.total is None else self.total.value(now)
+        self.total = Tween(origin, overall["total_tokens"], now, 1.1 if intro else 0.9 if mode == "live" else 0.52)
+        current = [bar.value(now) for bar in self.bars]
+        same = len(current) == len(values) and not intro
+        self.bars = [
+            Tween(current[index] if same else 0, value, now + (0 if same else index * (0.022 if intro else 0.012)),
+                  0.42 if same else 0.38)
+            for index, value in enumerate(values)
+        ]
+        scale = nice_ceiling(max(values, default=0))
+        self.scale = Tween(scale if intro or self.scale is None else self.scale.value(now), scale, now, 0.42)
+        total = overall["total_tokens"]
+        fractions = [overall[key] / total if total else 0 for key in TOKEN_FIELDS]
+        previous = [0, 0, 0] if intro or self.composition is None else [part.value(now) for part in self.composition]
+        self.composition = [Tween(start, end, now + (0.2 if intro else 0), 0.7 if intro else 0.42)
+                            for start, end in zip(previous, fractions)]
+        if mode != "live":
+            self.meter_at = now + (0.3 if intro else 0)
+
+    def animating(self, now):
+        tweens = [self.total, self.scale, self.drawer, *(self.underline or ()), *(self.composition or ()),
+                  *self.bars[-1:]]
+        return (any(tween is not None and tween.active(now) for tween in tweens)
+                or now - self.meter_at < 0.9
+                or now - max(self.flash.values(), default=-1e9) < 0.5
+                or self.spinning or self.snapshot is None
+                or (self.accounts is None and self.pending_accounts))
+
+    def showing_trace(self):
+        return self.drill is not None and self.drill[0] == "tasks"
+
+    def effective_focus(self):
+        if self.showing_trace() and not self.chart_visible:
+            return "chart"
+        return self.focus if self.chart_visible else "rank"
+
+    def change_view(self, now):
+        self.offset = 0
+        self.selection = 0
+        self.trace_offset = 0
+        self.delta = 0
+        self.retarget(now, "switch")
+
+    # ---- input ------------------------------------------------------------------------------
+
+    def ranking(self, report):
+        return report.get(self.breakdown, []) if report is not None else []
+
+    def trace_entries(self, task):
+        if task is None:
+            return []
+        entries = []
+        if task.get("parent_title"):
+            entries.append(("note", f'所属主任务：{printable(task["parent_title"])}'))
+        for subagent in task.get("subagents", ()):
+            entries.append(("subagent", subagent))
+            for step in subagent.get("steps", ()):
+                entries.append(("sub_step", step))
+            if subagent.get("step_count", 0) > len(subagent.get("steps", ())):
+                entries.append(("note", f'仅展示最近 {len(subagent["steps"])} / {subagent["step_count"]} 次子任务调用'))
+        if task.get("steps"):
+            if task.get("subagents"):
+                entries.append(("section", f'主会话调用（{task.get("step_count", len(task["steps"]))} 次）'))
+            for step in task["steps"]:
+                entries.append(("step", step))
+            if task.get("step_count", 0) > len(task["steps"]):
+                entries.append(("note", f'仅展示最近 {len(task["steps"])} / {task["step_count"]} 次调用'))
+        return entries
+
+    def handle_key(self, key, now):
+        if key in (ord("q"), ord("Q"), 3):
+            return False
+        if key == 27:
+            if self.help_open:
+                self.toggle_help(now)
+            elif self.drill is not None:
+                was_task = self.drill[0] == "tasks"
+                self.drill = None
+                self.trace_offset = 0
+                if was_task:
+                    self.focus = "rank"
+                self.change_view(now)
+        elif key == ord("?"):
+            self.toggle_help(now)
+        elif key in (ord("r"), ord("R")):
+            self.request_usage(force=True)
+            self.request_accounts()
+        elif self.help_open:
+            pass
+        elif key in (ord("u"), ord("U")):
+            self.compact_units = not self.compact_units
+            self.hero_text = ""
+            self.flash.clear()
+        elif ord("1") <= key <= ord("4"):
+            selected = tuple(RANGES)[key - ord("1")]
+            if selected != self.range:
+                self.range = selected
+                self.drill = None
+                self.change_view(now)
+        elif key in (ord("s"), ord("S")):
+            choices = ("all", *SOURCES)
+            self.source = choices[(choices.index(self.source) + 1) % len(choices)]
+            self.drill = None
+            self.change_view(now)
+        elif key in (9, curses.KEY_BTAB):
+            if self.chart_visible:
+                self.focus = "rank" if self.focus == "chart" else "chart"
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
+            delta = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
+            if self.effective_focus() == "chart":
+                if not self.showing_trace():
+                    view = self.view()
+                    if view is not None:
+                        self.cursor[self.range] = max(0, min(len(view["values"]) - 1, self.cursor_index(view) + delta))
+            else:
+                index = (BREAKDOWNS.index(self.breakdown) + delta) % len(BREAKDOWNS)
+                self.breakdown = BREAKDOWNS[index]
+                self.selection = self.offset = 0
+                self.meter_at = now
+        elif key in (curses.KEY_UP, curses.KEY_DOWN, ord("k"), ord("j")):
+            delta = -1 if key in (curses.KEY_UP, ord("k")) else 1
+            if self.effective_focus() == "chart" and self.showing_trace():
+                entries = self.trace_entries(self.drilled_task(self.report()))
+                maximum = max(0, len(entries) - self.trace_visible)
+                self.trace_offset = max(0, min(maximum, self.trace_offset + delta))
+            else:
+                if self.effective_focus() == "rank":
+                    rows = self.ranking(self.report())
+                    if rows:
+                        self.selection = max(0, min(len(rows) - 1, self.selection + delta))
+                self.focus = "rank"
+        elif key in (10, 13, curses.KEY_ENTER) and self.effective_focus() == "rank":
+            rows = self.ranking(self.report())
+            if rows:
+                selected_row = rows[min(self.selection, len(rows) - 1)]
+                target = (self.breakdown, self.drill_key(self.breakdown, selected_row))
+                if self.drill == target:
+                    self.drill = None
+                    self.trace_offset = 0
+                else:
+                    self.drill = target
+                    self.trace_offset = 0
+                    if self.breakdown == "tasks":
+                        self.focus = "chart"
+                self.retarget(now, "switch")
+        return True
+
+    def toggle_help(self, now):
+        self.help_open = not self.help_open
+        self.drawer = Tween(self.drawer.value(now), 1 if self.help_open else 0, now, 0.18)
+
+    def cursor_index(self, view):
+        count = len(view["values"])
+        index = self.cursor.get(self.range)
+        if index is None:
+            index = datetime.now(self.timezone).hour if self.range == "today" else count - 1
+        return max(0, min(count - 1, index))
+
+    # ---- regions ----------------------------------------------------------------------------
+
+    def header(self, row, left, width, now):
+        screen = self.screen
+        screen.put(row, left, "◆", "accent")
+        screen.put(row, left + 2, "Antigravity 用量", "strong", bold=True)
+        report = self.report()
+        spinner = SPINNER[int(now / 0.08) % len(SPINNER)]
+        if self.refresh_error:
+            parts = [("刷新失败 · 按 R 重试", "amber")]
+        elif self.snapshot is None:
+            parts = [(spinner, "accent"), (" 正在读取", "label")]
+        elif self.spinning:
+            parts = [(spinner, "accent"), (" 刷新中", "label")]
+        else:
+            dot = 157 if now - self.live_at < 0.6 else stepped(now, LIVE_STEPS, 2.4)
+            parts = [("●", dot), (" 实时", "label")]
+            if report is not None and report["read_failures"]:
+                parts.append((f'  ·  部分日志读取失败 {report["read_failures"]}', "amber"))
+            timestamp = datetime.fromisoformat(self.snapshot["generated_at"]).strftime("%H:%M:%S")
+            parts.append((f"  ·  上海 {timestamp}" if width >= 70 else f"  {timestamp}", "dim"))
+        # Drop the least important status details first so the title never gets overwritten.
+        room = width - cells("◆ Antigravity 用量") - 2
+        while len(parts) > 2 and sum(cells(part[0]) for part in parts) > room:
+            parts.pop()
+        screen.right_parts(row, left + width, parts)
+
+    def account_line(self, row, left, width, now):
+        def build(show_email):
+            parts = [("App  ", "label")]
+            if self.accounts is None:
+                parts += [(SPINNER[int(now / 0.08) % len(SPINNER)], "accent"), (" 正在读取账号", "dim")]
+            elif not self.accounts:
+                parts += [("○ ", "faint"), ("当前账号不可用", "dim")]
+            else:
+                for index, account in enumerate(self.accounts):
+                    if index:
+                        parts.append(("   ", "dim"))
+                    parts += [("● ", "green"), (printable(account["name"]), "text", True)]
+                    if show_email:
+                        parts.append((f'  {printable(account["email"])}', "dim"))
+            parts += [("     CLI  ", "label"), ("○ ", "faint"), ("当前账号不可用", "dim")]
+            return parts
+
+        parts = build(show_email=True)
+        if sum(cells(part[0]) for part in parts) > width:
+            # Narrow terminals keep the names and both sources; emails go first.
+            parts = build(show_email=False)
+        self.screen.parts(row, left, parts, width)
+
+    def tabs(self, row, left, width, now):
+        screen = self.screen
+        gap = 4 if width >= 60 else 2 if width >= 42 else 1
+        source_gap = 2 if width >= 42 else 1
+        col, active = left, (0, 0)
+        for name, label in RANGE_LABELS.items():
+            chosen = name == self.range
+            used = screen.put(row, col, label, "strong" if chosen else "label", bold=chosen)
+            if chosen:
+                active = (col - left, used)
+            col += used + gap
+        screen.hline(row + 1, left, width, "─", "track")
+        if self.underline is None or self.underline[0].target != active[0]:
+            x, w = (self.underline[0].value(now), self.underline[1].value(now)) if self.underline else active
+            self.underline = (Tween(x, active[0], now, 0.2), Tween(w, active[1], now, 0.2))
+        x, w = round(self.underline[0].value(now)), round(self.underline[1].value(now))
+        start_x = max(left, left + x - 1)
+        end_x = min(left + width, left + x + w + 1)
+        screen.hline(row + 1, start_x, end_x - start_x, "━", "accent")
+
+        choices = (("all", "全部"), *SOURCES.items())
+        label = "来源  " if width >= 60 else ""
+        needed = cells(label) + sum(cells(text) for _, text in choices) + source_gap * (len(choices) - 1)
+        col = left + width - needed
+        col += screen.put(row, col, label, "faint")
+        for key, text in choices:
+            chosen = key == self.source
+            used = screen.put(row, col, text, "strong" if chosen else "label", bold=chosen)
+            if chosen:
+                screen.hline(row + 1, col, used, "━", "accent_dim")
+            col += used + source_gap
+
+    def hero(self, row, left, width, view, now, big):
+        screen = self.screen
+        overall, values, task = view["overall"], view["values"], view["task"]
+        col = screen.parts(row, left, [
+            ("总 Token", "label"),
+            ("  [K/M]" if self.compact_units else "  [精确]", "faint"),
+        ])
+        if self.drill is not None:
+            if task is not None:
+                name = task["name"]
+            else:
+                name = self.drill[1] if self.drill[1] is not None else "未知模型"
+            col = screen.parts(row, col, [
+                ("  ›  ", "faint"),
+                (ellipsize(printable(name), max(4, width // 3)), "accent2", True),
+                ("  Esc 返回", "faint"),
+            ])
+        age = now - self.delta_at
+        if self.delta > 0 and age < DELTA_STEPS[-1][0]:
+            color = next(color for limit, color in DELTA_STEPS if age < limit)
+            screen.put(row, col + 2, f"▲ {self.fmt(self.delta)}", color)
+
+        text = self.fmt(max(0, round(self.total.value(now))))
+        for index in range(max(len(text), len(self.hero_text))):
+            if text[-1 - index:len(text) - index] != self.hero_text[-1 - index:len(self.hero_text) - index]:
+                self.flash[index] = now
+        self.hero_text = text
+
+        def glyph_color(character, index):
+            if character in "KMBT":
+                return "accent2"
+            age = now - self.flash.get(index, -1e9)
+            return FLASH_STEPS[int(age / 0.12)] if age < 0.12 * len(FLASH_STEPS) else "strong"
+
+        tool_calls = overall.get("tool_calls", 0)
+        calls_value = f'{overall["responses"]:,} · 工具 {tool_calls:,}' if tool_calls else f'{overall["responses"]:,}'
+        cache_value = f'{overall["cache_share"]:.1%}' if overall["cache_share"] is not None else "—"
+
+        if task is not None:
+            sub_count = len(task.get("subagents", ()))
+            prompts = overall.get("user_prompts", 0)
+            if sub_count:
+                third_label = "提问 / 子任务"
+                third_value = f"{prompts:,} · {sub_count} 子任务"
+            else:
+                third_label = "用户提问"
+                third_value = f"{prompts:,} 次" if prompts else "子任务"
+        else:
+            peak = max(range(len(values)), key=values.__getitem__) if any(values) else None
+            if peak is None:
+                peak_text = "—"
+            elif self.range == "today":
+                peak_text = f"{peak}时 · {compact_tokens(values[peak])}"
+            else:
+                peak_text = f'{(view["start"] + timedelta(days=peak)).strftime("%m-%d")} · {compact_tokens(values[peak])}'
+            third_label = "峰值时段" if self.range == "today" else "峰值日"
+            third_value = peak_text
+
+        stats = (
+            ("模型调用", calls_value),
+            ("缓存命中", cache_value),
+            (third_label, third_value),
+        )
+        if big:
+            col = left
+            for position, character in enumerate(text):
+                glyph = BIG_DIGITS.get(character, ("   ", "   ", "   "))
+                color = glyph_color(character, len(text) - 1 - position)
+                for line in range(3):
+                    screen.put(row + 1 + line, col, glyph[line], color)
+                col += len(glyph[0]) + 1
+            stat_width = 28 if width >= 78 else 24
+            label_col = left + width - stat_width
+            for line, (label, value) in enumerate(stats):
+                screen.put(row + 1 + line, label_col, label, "label")
+                screen.right(row + 1 + line, left + width, value, "text", bold=True)
+        else:
+            col = left
+            for position, character in enumerate(text):
+                color = glyph_color(character, len(text) - 1 - position)
+                col += screen.put(row + 1, col, character, color, bold=True)
+            right_info = (
+                f'模型 {overall["responses"]:,} · 工具 {tool_calls:,} · 缓存 {cache_value}'
+                if width >= 54 and tool_calls
+                else f'{overall["responses"]:,} 次 · 缓存 {cache_value}'
+            )
+            screen.right(row + 1, left + width, right_info, "dim")
+
+    def composition_bar(self, row, left, width, view, now):
+        screen = self.screen
+        overall = view["overall"]
+        fractions = [max(0.0, part.value(now)) for part in self.composition]
+        widths, total, previous = [], 0.0, 0
+        for fraction in fractions:
+            total += fraction
+            edge = round(total * width)
+            widths.append(edge - previous)
+            previous = edge
+        for index, part in enumerate(self.composition):
+            # Keep a sliver visible for tiny but non-zero shares such as output tokens.
+            if part.target > 0 and fractions[index] > 0 and widths[index] == 0:
+                largest = widths.index(max(widths))
+                if widths[largest] > 1:
+                    widths[largest] -= 1
+                    widths[index] = 1
+        col = left
+        for size, color in zip(widths, ("input", "output", "cache")):
+            screen.hline(row, col, size, "▄", color)
+            col += size
+        screen.hline(row, col, left + width - col, "▄", "grid")
+
+        step = width // 3
+        names = (("输入", "input"), ("输出", "output"), ("缓存读取" if step >= 30 else "缓存", "cache"))
+        for index, ((label, color), key) in enumerate(zip(names, TOKEN_FIELDS)):
+            share = percent(overall[key], overall["total_tokens"])
+            if step >= 28:
+                parts = [("● ", color), (label, "label"), (f"  {self.fmt(overall[key])}", "text"), (f"  {share}", "dim")]
+            elif step >= 18:
+                parts = [("● ", color), (label, "label"), (f" {compact_tokens(overall[key])}", "text"), (f" {share}", "dim")]
+            else:
+                parts = [("● ", color), (label, "label"), (f" {share}", "dim")]
+            screen.parts(row + 1, left + index * step, parts, step - 1)
+
+    def panel(self, row, left, height, width, title, focused, right_parts=()):
+        screen = self.screen
+        screen.box(row, left, height, width, "accent_dim" if focused else "border")
+        screen.put(row, left + 2, f" {title} ", "strong" if focused else "label", bold=focused)
+        if right_parts:
+            used = sum(cells(part[0]) for part in right_parts)
+            screen.parts(row, left + width - 4 - used, [(" ", "border"), *right_parts, (" ", "border")])
+
+    def _step_time(self, raw_iso):
+        try:
+            dt = datetime.fromisoformat(raw_iso).astimezone(self.timezone)
+        except ValueError:
+            return ""
+        return dt.strftime("%H:%M:%S") if self.range == "today" else dt.strftime("%m-%d %H:%M")
+
+    def _format_tools(self, tool_summaries):
+        return ", ".join(
+            f'{item["name"]} ×{item["count"]}' if item["count"] > 1 else item["name"]
+            for item in tool_summaries
+        )
+
+    def task_trace(self, row, left, height, width, task):
+        screen = self.screen
+        focused = self.effective_focus() == "chart"
+        sub_count = len(task.get("subagents", ())) if task else 0
+        header_info = (
+            f'{task["responses"]:,} 次 · {sub_count} 子任务' if task and sub_count
+            else f'{task["responses"]:,} 次' if task else ""
+        )
+        self.panel(row, left, height, width, "调用过程", focused, [(header_info, "dim")] if header_info else ())
+        inner, inner_width = left + 2, width - 4
+        if task is None:
+            screen.put(row + 2, inner, "该任务在当前范围内暂无调用记录", "dim", width=inner_width)
+            return
+
+        entries = self.trace_entries(task)
+        if not entries:
+            screen.put(row + 2, inner, "暂无步骤明细", "dim", width=inner_width)
+            return
+
+        available_rows = max(1, height - 2)
+        self.trace_visible = max(1, available_rows // 2)
+        self.trace_offset = max(0, min(self.trace_offset, max(0, len(entries) - 1)))
+
+        y = row + 1
+        end_row = row + height - 1
+        rendered = 0
+        index = self.trace_offset
+        while index < len(entries) and y < end_row:
+            kind, payload = entries[index]
+            if kind == "note":
+                screen.put(y, inner, ellipsize(payload, inner_width), "dim")
+                y += 1
+            elif kind == "section":
+                screen.put(y, inner, ellipsize(f"◆ {payload}", inner_width), "label", bold=True)
+                y += 1
+            elif kind == "subagent":
+                meta = (
+                    f'{payload["responses"]:,} 次 · {payload["tool_calls"]:,} 工具  {self.fmt(payload["total_tokens"])}'
+                    if payload.get("tool_calls")
+                    else f'{payload["responses"]:,} 次  {self.fmt(payload["total_tokens"])}'
+                )
+                label = f'↳ 子任务 · {printable(payload["display_name"])}'
+                screen.put(y, inner, ellipsize(label, max(1, inner_width - cells(meta) - 2)), "accent2", bold=True)
+                screen.right(y, inner + inner_width, meta, "text", bold=True)
+                y += 1
+            else:
+                if y + 1 >= end_row and rendered > 0:
+                    break
+                is_sub = kind == "sub_step"
+                col = inner + (2 if is_sub else 0)
+                line_width = inner_width - (2 if is_sub else 0)
+                if is_sub:
+                    screen.put(y, inner, "│", "accent_dim")
+                    if y + 1 < end_row:
+                        screen.put(y + 1, inner, "│", "accent_dim")
+                step_time = self._step_time(payload["time"])
+                step_num = f' #{payload["step_index"]}' if payload.get("step_index") is not None else ""
+                model = printable(payload["model"] or "未知模型")
+                tok_text = self.fmt(payload["total_tokens"])
+                prefix = f"{step_time}{step_num}  "
+                model_room = max(1, line_width - cells(prefix) - cells(tok_text) - 2)
+                screen.parts(y, col, [
+                    (step_time, "label"),
+                    (step_num, "faint"),
+                    ("  ", "dim"),
+                    (ellipsize(model, model_room), "text"),
+                ], line_width - cells(tok_text) - 1)
+                screen.right(y, inner + inner_width, tok_text, "strong", bold=True)
+                if y + 1 < end_row:
+                    split_parts = [
+                        (f'入 {self.fmt(payload["input_tokens"])}', "input"),
+                        (" ", "dim"),
+                        (f'出 {self.fmt(payload["output_tokens"])}', "output"),
+                        (" ", "dim"),
+                        (f'缓 {self.fmt(payload["cache_read_tokens"])}', "cache"),
+                    ]
+                    tools = self._format_tools(payload.get("tool_summaries", ()))
+                    if tools:
+                        used = sum(cells(part[0]) for part in split_parts)
+                        room = line_width - used - 4
+                        if room >= 6:
+                            split_parts += [("  ⚙ ", "dim"), (ellipsize(tools, room), "label")]
+                    screen.parts(y + 1, col, split_parts, line_width)
+                y += 2
+            rendered += 1
+            index += 1
+
+        self.trace_visible = max(1, rendered)
+        if len(entries) > rendered:
+            end_index = min(len(entries), self.trace_offset + rendered)
+            screen.right(row + height - 1, inner + inner_width, f" {self.trace_offset + 1}–{end_index} / {len(entries)} ", "faint")
+
+    def trend(self, row, left, height, width, view, now):
+        screen = self.screen
+        today = self.range == "today"
+        focused = self.effective_focus() == "chart"
+        interval = "每小时" if today else "近 30 天" if self.range == "all" else "按日"
+        self.panel(row, left, height, width, "用量走势", focused, [(interval, "dim")])
+        inner, inner_width = left + 2, width - 4
+        top, plot_rows = row + 2, max(1, height - 5)
+        baseline, labels_row = top + plot_rows, top + plot_rows + 1
+        values, responses, start = view["values"], view["responses"], view["start"]
+        count = len(values)
+        # Equal integer slots keep bar gaps even. When bars no longer fit with a gap (30 days in a
+        # narrow panel), spread single-cell bars over the full width instead of leaving it empty.
+        slot_width = (inner_width - 6) // count
+        even = slot_width >= 2
+        bar_width = min(4, slot_width - 1) if even else 1
+        plot, plot_width = inner + 6, slot_width * count if even else max(1, inner_width - 6)
+        shown = [max(0.0, bar.value(now)) for bar in self.bars]
+        if len(shown) != count:
+            shown = values
+        scale = self.scale.value(now)
+        hour = datetime.now(self.timezone).hour
+        cursor = self.cursor_index(view)
+        middle = top + plot_rows // 2
+
+        screen.hline(top, plot, plot_width, "┄", "grid")
+        if plot_rows >= 4:
+            screen.hline(middle, plot, plot_width, "┄", "grid")
+        screen.hline(baseline, plot, plot_width, "─", "border")
+        screen.right(baseline, plot - 1, "0", "dim")
+        if scale:
+            screen.right(top, plot - 1, compact_axis(scale), "dim")
+            if plot_rows >= 4:
+                screen.right(middle, plot - 1, compact_axis(scale / 2), "dim")
+        else:
+            screen.put(middle, plot + max(0, plot_width // 2 - 4), "暂无用量", "dim")
+
+        def slot(index):
+            if even:
+                begin, end = index * slot_width, (index + 1) * slot_width
+            else:
+                begin, end = index * plot_width // count, (index + 1) * plot_width // count
+            return begin, end, plot + begin + (end - begin - bar_width) // 2, bar_width
+
+        for index in range(count):
+            _, _, x, size = slot(index)
+            if today and index > hour:
+                screen.put(baseline - 1, x + size // 2, "·", "faint")
+                continue
+            units = min(plot_rows * 8, round(shown[index] / scale * plot_rows * 8)) if scale else 0
+            if shown[index] > 0 and units == 0:
+                units = 1
+            selected = focused and index == cursor
+            bar_top = baseline
+            for level_row in range(plot_rows):
+                level = min(8, units - level_row * 8)
+                if level <= 0:
+                    break
+                if selected:
+                    color = "highlight"
+                elif today and index == hour and units - level_row * 8 <= 8:
+                    color = stepped(now, PULSE_STEPS, 1.6)
+                else:
+                    color = BAR_GRADIENT[min(len(BAR_GRADIENT) - 1, level_row * len(BAR_GRADIENT) // plot_rows)]
+                screen.put(baseline - 1 - level_row, x, BLOCKS[level] * size, color)
+                bar_top = baseline - 1 - level_row
+            if selected:
+                for guide in range(top, bar_top):
+                    screen.put(guide, x + size // 2, "┊", "dim")
+
+        def slot_label(index):
+            if today:
+                return f"{index}时"
+            if index == count - 1:
+                return "今天"
+            day = start + timedelta(days=index)
+            return f"周{WEEKDAYS[day.weekday()]}" if count <= 7 else day.strftime("%m-%d")
+
+        def label_col(index, text):
+            begin, end, _, _ = slot(index)
+            centered = plot + (begin + end) // 2 - cells(text) // 2
+            return max(plot, min(plot + plot_width - cells(text), centered))
+
+        marks = (0, 6, 12, 18, 23) if today else range(count) if count <= 7 else (0, 7, 14, 21, count - 1)
+        last_end = -1
+        for index in marks:
+            if index >= count:
+                continue
+            text = slot_label(index)
+            col = label_col(index, text)
+            if col > last_end:
+                screen.put(labels_row, col, text, "dim")
+                last_end = col + cells(text)
+
+        def slot_title(index):
+            if today:
+                return f"{index:02d}:00–{index + 1:02d}:00"
+            day = start + timedelta(days=index)
+            return f'{day.strftime("%m-%d")} {"今天" if index == count - 1 else "周" + WEEKDAYS[day.weekday()]}'
+
+        info_row = row + 1
+        total = view["overall"]["total_tokens"]
+        if focused:
+            text = slot_label(cursor)
+            col = label_col(cursor, text)
+            clear_start = max(inner, col - 1)
+            clear_end = min(inner + inner_width, col + cells(text) + 1)
+            screen.put(labels_row, clear_start, " " * (clear_end - clear_start), "dim")
+            screen.put(labels_row, col, text, "accent2", bold=True)
+            parts = [(slot_title(cursor), "strong", True), ("   ", "dim")]
+            if today and cursor > hour:
+                parts.append(("尚未到达", "dim"))
+            else:
+                parts += [(self.fmt(values[cursor]), "accent2", True), (" tokens", "label"),
+                          (f" · {responses[cursor]:,} 次", "dim")]
+                if today and cursor == hour:
+                    parts.append(("  进行中", "green"))
+                screen.right(info_row, inner + inner_width, f"占 {percent(values[cursor], total)}", "dim")
+            screen.parts(info_row, inner, parts, inner_width - 10)
+        elif any(values):
+            peak = max(range(count), key=values.__getitem__)
+            screen.parts(info_row, inner, [("峰值 ", "label"), (slot_title(peak), "text"),
+                                           (f"  {self.fmt(values[peak])}", "accent2")], inner_width - 14)
+            screen.right(info_row, inner + inner_width, "Tab 查看明细", "faint")
+
+    def details(self, row, left, height, width, view, now):
+        screen = self.screen
+        report = view["report"]
+        rows = self.ranking(report)
+        focused = self.effective_focus() == "rank"
+        is_tasks = self.breakdown == "tasks"
+        self.panel(row, left, height, width, "Token 排行", focused, [
+            ("模型", "strong" if self.breakdown == "models" else "dim", self.breakdown == "models"),
+            (" ", "dim"),
+            ("任务", "strong" if is_tasks else "dim", is_tasks),
+            (" ", "dim"),
+            ("来源", "strong" if self.breakdown == "sources" else "dim", self.breakdown == "sources"),
+        ])
+        inner, inner_width = left + 2, width - 4
+        self.visible_rows = max(1, (height - 3) // 2)
+        self.selection = max(0, min(self.selection, len(rows) - 1))
+        self.offset = min(self.offset, self.selection)
+        self.offset = max(self.offset, self.selection - self.visible_rows + 1, 0)
+        if not rows:
+            message = "未找到用量日志" if not report["file_count"] else "此范围暂无记录"
+            screen.put(row + 2, inner, message, "dim", width=inner_width)
+            return
+        top_total = max((item["total_tokens"] for item in rows), default=0) or 1
+        whole = report["overall"]["total_tokens"]
+        for position, group in enumerate(rows[self.offset:self.offset + self.visible_rows]):
+            index = self.offset + position
+            y = row + 1 + position * 2
+            selected = focused and index == self.selection
+            drilled = self.drill == (self.breakdown, self.drill_key(self.breakdown, group))
+            muted = self.drill is not None and self.drill[0] == self.breakdown and not drilled
+            if selected:
+                screen.put(y, left + 1, "▌", "accent")
+                screen.put(y + 1, left + 1, "▌", "accent")
+            screen.put(y, inner, "◆" if drilled else str(index + 1),
+                       "accent" if drilled else "accent2" if selected else "faint")
+            value = self.fmt(group["total_tokens"])
+            raw_name = printable(group["name"]) if group["name"] is not None else "未知模型"
+            if is_tasks and group.get("source") == "CLI":
+                raw_name = f"[CLI] {raw_name}"
+            name_color = "accent2" if drilled else "strong" if selected else "dim" if muted else "text"
+            screen.put(y, inner + 3, ellipsize(raw_name or "—", max(1, inner_width - 5 - cells(value))),
+                       name_color, bold=selected or drilled)
+            screen.right(y, inner + inner_width, value, "dim" if muted else "strong" if selected else "text", bold=not muted)
+
+            if is_tasks:
+                sub_count = len(group.get("subagents", ()))
+                meta_parts = [f'{group["responses"]:,} 次']
+                if group.get("tool_calls"):
+                    meta_parts.append(f'{group["tool_calls"]:,} 工具')
+                if sub_count:
+                    meta_parts.append(f"{sub_count} 子任务")
+                info_text = " · ".join(meta_parts)
+                if cells(info_text) > inner_width - 10:
+                    info_text = f'{group["responses"]:,} 次'
+                info = [(info_text, "dim")]
+            else:
+                tools = group.get("tool_calls", 0)
+                calls_text = (
+                    f' · {group["responses"]:,} 次/{tools:,} 工具'
+                    if tools and inner_width >= 38
+                    else f' · {group["responses"]:,} 次'
+                )
+                info = [(percent(group["total_tokens"], whole), "label"), (calls_text, "dim")]
+
+            meter_width = max(0, min(22, inner_width - 5 - sum(cells(part[0]) for part in info)))
+            if meter_width:
+                grow = max(0.0, min(1.0, (now - self.meter_at - position * 0.045) / 0.45))
+                filled = group["total_tokens"] / top_total * (1 - (1 - grow) ** 3) * meter_width
+                full, half = int(filled), filled - int(filled) >= 0.5
+                meter_color = "dim" if muted else 183 if selected or drilled else "accent"
+                screen.hline(y + 1, inner + 3, full, "━", meter_color)
+                if half:
+                    screen.put(y + 1, inner + 3 + full, "╸", meter_color)
+                screen.hline(y + 1, inner + 3 + full + half, meter_width - full - half, "─", "track")
+            screen.right_parts(y + 1, inner + inner_width, info)
+        if len(rows) > self.visible_rows and height - 2 > self.visible_rows * 2:
+            end = min(self.offset + self.visible_rows, len(rows))
+            screen.right(row + height - 2, inner + inner_width, f"{self.offset + 1}–{end} / {len(rows)}", "faint")
+
+    def footer(self, row, left, width):
+        items = [("1-4", "范围"), ("S", "来源"), ("U", "精确" if self.compact_units else "K/M")]
+        if self.chart_visible:
+            items.append(("Tab", "面板"))
+        if self.effective_focus() == "chart":
+            if self.showing_trace():
+                items.append(("↑↓", "滚动过程"))
+            else:
+                items.append(("←→", "时段"))
+        else:
+            rows = self.ranking(self.report())
+            current = self.drill_key(self.breakdown, rows[min(self.selection, len(rows) - 1)]) if rows else None
+            undo = self.drill is not None and self.drill == (self.breakdown, current)
+            enter_label = "收起过程" if undo and self.breakdown == "tasks" else "看调用过程" if self.breakdown == "tasks" else "取消只看" if undo else "只看此项"
+            items += [("←→", "模型/任务/来源"), ("↑↓", "选择"), ("Enter", enter_label)]
+        if self.drill is not None:
+            items.append(("Esc", "返回全部"))
+        items += [("R", "刷新"), ("?", "帮助")]
+        self.screen.right_parts(row, left + width, [("Q", "accent2"), (" 退出", "faint")])
+        edge = left + width - 9
+        col = left
+        for key, label in items:
+            size = cells(key) + 1 + cells(label)
+            if col + size > edge:
+                break
+            self.screen.parts(row, col, [(key, "accent2"), (f" {label}", "faint")])
+            col += size + 3
+
+    def help_drawer(self, height, columns, now):
+        progress = self.drawer.value(now)
+        if progress <= 0.01:
+            return
+        screen = self.screen
+        width = min(44, columns - 2)
+        left = columns - round(width * progress)
+        for row in range(height):
+            screen.put(row, left, "│" + " " * width, "accent_dim")
+        screen.put(1, left + 3, "快捷键", "strong", bold=True)
+        screen.right(1, left + width - 2, "Esc 关闭", "faint")
+        for index, (key, label) in enumerate(HELP_LINES):
+            screen.parts(3 + index, left + 3, [(key.ljust(9), "accent2"), (label, "text")])
+
+    # ---- frame ------------------------------------------------------------------------------
+
+    def render(self, now):
+        window = self.screen.window
+        height, columns = window.getmaxyx()
+        window.erase()
+        screen = self.screen
+        screen.dimmed = self.drawer.value(now) > 0.01
+        if height < 18 or columns < 40:
+            self.chart_visible = False
+            screen.put(0, 1, "Antigravity 用量", "accent", bold=True)
+            screen.put(1, 1, "扩大终端显示仪表盘", "dim")
+            screen.put(height - 1, 1, "Q 退出", "accent2")
+        else:
+            wide = columns >= 90 and height >= 22
+            stacked = not wide and columns >= 60 and height >= 26
+            self.chart_visible = wide or stacked
+            width = min(110, columns - 4)
+            left = (columns - width) // 2
+            compact_header = (wide and height < 26) or (stacked and height < 35) or (not wide and not stacked and height < 20)
+            top = 1 if height >= (27 if wide else 36 if stacked else 20) else 0
+            self.header(top, left, width, now)
+            self.account_line(top + 1, left, width, now)
+            tabs_row = top + (2 if compact_header else 3)
+            self.tabs(tabs_row, left, width, now)
+            view = self.view()
+            body = tabs_row + 3
+            if view is None or self.total is None:
+                message = "无法读取用量，按 R 重试" if self.refresh_error else "读取用量中…"
+                screen.put(body, left, message, "dim")
+                footer = min(height - 1, body + 3)
+            else:
+                target_text = self.fmt(view["overall"]["total_tokens"])
+                sample_text = target_text if len(target_text) >= len(self.hero_text) else self.hero_text
+                digits = sum(len(BIG_DIGITS.get(character, ("   ",))[0]) + 1 for character in (sample_text or "0"))
+                stat_room = 30 if width >= 78 else 26
+                big_room = (wide and height >= 24) or (stacked and height >= 33)
+                big = not screen.ascii and big_room and digits + stat_room <= width
+                self.hero(body, left, width, view, now, big)
+                body += 5 if big else 3
+                self.composition_bar(body, left, width, view, now)
+                body += 3
+                footer = height - 1
+                available = footer - 1 - body
+                if wide:
+                    chart_width = width * 3 // 5
+                    panel_height = min(14, available)
+                    if self.showing_trace():
+                        self.task_trace(body, left, panel_height, chart_width, view["task"])
+                    else:
+                        self.trend(body, left, panel_height, chart_width, view, now)
+                    self.details(body, left + chart_width + 2, panel_height, width - chart_width - 2, view, now)
+                    footer = body + panel_height + 1
+                elif stacked:
+                    min_rank = 5 if available < 15 else 7
+                    chart_height = min(13, available - min_rank - 1)
+                    if self.showing_trace():
+                        self.task_trace(body, left, chart_height, width, view["task"])
+                    else:
+                        self.trend(body, left, chart_height, width, view, now)
+                    rank_height = min(13, available - chart_height - 1)
+                    self.details(body + chart_height + 1, left, rank_height, width, view, now)
+                    footer = body + chart_height + rank_height + 2
+                else:
+                    rank_height = min(13, available)
+                    if self.showing_trace():
+                        self.task_trace(body, left, rank_height, width, view["task"])
+                    else:
+                        self.details(body, left, rank_height, width, view, now)
+                    footer = body + rank_height + 1
+            self.footer(min(height - 1, footer), left, width)
+        screen.dimmed = False
+        self.help_drawer(height, columns, now)
+        window.noutrefresh()
+        curses.doupdate()
+
+    def run(self):
+        while True:
+            now = monotonic()
+            self.update(now)
+            self.render(now)
+            self.screen.window.timeout(33 if self.animating(monotonic()) else 200)
+            if not self.handle_key(self.screen.window.getch(), monotonic()):
+                return
+
+
+def show_dashboard(root, timezone, usage_range, source):
+    try:
+        locale.setlocale(locale.LC_CTYPE, "")
+    except locale.Error:
+        # An SSH client can forward an unavailable locale such as en_US.UTF-8.
+        try:
+            locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
+        except locale.Error:
+            pass
+    try:
+        curses.wrapper(lambda window: Dashboard(window, root, timezone, usage_range, source).run())
+        return True
+    except KeyboardInterrupt:
+        return True
+    except curses.error:
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agy-usage", description="查看本机 Antigravity 用量")
+    parser.add_argument("command", nargs="?", choices=("account", "serve"),
+                        help="account 查看当前账号，serve 启动后台采集进程")
+    parser.add_argument("--range", choices=RANGES, default="today", help="用量时间范围，默认 today")
+    parser.add_argument("--source", choices=("all", *SOURCES), default="all", help="用量来源，默认 all")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="输出 JSON")
+    output.add_argument("--plain", action="store_true", help="输出一次性文本报告")
+    parser.add_argument("--exact", action="store_true", help="文本报告使用精确个位 Token 数值")
+    parser.add_argument("--gemini-root", type=Path, default=Path.home() / ".gemini",
+                        help="Antigravity 数据目录，默认 ~/.gemini")
+    args = parser.parse_args()
+    root = args.gemini_root.expanduser().absolute()
+    if args.command == "account":
+        accounts = current_accounts(root)
+        if args.json:
+            print(json.dumps({
+                "app": {"status": "signed_in" if accounts else "unavailable", "accounts": accounts},
+                "cli": {"status": "unavailable", "accounts": []},
+            }, ensure_ascii=False))
+        else:
+            display_accounts(accounts)
+        return 0
+
+    try:
+        timezone = ZoneInfo("Asia/Shanghai")
+        if args.command == "serve":
+            serve(root, timezone)
+            return 0
+    except ZoneInfoNotFoundError:
+        print("无法读取 Asia/Shanghai 时区，请安装系统 tzdata。", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"agy-usage: {error}", file=sys.stderr)
+        return 1
+
+    if (not args.plain and not args.json and curses is not None
+            and sys.stdin.isatty() and sys.stdout.isatty()
+            and os.environ.get("TERM", "dumb") not in ("", "dumb")
+            and show_dashboard(root, timezone, args.range, args.source)):
+        return 0
+
+    now = datetime.now(timezone)
+    report = cached_report(root, now, args.source, args.range)
+    if report is None:
+        report = Scanner(root).scan(now)["reports"][args.source][args.range]
+    if args.json:
+        print(json.dumps(public_report(report), ensure_ascii=False))
+    else:
+        display_usage(report, args.range, args.source, exact=args.exact)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
