@@ -230,7 +230,7 @@ class UsageTests(unittest.TestCase):
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         command = [sys.executable, "-B", usage.__file__, "--gemini-root", str(self.gemini), *arguments]
-        environment = {**os.environ, "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"}
+        environment = {**os.environ, "TERM": "xterm-256color", "LC_ALL": "C.UTF-8", "AGY_NO_UPDATE_CHECK": "1"}
         process = subprocess.Popen(command, env=environment, stdin=slave, stdout=slave, stderr=slave,
                                    preexec_fn=attach)
 
@@ -834,3 +834,322 @@ class UsageTests(unittest.TestCase):
             self.assertFalse(board.pending_accounts)
             self.assertTrue(board.refresh_error)
             self.assertEqual(board.accounts, [])
+
+    def test_cli_version_parsing_and_semver_comparison(self):
+        self.assertEqual(usage.compare_versions("v1.0.0", "1.0.0"), 0)
+        self.assertEqual(usage.compare_versions("1.0", "1.0.0"), 0)
+        self.assertEqual(usage.compare_versions("1.0.0+build.1", "1.0.0+build.2"), 0)
+        self.assertEqual(usage.compare_versions("1.0.1", "1.0.0"), 1)
+        self.assertEqual(usage.compare_versions("1.10.0", "1.2.0"), 1)
+        self.assertEqual(usage.compare_versions("1.2.0-beta.2", "1.2.0-beta.10"), -1)
+        self.assertEqual(usage.compare_versions("1.2.0-rc.1", "1.2.0"), -1)
+        self.assertEqual(usage.compare_versions("V2.0.0", "1.9.9"), 1)
+
+        for invalid in ("", " ", "v", "1..0", "1.a.0", "1.0.0-", "1.0.0+", "abc"):
+            self.assertIsNone(usage.parse_version(invalid), f"Expected None for {invalid!r}")
+
+    def test_cli_update_trust_policy_and_release_parsing(self):
+        self.assertTrue(usage.is_trusted_github_url("https://api.github.com/repos/JidaDiao/antigravity-usage-bar/releases/latest"))
+        self.assertTrue(usage.is_trusted_github_url("https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.1.0/agy-usage"))
+        self.assertTrue(usage.is_trusted_github_url("https://objects.githubusercontent.com/release-asset/123"))
+        self.assertFalse(usage.is_trusted_github_url("http://github.com/JidaDiao/antigravity-usage-bar"))
+        self.assertFalse(usage.is_trusted_github_url("https://github.com.evil.test/agy-usage"))
+        self.assertFalse(usage.is_trusted_github_url("https://notgithubusercontent.com/agy-usage"))
+
+        # Redirect handler must refuse untrusted targets.
+        handler = usage._TrustedRedirectHandler(usage.is_trusted_github_url)
+        req = usage.urllib_request.Request("https://github.com/a/b")
+        with self.assertRaises(usage.UpdateError) as ctx:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.test/payload")
+        self.assertEqual(ctx.exception.code, "untrusted_url")
+
+        payload = {
+            "tag_name": "v1.2.0",
+            "name": "Antigravity Usage Bar v1.2.0",
+            "html_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.2.0",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "agy_usage.py",
+                    "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy_usage.py",
+                    "size": 1000,
+                    "digest": "sha256:" + "a" * 64,
+                },
+                {
+                    "name": "agy-usage",
+                    "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy-usage",
+                    "size": 2048,
+                },
+                {
+                    "name": "agy-usage.sha256",
+                    "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy-usage.sha256",
+                    "size": 76,
+                },
+            ],
+        }
+        release = usage.parse_github_release(json.dumps(payload).encode())
+        self.assertIsNotNone(release)
+        self.assertEqual(release.version, "1.2.0")
+        self.assertEqual(release.asset_name, "agy-usage")
+        self.assertTrue(release.checksum_url.endswith("agy-usage.sha256"))
+
+        # Drafts and prereleases return None.
+        self.assertIsNone(usage.parse_github_release(json.dumps({**payload, "draft": True}).encode()))
+        self.assertIsNone(usage.parse_github_release(json.dumps({**payload, "prerelease": True}).encode()))
+
+        # Missing checksum must raise.
+        no_sha = {
+            **payload,
+            "assets": [{
+                "name": "agy-usage",
+                "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy-usage",
+                "size": 2048,
+            }],
+        }
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.parse_github_release(json.dumps(no_sha).encode())
+        self.assertEqual(ctx.exception.code, "missing_checksum")
+
+        # SHA-256 text parsing checks filename match.
+        sample_hex = "0123456789abcdef" * 4
+        self.assertEqual(usage.parse_sha256_text(f"{sample_hex.upper()}  agy-usage\n", "agy-usage"), sample_hex)
+        self.assertEqual(usage.parse_sha256_text(f"{sample_hex} *dist/agy-usage\n", "agy-usage"), sample_hex)
+        self.assertEqual(usage.parse_sha256_text(f"  {sample_hex}  \n", "agy-usage"), sample_hex)
+        with self.assertRaises(usage.UpdateError):
+            usage.parse_sha256_text(f"{sample_hex}  other-file\n", "agy-usage")
+
+    def test_cli_fetch_release_etag_ttl_and_rate_limit(self):
+        cache_path = self.root / "cache" / "update_check.json"
+        release_bytes = json.dumps({
+            "tag_name": "v1.3.0",
+            "html_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.3.0",
+            "assets": [{
+                "name": "agy-usage",
+                "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.3.0/agy-usage",
+                "size": 100,
+                "digest": "sha256:" + "b" * 64,
+            }],
+        }).encode()
+        calls = []
+
+        def fake_http_get(url, headers=None, timeout=15, max_bytes=0, trust_check=None):
+            calls.append((url, dict(headers or {})))
+            if len(calls) == 1:
+                return 200, {"etag": '"etag-130"'}, release_bytes
+            if len(calls) == 2:
+                self.assertEqual((headers or {}).get("If-None-Match"), '"etag-130"')
+                return 304, {"etag": '"etag-130"'}, b""
+            if len(calls) == 3:
+                return 403, {"x-ratelimit-remaining": "0"}, b""
+            return 404, {}, b""
+
+        first = usage.fetch_latest_cli_release(cache_path=cache_path, http_get=fake_http_get, now_ts=1000.0)
+        self.assertEqual(first.version, "1.3.0")
+        self.assertEqual(len(calls), 1)
+
+        # Within TTL window, use_ttl=True returns cached release without hitting network.
+        ttl_hit = usage.fetch_latest_cli_release(cache_path=cache_path, use_ttl=True, http_get=fake_http_get, now_ts=1060.0)
+        self.assertEqual(ttl_hit.version, "1.3.0")
+        self.assertEqual(len(calls), 1)
+
+        # Manual check sends If-None-Match and reuses cached payload on 304.
+        not_modified = usage.fetch_latest_cli_release(cache_path=cache_path, use_ttl=False, http_get=fake_http_get, now_ts=2000.0)
+        self.assertEqual(not_modified.version, "1.3.0")
+        self.assertEqual(len(calls), 2)
+
+        # Rate limit 403 raises dedicated error code.
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.fetch_latest_cli_release(cache_path=cache_path, http_get=fake_http_get, now_ts=3000.0)
+        self.assertEqual(ctx.exception.code, "rate_limited")
+
+        # 404 returns None cleanly.
+        self.assertIsNone(usage.fetch_latest_cli_release(cache_path=cache_path, http_get=fake_http_get, now_ts=4000.0))
+
+    def test_cli_install_update_verifies_replaces_guards_and_restarts_service(self):
+        import hashlib
+
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(mode=0o755)
+        target = bin_dir / "agy-usage"
+        original_script = '#!/usr/bin/env python3\nAPP_VERSION = "1.0.0"\nprint("old")\n'
+        target.write_text(original_script, encoding="utf-8")
+        target.chmod(0o755)
+
+        new_script_bytes = b'#!/usr/bin/env python3\nAPP_VERSION = "1.1.0"\nprint("new")\n'
+        good_sha = hashlib.sha256(new_script_bytes).hexdigest()
+        release_json = json.dumps({
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.1.0",
+            "assets": [
+                {
+                    "name": "agy-usage",
+                    "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.1.0/agy-usage",
+                    "size": len(new_script_bytes),
+                },
+                {
+                    "name": "agy-usage.sha256",
+                    "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.1.0/agy-usage.sha256",
+                    "size": 80,
+                },
+            ],
+        }).encode()
+
+        cache_path = self.root / "cache" / "update.json"
+        served = {"script": new_script_bytes, "sha": f"{good_sha}  agy-usage\n".encode()}
+
+        def fake_http_get(url, headers=None, timeout=15, max_bytes=0, trust_check=None):
+            if url.endswith("/releases/latest"):
+                return 200, {}, release_json
+            if url.endswith(".sha256"):
+                return 200, {}, served["sha"]
+            if url.endswith("/agy-usage"):
+                return 200, {}, served["script"]
+            return 404, {}, b""
+
+        # 1. Tampered script (checksum mismatch) must fail without modifying target.
+        served["script"] = new_script_bytes + b"# tampered\n"
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.install_cli_update(
+                target_path=target,
+                current_version="1.0.0",
+                cache_path=cache_path,
+                http_get=fake_http_get,
+                restart_fn=lambda: "restarted",
+            )
+        self.assertEqual(ctx.exception.code, "checksum_mismatch")
+        self.assertEqual(target.read_text(encoding="utf-8"), original_script)
+
+        # 2. Syntax error with matching SHA must still be rejected before writing.
+        bad_syntax = b'#!/usr/bin/env python3\nAPP_VERSION = "1.1.0"\ndef broken(:\n'
+        served["script"] = bad_syntax
+        served["sha"] = f"{hashlib.sha256(bad_syntax).hexdigest()}  agy-usage\n".encode()
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.install_cli_update(
+                target_path=target,
+                current_version="1.0.0",
+                cache_path=cache_path,
+                http_get=fake_http_get,
+                restart_fn=lambda: "restarted",
+            )
+        self.assertEqual(ctx.exception.code, "invalid_script")
+        self.assertEqual(target.read_text(encoding="utf-8"), original_script)
+
+        # 3. Version mismatch between APP_VERSION and release tag must be rejected.
+        wrong_ver = b'#!/usr/bin/env python3\nAPP_VERSION = "1.0.9"\nprint("wrong")\n'
+        served["script"] = wrong_ver
+        served["sha"] = f"{hashlib.sha256(wrong_ver).hexdigest()}  agy-usage\n".encode()
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.install_cli_update(
+                target_path=target,
+                current_version="1.0.0",
+                cache_path=cache_path,
+                http_get=fake_http_get,
+                restart_fn=lambda: "restarted",
+            )
+        self.assertEqual(ctx.exception.code, "version_mismatch")
+        self.assertEqual(target.read_text(encoding="utf-8"), original_script)
+
+        # 4. Valid update atomically replaces target, preserves +x permission, and restarts service.
+        served["script"] = new_script_bytes
+        served["sha"] = f"{good_sha}  agy-usage\n".encode()
+        restarted = []
+        result = usage.install_cli_update(
+            target_path=target,
+            current_version="1.0.0",
+            cache_path=cache_path,
+            http_get=fake_http_get,
+            restart_fn=lambda: (restarted.append(True) or "restarted"),
+        )
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(result["version"], "1.1.0")
+        self.assertEqual(result["service_status"], "restarted")
+        self.assertEqual(restarted, [True])
+        self.assertEqual(target.read_bytes(), new_script_bytes)
+        self.assertTrue(os.access(target, os.X_OK))
+
+        # 5. Git checkout guard prevents overwriting Linux/agy_usage.py unless force=True.
+        repo_dir = self.root / "repo"
+        (repo_dir / ".git").mkdir(parents=True)
+        git_script = repo_dir / "Linux" / "agy_usage.py"
+        git_script.parent.mkdir(parents=True)
+        git_script.write_text(original_script, encoding="utf-8")
+        with self.assertRaises(usage.UpdateError) as ctx:
+            usage.install_cli_update(
+                target_path=git_script,
+                current_version="1.0.0",
+                cache_path=cache_path,
+                http_get=fake_http_get,
+            )
+        self.assertEqual(ctx.exception.code, "git_checkout")
+        self.assertEqual(git_script.read_text(encoding="utf-8"), original_script)
+
+        # 6. CLI --version prints APP_VERSION cleanly.
+        version_out = subprocess.check_output(
+            [sys.executable, "-B", usage.__file__, "--version"], text=True
+        ).strip()
+        self.assertEqual(version_out, f"agy-usage {usage.APP_VERSION}")
+
+    @unittest.skipIf(usage.curses is None, "curses unavailable")
+    def test_dashboard_tui_update_badge_and_key_v(self):
+        self.write(self.app_path, self.response(self.now.isoformat(), "gemini-4-neon", input_tokens=5000) + "\n")
+        snapshot = usage.Scanner(self.gemini).scan(self.now)
+        tz = ZoneInfo("Asia/Shanghai")
+        release = usage.CliReleaseInfo(
+            version="1.2.0",
+            tag_name="v1.2.0",
+            title="Antigravity Usage Bar v1.2.0",
+            html_url="https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.2.0",
+            asset_name="agy-usage",
+            download_url="https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy-usage",
+            asset_size=102400,
+            inline_sha256="e" * 64,
+        )
+
+        with patch.object(usage.curses, "has_colors", lambda: False), \
+                patch.object(usage.curses, "doupdate", lambda: None), \
+                patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True):
+            win = FakeWindow(26, 108)
+            board = usage.Dashboard(win, self.gemini, tz, "today", "all")
+            board.screen.ascii = False
+            board.auto_update_started = True
+            board.snapshot = snapshot
+            board.accounts = [{"name": "Alice", "email": "alice@example.com"}]
+            board.update_state = "available"
+            board.update_release = release
+            board.retarget(0, "intro")
+            board.render(5.0)
+            lines = win.lines()
+            self.assertIn("v1.2.0 · 按 V 更新", lines[1])
+            self.assertIn("V 更新", lines[-1])
+
+            # Pressing V triggers install and sets relaunch_target once background install finishes.
+            with patch.object(usage, "install_cli_update", return_value={
+                "status": "updated",
+                "version": "1.2.0",
+                "target": "/tmp/fake-agy-usage",
+                "service_status": "not_applicable",
+            }):
+                board.handle_key(ord("v"), 6.0)
+                deadline = time.monotonic() + 3.0
+                while board.pending_update and time.monotonic() < deadline:
+                    board.update(time.monotonic())
+                    time.sleep(0.02)
+            self.assertEqual(board.update_state, "updated")
+            self.assertEqual(board.relaunch_target, "/tmp/fake-agy-usage")
+
+            # Narrow terminal keeps account names intact without overflowing into badge.
+            narrow = FakeWindow(18, 40)
+            board2 = usage.Dashboard(narrow, self.gemini, tz, "today", "all")
+            board2.screen.ascii = False
+            board2.auto_update_started = True
+            board2.snapshot = snapshot
+            board2.accounts = [
+                {"name": "Alice", "email": "alice@example.com"},
+                {"name": "Bob", "email": "bob@example.com"},
+            ]
+            board2.update_state = "available"
+            board2.update_release = release
+            board2.retarget(0, "intro")
+            board2.render(5.0)
+            self.assertIn("Alice   ● Bob", narrow.lines()[1])

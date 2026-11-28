@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, ROUND_HALF_UP
 import fcntl
+import hashlib
 import http.client
 import json
 import locale
@@ -16,15 +17,19 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import shutil
 import signal
 import sqlite3
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time as wall_time
 from unicodedata import category as unicode_category, combining, east_asian_width
-from urllib.parse import quote
+from urllib import error as urllib_error, request as urllib_request
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -32,6 +37,24 @@ try:
 except ImportError:
     curses = None
 
+
+APP_VERSION = "1.0.0"
+UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
+UPDATE_CHECK_INTERVAL = 12 * 3600
+UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
+UPDATE_CHECKSUM_LIMIT = 8 * 1024
+UPDATE_SCRIPT_LIMIT = 5 * 1024 * 1024
+UPDATE_TRUSTED_HOSTS = frozenset({
+    "api.github.com",
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+APP_VERSION_LINE = re.compile(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+REPO_SLUG_RE = re.compile(r"^[0-9A-Za-z._-]+/[0-9A-Za-z._-]+$")
 
 TRANSCRIPT = "transcript_full.jsonl"
 RANGES = {"today": 0, "7d": 6, "30d": 29, "all": None}
@@ -970,6 +993,636 @@ def display_accounts(accounts):
         print("账号  当前账号不可用")
 
 
+# ---- Self-updater ---------------------------------------------------------------------------
+
+
+class UpdateError(Exception):
+    def __init__(self, message, code="error"):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+@dataclass(frozen=True)
+class CliReleaseInfo:
+    version: str
+    tag_name: str
+    title: str
+    html_url: str
+    asset_name: str
+    download_url: str
+    asset_size: int
+    checksum_url: str | None = None
+    inline_sha256: str | None = None
+
+
+def parse_version(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text[0] in ("v", "V"):
+        text = text[1:]
+    if not text:
+        return None
+    if "+" in text:
+        text, build_meta = text.split("+", 1)
+        if not build_meta:
+            return None
+    if "-" in text:
+        core_part, pre_part = text.split("-", 1)
+    else:
+        core_part, pre_part = text, None
+    core_segments = core_part.split(".")
+    if not core_segments or any(not seg or not seg.isascii() or not seg.isdigit() for seg in core_segments):
+        return None
+    core = [int(seg) for seg in core_segments]
+    while len(core) > 1 and core[-1] == 0:
+        core.pop()
+
+    prerelease = []
+    if pre_part is not None:
+        pre_segments = pre_part.split(".")
+        if not pre_segments:
+            return None
+        for seg in pre_segments:
+            if not seg or not re.fullmatch(r"[0-9A-Za-z-]+", seg):
+                return None
+            if seg.isdigit():
+                # SemVer 2.0.0 §11.4.3: numeric identifiers sort before alphanumeric identifiers.
+                prerelease.append((0, int(seg)))
+            else:
+                prerelease.append((1, seg))
+    return tuple(core), tuple(prerelease), text
+
+
+def compare_versions(left, right):
+    parsed_left = parse_version(left)
+    parsed_right = parse_version(right)
+    if parsed_left is None or parsed_right is None:
+        raise UpdateError("无法解析版本号", code="invalid_version")
+    left_core, left_pre, _ = parsed_left
+    right_core, right_pre, _ = parsed_right
+    length = max(len(left_core), len(right_core))
+    for index in range(length):
+        lv = left_core[index] if index < len(left_core) else 0
+        rv = right_core[index] if index < len(right_core) else 0
+        if lv != rv:
+            return -1 if lv < rv else 1
+    if not left_pre and not right_pre:
+        return 0
+    if not left_pre:
+        return 1
+    if not right_pre:
+        return -1
+    for lp, rp in zip(left_pre, right_pre):
+        if lp != rp:
+            return -1 if lp < rp else 1
+    if len(left_pre) != len(right_pre):
+        return -1 if len(left_pre) < len(right_pre) else 1
+    return 0
+
+
+def is_trusted_github_url(url):
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in UPDATE_TRUSTED_HOSTS:
+        return True
+    if host.endswith(".githubusercontent.com") and len(host) > len(".githubusercontent.com") and not host.startswith("."):
+        return True
+    return False
+
+
+class _TrustedRedirectHandler(urllib_request.HTTPRedirectHandler):
+    def __init__(self, trust_check):
+        super().__init__()
+        self._trust_check = trust_check
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self._trust_check(newurl):
+            host = urlparse(newurl).hostname or "unknown"
+            raise UpdateError(f"更新下载地址不受信任（{host}），已中止更新。", code="untrusted_url")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get(url, headers=None, timeout=15, max_bytes=UPDATE_RELEASE_LIMIT, trust_check=is_trusted_github_url):
+    if not trust_check(url):
+        host = urlparse(url).hostname or "unknown"
+        raise UpdateError(f"更新下载地址不受信任（{host}），已中止更新。", code="untrusted_url")
+
+    req_headers = {"User-Agent": f"AntigravityUsageBar-CLI/{APP_VERSION}"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib_request.Request(url, headers=req_headers, method="GET")
+    opener = urllib_request.build_opener(
+        urllib_request.HTTPSHandler(context=ssl.create_default_context()),
+        _TrustedRedirectHandler(trust_check),
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            body = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    raise UpdateError("下载内容超出安全体积限制，已中止更新。", code="file_too_large")
+            return status, resp_headers, bytes(body)
+    except UpdateError:
+        raise
+    except urllib_error.HTTPError as exc:
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        return exc.code, resp_headers, b""
+    except (urllib_error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise UpdateError(f"网络请求失败：{reason}", code="network") from None
+
+
+def parse_sha256_text(text, expected_filename):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise UpdateError("SHA-256 校验文件内容为空。", code="checksum_mismatch")
+    for line in lines:
+        parts = line.split(None, 1)
+        digest = parts[0].lower()
+        if not SHA256_HEX.fullmatch(digest):
+            continue
+        if len(parts) == 2:
+            filename = parts[1].strip()
+            if filename.startswith("*"):
+                filename = filename[1:]
+            if Path(filename).name == expected_filename:
+                return digest
+        elif len(lines) == 1:
+            return digest
+    raise UpdateError("安装包 SHA-256 校验未通过。", code="checksum_mismatch")
+
+
+def parse_github_release(payload_bytes, trust_check=is_trusted_github_url):
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise UpdateError("无法解析最新版本的发布信息。", code="invalid_payload") from None
+    if not isinstance(payload, dict):
+        raise UpdateError("无法解析最新版本的发布信息。", code="invalid_payload")
+    if payload.get("draft") is True or payload.get("prerelease") is True:
+        return None
+
+    tag_name = payload.get("tag_name")
+    html_url = payload.get("html_url")
+    parsed_ver = parse_version(tag_name)
+    if parsed_ver is None or not isinstance(html_url, str) or not trust_check(html_url):
+        raise UpdateError("无法解析最新版本的发布信息。", code="invalid_payload")
+
+    assets = payload.get("assets")
+    if not isinstance(assets, list):
+        raise UpdateError("最新版本暂未提供 CLI 安装文件。", code="no_asset")
+
+    # Prefer the stamped standalone `agy-usage` script, falling back to `agy_usage.py`.
+    selected = None
+    for preferred_name in ("agy-usage", "agy_usage.py"):
+        for item in assets:
+            if isinstance(item, dict) and item.get("name") == preferred_name:
+                selected = item
+                break
+        if selected is not None:
+            break
+    if selected is None:
+        raise UpdateError("最新版本暂未提供 CLI 更新文件（agy-usage）。", code="no_asset")
+
+    asset_name = selected["name"]
+    download_url = selected.get("browser_download_url")
+    if not isinstance(download_url, str) or not download_url:
+        raise UpdateError("无法解析最新版本的发布信息。", code="invalid_payload")
+    if not trust_check(download_url):
+        host = urlparse(download_url).hostname or "unknown"
+        raise UpdateError(f"更新下载地址不受信任（{host}），已中止更新。", code="untrusted_url")
+
+    checksum_url = None
+    inline_sha256 = None
+    sidecar_name = f"{asset_name}.sha256"
+    for item in assets:
+        if isinstance(item, dict) and item.get("name") == sidecar_name:
+            candidate = item.get("browser_download_url")
+            if isinstance(candidate, str) and candidate:
+                if not trust_check(candidate):
+                    host = urlparse(candidate).hostname or "unknown"
+                    raise UpdateError(f"更新校验地址不受信任（{host}），已中止更新。", code="untrusted_url")
+                checksum_url = candidate
+            break
+
+    if checksum_url is None:
+        raw_digest = selected.get("digest")
+        if isinstance(raw_digest, str) and raw_digest.strip().lower().startswith("sha256:"):
+            candidate_hex = raw_digest.strip()[7:].lower()
+            if SHA256_HEX.fullmatch(candidate_hex):
+                inline_sha256 = candidate_hex
+
+    if checksum_url is None and inline_sha256 is None:
+        raise UpdateError("该版本缺少 SHA-256 校验信息，已取消自动更新。", code="missing_checksum")
+
+    raw_size = selected.get("size")
+    asset_size = raw_size if isinstance(raw_size, int) and raw_size >= 0 else 0
+    title = (payload.get("name") or "").strip() if isinstance(payload.get("name"), str) else ""
+    return CliReleaseInfo(
+        version=parsed_ver[2],
+        tag_name=tag_name,
+        title=title or f"Antigravity Usage Bar v{parsed_ver[2]}",
+        html_url=html_url,
+        asset_name=asset_name,
+        download_url=download_url,
+        asset_size=asset_size,
+        checksum_url=checksum_url,
+        inline_sha256=inline_sha256,
+    )
+
+
+def update_cache_path():
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return base / "agy-usage" / "update_check.json"
+
+
+def _load_update_cache(cache_path=None):
+    path = cache_path or update_cache_path()
+    try:
+        data = _read_regular_json(path)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_update_cache(payload, cache_path=None):
+    path = cache_path or update_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.chmod(0o700)
+        except OSError:
+            pass
+        _write_json_atomic(path.parent, path.name, payload)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def fetch_latest_cli_release(
+    repo=UPDATE_REPO,
+    *,
+    cache_path=None,
+    use_ttl=False,
+    timeout=15,
+    http_get=_http_get,
+    trust_check=is_trusted_github_url,
+    now_ts=None,
+):
+    if not REPO_SLUG_RE.fullmatch(repo):
+        raise UpdateError(f"无效的更新仓库配置：{repo}", code="invalid_config")
+
+    now = wall_time() if now_ts is None else now_ts
+    cache = _load_update_cache(cache_path)
+    cached_etag = cache.get("etag") if isinstance(cache.get("etag"), str) else None
+    cached_body = cache.get("payload") if isinstance(cache.get("payload"), str) else None
+    cached_at = cache.get("checked_at") if isinstance(cache.get("checked_at"), (int, float)) else None
+
+    if use_ttl and cached_at is not None and cached_body is not None and (now - cached_at) < UPDATE_CHECK_INTERVAL:
+        return parse_github_release(cached_body.encode("utf-8"), trust_check=trust_check)
+
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if cached_etag and cached_body is not None:
+        headers["If-None-Match"] = cached_etag
+
+    status, resp_headers, body = http_get(
+        api_url,
+        headers=headers,
+        timeout=timeout,
+        max_bytes=UPDATE_RELEASE_LIMIT,
+        trust_check=trust_check,
+    )
+    if status == 200:
+        release = parse_github_release(body, trust_check=trust_check)
+        _save_update_cache({
+            "checked_at": now,
+            "etag": resp_headers.get("etag"),
+            "payload": body.decode("utf-8", errors="replace"),
+        }, cache_path)
+        return release
+    if status == 304 and cached_body is not None:
+        _save_update_cache({
+            "checked_at": now,
+            "etag": cached_etag,
+            "payload": cached_body,
+        }, cache_path)
+        return parse_github_release(cached_body.encode("utf-8"), trust_check=trust_check)
+    if status == 404:
+        return None
+    if status in (403, 429) and (status == 429 or resp_headers.get("x-ratelimit-remaining") == "0"):
+        raise UpdateError("GitHub 接口请求受限，请稍后再试。", code="rate_limited")
+    raise UpdateError(f"更新服务器返回异常状态（HTTP {status}）。", code="http_status")
+
+
+def is_git_source_checkout(script_path):
+    resolved = Path(script_path).resolve()
+    return (
+        resolved.name == "agy_usage.py"
+        and resolved.parent.name == "Linux"
+        and (resolved.parent.parent / ".git").exists()
+    )
+
+
+def validate_downloaded_script(script_bytes, expected_sha256, expected_version):
+    actual_sha256 = hashlib.sha256(script_bytes).hexdigest().lower()
+    if actual_sha256 != expected_sha256.lower():
+        raise UpdateError("安装包 SHA-256 校验未通过，请重试。", code="checksum_mismatch")
+    try:
+        source = script_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise UpdateError("下载的更新文件不是有效的 UTF-8 Python 脚本。", code="invalid_script") from None
+    first_line = source.splitlines()[0] if source.splitlines() else ""
+    if not first_line.startswith("#!") or "python" not in first_line.lower():
+        raise UpdateError("下载的更新文件缺少有效的 Python shebang。", code="invalid_script")
+    try:
+        compile(source, "agy-usage", "exec")
+    except SyntaxError as exc:
+        raise UpdateError(f"下载的更新文件存在语法错误：{exc}", code="invalid_script") from None
+
+    match = APP_VERSION_LINE.search(source)
+    if match is None:
+        raise UpdateError("下载的更新文件缺少版本声明。", code="invalid_script")
+    downloaded_version = match.group(1)
+    if compare_versions(downloaded_version, expected_version) != 0:
+        raise UpdateError(
+            f"脚本内版本号（v{downloaded_version}）与目标发布版本（v{expected_version}）不一致。",
+            code="version_mismatch",
+        )
+    return source
+
+
+def restart_systemd_service_if_active():
+    if sys.platform != "linux" or shutil.which("systemctl") is None:
+        return "not_applicable"
+    try:
+        check = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "agy-usage.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if check.returncode != 0:
+            return "inactive"
+        restart = subprocess.run(
+            ["systemctl", "--user", "restart", "agy-usage.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return "restarted" if restart.returncode == 0 else "restart_failed"
+    except (OSError, subprocess.SubprocessError):
+        return "not_applicable"
+
+
+def check_cli_update(
+    *,
+    current_version=APP_VERSION,
+    repo=UPDATE_REPO,
+    cache_path=None,
+    use_ttl=False,
+    timeout=15,
+    http_get=_http_get,
+    trust_check=is_trusted_github_url,
+):
+    release = fetch_latest_cli_release(
+        repo=repo,
+        cache_path=cache_path,
+        use_ttl=use_ttl,
+        timeout=timeout,
+        http_get=http_get,
+        trust_check=trust_check,
+    )
+    if release is None:
+        return {
+            "status": "up_to_date",
+            "current_version": current_version,
+            "latest_version": current_version,
+            "update_available": False,
+            "release": None,
+            "release_url": f"https://github.com/{repo}/releases/latest",
+        }
+    newer = compare_versions(release.version, current_version) > 0
+    return {
+        "status": "update_available" if newer else "up_to_date",
+        "current_version": current_version,
+        "latest_version": release.version,
+        "update_available": newer,
+        "release": release,
+        "release_url": release.html_url,
+        "asset_name": release.asset_name,
+        "asset_size": release.asset_size,
+    }
+
+
+def install_cli_update(
+    *,
+    release=None,
+    target_path=None,
+    current_version=APP_VERSION,
+    repo=UPDATE_REPO,
+    force=False,
+    restart_service=True,
+    cache_path=None,
+    timeout=30,
+    http_get=_http_get,
+    trust_check=is_trusted_github_url,
+    restart_fn=restart_systemd_service_if_active,
+):
+    target = Path(target_path if target_path is not None else __file__).resolve()
+    if not force and is_git_source_checkout(target):
+        raise UpdateError(
+            f"当前正在 Git 源码目录中运行（{target}），建议执行 git pull，或追加 --force 强制覆盖。",
+            code="git_checkout",
+        )
+    if not target.exists() or not target.is_file():
+        raise UpdateError(f"未找到可更新的脚本文件：{target}", code="missing_target")
+    if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
+        raise UpdateError(
+            f"没有权限写入 {target}，请检查文件权限或使用 sudo 执行更新。",
+            code="permission_denied",
+        )
+
+    if release is None:
+        checked = check_cli_update(
+            current_version=current_version,
+            repo=repo,
+            cache_path=cache_path,
+            use_ttl=False,
+            timeout=min(timeout, 15),
+            http_get=http_get,
+            trust_check=trust_check,
+        )
+        release = checked["release"]
+        if release is None or (not force and not checked["update_available"]):
+            return {
+                "status": "up_to_date",
+                "current_version": current_version,
+                "latest_version": checked["latest_version"],
+                "target": str(target),
+                "release_url": checked["release_url"],
+                "service_status": "skipped",
+            }
+    elif not force and compare_versions(release.version, current_version) <= 0:
+        return {
+            "status": "up_to_date",
+            "current_version": current_version,
+            "latest_version": release.version,
+            "target": str(target),
+            "release_url": release.html_url,
+            "service_status": "skipped",
+        }
+
+    # Resolve expected SHA-256 first so missing/invalid checksums fail fast.
+    if release.checksum_url is not None:
+        status, _, sha_bytes = http_get(
+            release.checksum_url,
+            timeout=min(timeout, 15),
+            max_bytes=UPDATE_CHECKSUM_LIMIT,
+            trust_check=trust_check,
+        )
+        if status != 200:
+            raise UpdateError(f"下载校验文件失败（HTTP {status}）。", code="http_status")
+        try:
+            expected_sha256 = parse_sha256_text(sha_bytes.decode("utf-8"), release.asset_name)
+        except UnicodeDecodeError:
+            raise UpdateError("无法读取 SHA-256 校验文件。", code="checksum_mismatch") from None
+    elif release.inline_sha256 is not None:
+        expected_sha256 = release.inline_sha256
+    else:
+        raise UpdateError("该版本缺少 SHA-256 校验信息，已取消自动更新。", code="missing_checksum")
+
+    status, _, script_bytes = http_get(
+        release.download_url,
+        timeout=timeout,
+        max_bytes=UPDATE_SCRIPT_LIMIT,
+        trust_check=trust_check,
+    )
+    if status != 200:
+        raise UpdateError(f"下载更新文件失败（HTTP {status}）。", code="http_status")
+
+    validate_downloaded_script(script_bytes, expected_sha256, release.version)
+
+    existing_mode = stat.S_IMODE(target.stat().st_mode)
+    target_mode = (existing_mode | 0o700) if (existing_mode & 0o111) else 0o755
+    scratch_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=".agy-usage.update.",
+            mode="wb",
+            delete=False,
+        ) as scratch:
+            scratch_path = Path(scratch.name)
+            scratch.write(script_bytes)
+            scratch.flush()
+            os.fsync(scratch.fileno())
+        os.chmod(scratch_path, target_mode)
+        os.replace(scratch_path, target)
+        scratch_path = None
+    except OSError as exc:
+        raise UpdateError(f"写入更新文件失败：{exc}", code="write_failed") from None
+    finally:
+        if scratch_path is not None:
+            scratch_path.unlink(missing_ok=True)
+
+    service_status = restart_fn() if restart_service else "skipped"
+    return {
+        "status": "updated",
+        "previous_version": current_version,
+        "version": release.version,
+        "target": str(target),
+        "release_url": release.html_url,
+        "service_status": service_status,
+    }
+
+
+def _format_byte_size(size):
+    if size <= 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def run_update_command(args):
+    try:
+        if args.check:
+            result = check_cli_update()
+            public = {k: v for k, v in result.items() if k != "release"}
+            if args.json:
+                print(json.dumps(public, ensure_ascii=False))
+            elif result["update_available"]:
+                size_note = _format_byte_size(result.get("asset_size", 0))
+                size_suffix = f" ({size_note})" if size_note else ""
+                print(f'发现新版本  v{result["latest_version"]}（当前 v{result["current_version"]}）{size_suffix}')
+                print("执行更新    agy-usage update")
+                print(f'发布说明    {result["release_url"]}')
+            else:
+                print(f'当前已是最新版本 v{result["current_version"]}。')
+            return 0
+
+        result = install_cli_update(
+            force=args.force,
+            restart_service=not args.no_restart,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif result["status"] == "up_to_date":
+            print(f'当前已是最新版本 v{result["current_version"]}。')
+        else:
+            print(f'已更新至    v{result["version"]}（原 v{result["previous_version"]}）')
+            print(f'安装路径    {result["target"]}')
+            service_status = result["service_status"]
+            if service_status == "restarted":
+                print("后台服务    已自动重启 agy-usage.service")
+            elif service_status == "restart_failed":
+                print("后台服务    自动重启失败，请手动执行：systemctl --user restart agy-usage.service", file=sys.stderr)
+            print(f'发布说明    {result["release_url"]}')
+        return 0
+    except UpdateError as error:
+        if args.json:
+            print(json.dumps({
+                "status": "error",
+                "code": error.code,
+                "message": error.message,
+                "current_version": APP_VERSION,
+                "release_url": f"https://github.com/{UPDATE_REPO}/releases/latest",
+            }, ensure_ascii=False))
+        else:
+            print(f"agy-usage update: {error.message}", file=sys.stderr)
+        return 1
+
+
 def public_report(report):
     cleaned = {field: report[field] for field in REPORT_FIELDS if field in report}
     for key in ("models", "sources", "tasks"):
@@ -1046,7 +1699,7 @@ BIG_DIGITS = {
 ASCII_FALLBACK = str.maketrans({
     **dict.fromkeys("─━┄╸╺", "-"), **dict.fromkeys("│┃┊▌", "|"), **dict.fromkeys("╭╮╰╯", "+"),
     **dict.fromkeys(BLOCKS[1:], "#"), **dict.fromkeys(SPINNER, "*"),
-    "·": ".", "●": "*", "○": "o", "◆": "*", "▲": "+", "…": ".", "›": ">",
+    "·": ".", "●": "*", "○": "o", "◆": "*", "▲": "+", "⬆": "^", "…": ".", "›": ">",
     "▪": ".", "╱": "/", "╲": "\\", "↳": ">", "⚙": "*",
 })
 HELP_LINES = (
@@ -1059,6 +1712,7 @@ HELP_LINES = (
     ("↑ ↓", "排行选择 / 滚动调用过程"),
     ("Enter", "只看模型来源 / 展开任务过程"),
     ("R", "立即刷新用量和账号"),
+    ("V", "检查 / 安装新版本"),
     ("Esc", "关闭帮助 / 返回全部"),
     ("Q", "退出"),
 )
@@ -1243,6 +1897,13 @@ class Dashboard:
         self.accounts = None
         self.pending_accounts = False
         self.next_accounts = 0
+        self.update_state = "idle"
+        self.update_release = None
+        self.update_notice = ""
+        self.update_notice_until = -1e9
+        self.pending_update = False
+        self.auto_update_started = False
+        self.relaunch_target = None
         self.help_open = False
         self.compact_units = True
         self.breakdown = "models"
@@ -1348,6 +2009,44 @@ class Dashboard:
 
             Thread(target=read, daemon=True).start()
 
+    def request_update_check(self, manual=False):
+        if self.pending_update:
+            return
+        self.pending_update = True
+        if manual:
+            self.update_state = "checking"
+            self.update_notice = ""
+
+        def check():
+            try:
+                result = check_cli_update(use_ttl=not manual, timeout=6)
+                self.work.put(("update_check", (manual, result, None)))
+            except UpdateError as exc:
+                self.work.put(("update_check", (manual, None, exc.message)))
+            except Exception as exc:
+                self.work.put(("update_check", (manual, None, str(exc))))
+
+        Thread(target=check, daemon=True).start()
+
+    def request_update_install(self):
+        if self.pending_update or self.update_release is None:
+            return
+        self.pending_update = True
+        self.update_state = "updating"
+        self.update_notice = ""
+        release = self.update_release
+
+        def install():
+            try:
+                result = install_cli_update(release=release)
+                self.work.put(("update_install", (result, None)))
+            except UpdateError as exc:
+                self.work.put(("update_install", (None, exc.message)))
+            except Exception as exc:
+                self.work.put(("update_install", (None, str(exc))))
+
+        Thread(target=install, daemon=True).start()
+
     def update(self, now):
         while True:
             try:
@@ -1360,6 +2059,42 @@ class Dashboard:
                     self.accounts = result
                 elif self.accounts is None:
                     self.accounts = []
+                continue
+            if kind == "update_check":
+                self.pending_update = False
+                manual, payload, err = result
+                if err is not None:
+                    if manual:
+                        self.update_state = "error"
+                        self.update_notice = err
+                        self.update_notice_until = now + 8.0
+                    elif self.update_state == "checking":
+                        self.update_state = "idle"
+                elif payload and payload.get("update_available") and payload.get("release") is not None:
+                    self.update_release = payload["release"]
+                    self.update_state = "available"
+                    self.update_notice = ""
+                else:
+                    self.update_release = None
+                    if manual:
+                        self.update_state = "up_to_date"
+                        self.update_notice_until = now + 5.0
+                    else:
+                        self.update_state = "idle"
+                continue
+            if kind == "update_install":
+                self.pending_update = False
+                payload, err = result
+                if err is not None:
+                    self.update_state = "error"
+                    self.update_notice = err
+                    self.update_notice_until = now + 10.0
+                elif payload and payload.get("status") == "updated":
+                    self.update_state = "updated"
+                    self.relaunch_target = payload.get("target")
+                else:
+                    self.update_state = "up_to_date"
+                    self.update_notice_until = now + 5.0
                 continue
             self.pending_usage = False
             self.spinning = self.force_refresh
@@ -1392,6 +2127,10 @@ class Dashboard:
             self.request_usage()
         if now >= self.next_accounts:
             self.request_accounts()
+        if not self.auto_update_started:
+            self.auto_update_started = True
+            if os.environ.get("AGY_NO_UPDATE_CHECK") != "1":
+                self.request_update_check(manual=False)
 
     # ---- animation --------------------------------------------------------------------------
 
@@ -1427,7 +2166,8 @@ class Dashboard:
                 or now - self.meter_at < 0.9
                 or now - max(self.flash.values(), default=-1e9) < 0.5
                 or self.spinning or self.snapshot is None
-                or (self.accounts is None and self.pending_accounts))
+                or (self.accounts is None and self.pending_accounts)
+                or self.update_state in ("checking", "updating"))
 
     def showing_trace(self):
         return self.drill is not None and self.drill[0] == "tasks"
@@ -1490,6 +2230,11 @@ class Dashboard:
             self.request_accounts()
         elif self.help_open:
             pass
+        elif key in (ord("v"), ord("V")):
+            if self.update_state == "available" and self.update_release is not None:
+                self.request_update_install()
+            elif not self.pending_update:
+                self.request_update_check(manual=True)
         elif key in (ord("u"), ord("U")):
             self.compact_units = not self.compact_units
             self.hero_text = ""
@@ -1597,6 +2342,20 @@ class Dashboard:
             parts.pop()
         screen.right_parts(row, left + width, parts)
 
+    def _update_badge(self, now):
+        spinner = SPINNER[int(now / 0.08) % len(SPINNER)]
+        if self.update_state == "available" and self.update_release is not None:
+            return [("⬆ ", "green"), (f"v{self.update_release.version}", "accent2", True), (" · 按 V 更新", "dim")]
+        if self.update_state == "checking":
+            return [(spinner, "accent"), (" 检查更新中", "dim")]
+        if self.update_state == "updating" and self.update_release is not None:
+            return [(spinner, "accent"), (f" 正在更新 v{self.update_release.version}…", "label")]
+        if self.update_state == "up_to_date" and now < self.update_notice_until:
+            return [("● ", "green"), (f"已是最新 v{APP_VERSION}", "dim")]
+        if self.update_state == "error" and now < self.update_notice_until:
+            return [("▲ ", "amber"), (ellipsize(self.update_notice or "更新失败", 34), "amber")]
+        return ()
+
     def account_line(self, row, left, width, now):
         def build(show_email):
             parts = [("账号  ", "label")]
@@ -1613,11 +2372,19 @@ class Dashboard:
                         parts.append((f'  {printable(account["email"])}', "dim"))
             return parts
 
+        badge = self._update_badge(now)
+        badge_width = sum(cells(part[0]) for part in badge) if badge else 0
         parts = build(show_email=True)
-        if sum(cells(part[0]) for part in parts) > width:
+        account_width = sum(cells(part[0]) for part in parts)
+        if account_width > width or (badge_width and account_width + 2 + badge_width > width):
             # Narrow terminals keep the names; emails go first.
             parts = build(show_email=False)
-        self.screen.parts(row, left, parts, width)
+            account_width = sum(cells(part[0]) for part in parts)
+        if badge_width and account_width + 2 + badge_width <= width:
+            self.screen.parts(row, left, parts, width - badge_width - 2)
+            self.screen.right_parts(row, left + width, badge)
+        else:
+            self.screen.parts(row, left, parts, width)
 
     def tabs(self, row, left, width, now):
         screen = self.screen
@@ -2122,6 +2889,8 @@ class Dashboard:
             items += [("←→", "模型/任务/来源"), ("↑↓", "选择"), ("Enter", enter_label)]
         if self.drill is not None:
             items.append(("Esc", "返回全部"))
+        if self.update_state == "available":
+            items.append(("V", "更新"))
         items += [("R", "刷新"), ("?", "帮助")]
         self.screen.right_parts(row, left + width, [("Q", "accent2"), (" 退出", "faint")])
         edge = left + width - 9
@@ -2227,10 +2996,12 @@ class Dashboard:
         while True:
             now = monotonic()
             self.update(now)
+            if self.relaunch_target is not None:
+                return self.relaunch_target
             self.render(now)
             self.screen.window.timeout(33 if self.animating(monotonic()) else 200)
             if not self.handle_key(self.screen.window.getch(), monotonic()):
-                return
+                return None
 
 
 def show_dashboard(root, timezone, usage_range, source):
@@ -2243,7 +3014,9 @@ def show_dashboard(root, timezone, usage_range, source):
         except locale.Error:
             pass
     try:
-        curses.wrapper(lambda window: Dashboard(window, root, timezone, usage_range, source).run())
+        relaunch_target = curses.wrapper(lambda window: Dashboard(window, root, timezone, usage_range, source).run())
+        if relaunch_target:
+            os.execv(sys.executable, [sys.executable, str(relaunch_target), *sys.argv[1:]])
         return True
     except KeyboardInterrupt:
         return True
@@ -2253,17 +3026,24 @@ def show_dashboard(root, timezone, usage_range, source):
 
 def main():
     parser = argparse.ArgumentParser(prog="agy-usage", description="查看本机 Antigravity 用量")
-    parser.add_argument("command", nargs="?", choices=("account", "serve"),
-                        help="account 查看当前账号，serve 启动后台采集进程")
+    parser.add_argument("command", nargs="?", choices=("account", "serve", "update"),
+                        help="account 查看当前账号，serve 启动后台采集进程，update 检查或安装新版本")
+    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {APP_VERSION}")
     parser.add_argument("--range", choices=RANGES, default="today", help="用量时间范围，默认 today")
     parser.add_argument("--source", choices=("all", *SOURCES), default="all", help="用量来源，默认 all")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="输出 JSON")
     output.add_argument("--plain", action="store_true", help="输出一次性文本报告")
     parser.add_argument("--exact", action="store_true", help="文本报告使用精确个位 Token 数值")
+    parser.add_argument("--check", action="store_true", help="与 update 合用：仅检查新版本，不执行安装")
+    parser.add_argument("--force", action="store_true", help="与 update 合用：强制重新安装或覆盖源码目录")
+    parser.add_argument("--no-restart", action="store_true", help="与 update 合用：更新后不自动重启 systemd 后台服务")
     parser.add_argument("--gemini-root", type=Path, default=Path.home() / ".gemini",
                         help="Antigravity 数据目录，默认 ~/.gemini")
     args = parser.parse_args()
+    if args.command == "update":
+        return run_update_command(args)
+
     root = args.gemini_root.expanduser().absolute()
     if args.command == "account":
         accounts = current_accounts(root)
