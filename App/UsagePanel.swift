@@ -63,6 +63,7 @@ final class PanelState {
 struct PanelRoot: View {
     let store: UsageStore
     let updater: AppUpdater
+    let remoteSync: RemoteSyncManager
     @Bindable var state: PanelState
     let cardWidth: CGFloat
     let sideMargin: CGFloat
@@ -76,7 +77,7 @@ struct PanelRoot: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let presented = state.isPresented
 
-        UsagePanel(store: store, updater: updater, state: state)
+        UsagePanel(store: store, updater: updater, remoteSync: remoteSync, state: state)
             .frame(width: cardWidth)
             .background(palette.background)
             .clipShape(shape)
@@ -112,6 +113,7 @@ struct UsagePanel: View {
 
     let store: UsageStore
     let updater: AppUpdater
+    let remoteSync: RemoteSyncManager
     @Bindable var state: PanelState
 
     @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
@@ -139,7 +141,7 @@ struct UsagePanel: View {
             .opacity(showSettings ? 0 : 1)
             .allowsHitTesting(!showSettings)
             .overlay {
-                SettingsPane(state: state, accounts: store.appAccounts, updater: updater)
+                SettingsPane(state: state, accounts: store.appAccounts, updater: updater, remoteSync: remoteSync)
                     .background(palette.background)
                     .offset(x: showSettings ? 0 : 400)
                     .allowsHitTesting(showSettings)

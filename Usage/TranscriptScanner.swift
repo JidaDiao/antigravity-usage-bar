@@ -88,6 +88,21 @@ actor TranscriptScanner {
         return UsageSnapshot(reports: reports, fileCount: cache.count, readFailures: failures)
     }
 
+    /// Builds a fresh remote-push usage payload on demand using the current clock `now`,
+    /// ensuring `generated_at` and sliding 48h/90d windows never go stale during idle periods
+    /// while avoiding aggregation work when remote push is disabled.
+    func remoteUsage(now: Date = .now) -> RemoteUsageData {
+        let responses = cache.values.flatMap(\.parsed.responses)
+        let userInputs = cache.values.flatMap(\.parsed.userInputs)
+        return RemoteUsageBuilder.build(
+            responses: responses,
+            userInputs: userInputs,
+            fileCount: cache.count,
+            readFailures: previousFailures,
+            now: now
+        )
+    }
+
     private func discover() -> ([Transcript], Int) {
         let manager = FileManager.default
         var files: [Transcript] = []

@@ -242,6 +242,7 @@ struct SettingsPane: View {
     @Bindable var state: PanelState
     let accounts: [AppAccountIdentity]?
     let updater: AppUpdater
+    let remoteSync: RemoteSyncManager
 
     @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
     @AppStorage(PanelDefaults.showTodayInMenuBar) private var showToday = true
@@ -388,6 +389,12 @@ struct SettingsPane: View {
                     }
                     .panelCard(palette)
 
+                    RemoteSyncSettingsSection(
+                        remoteSync: remoteSync,
+                        accounts: accounts,
+                        isSettingsVisible: state.showSettings
+                    )
+
                     UpdateSettingsSection(updater: updater)
 
                     Button {
@@ -404,7 +411,7 @@ struct SettingsPane: View {
                     .panelCard(palette)
                     .padding(.top, 14)
 
-                    Text("版本 \(Self.version) · 用量数据只在本机读取")
+                    Text("版本 \(Self.version) · \(remoteSync.config.enabled ? "已开启远程定时推送" : "用量数据只在本机读取")")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.faint)
                         .frame(maxWidth: .infinity)

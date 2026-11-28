@@ -53,12 +53,49 @@ enum AntigravityEntryPoint {
 final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     let store = UsageStore()
     let updater = AppUpdater()
+    let remoteSync = RemoteSyncManager()
     private var statusController: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusController = StatusItemController(store: store, updater: updater)
+        installEditMenu()
+        remoteSync.refreshBeforePush = { [weak store] forceAccount in
+            await store?.refresh(forceAccount: forceAccount)
+        }
+        remoteSync.usageProvider = { [weak store] now in
+            await store?.currentRemoteUsage(now: now) ?? RemoteUsageData.empty(now: now)
+        }
+        store.onDataUpdate = { [weak remoteSync] snapshot, accounts in
+            remoteSync?.updateObservedData(snapshot: snapshot, accounts: accounts)
+        }
+        statusController = StatusItemController(store: store, updater: updater, remoteSync: remoteSync)
+        remoteSync.start()
         store.start()
         updater.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        remoteSync.stop()
+    }
+
+    /// Provides standard Cmd+C/V/X/A/Z responder routing for TextFields inside this `.accessory` app.
+    private func installEditMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        appMenuItem.submenu = NSMenu(title: "Antigravity Usage Bar")
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        NSApplication.shared.mainMenu = mainMenu
     }
 }
 
@@ -68,6 +105,7 @@ final class UsageStore {
     private let scanner = TranscriptScanner()
     private let accountReader = AppAccountReader()
     private var pollingTask: Task<Void, Never>?
+    private var activeRefreshTask: Task<Void, Never>?
     private var isPanelVisible = false
     private var pendingForceAccount = false
     private var lastAccountRefresh: ContinuousClock.Instant?
@@ -81,6 +119,7 @@ final class UsageStore {
     /// Increments when today's token total grows; drives the menu bar needle and hero flash.
     private(set) var usageIncreaseTick = 0
     var onSnapshotChange: (@MainActor () -> Void)?
+    var onDataUpdate: (@MainActor (_ snapshot: UsageSnapshot?, _ accounts: [AppAccountIdentity]?) -> Void)?
 
     func start() {
         guard pollingTask == nil else { return }
@@ -102,17 +141,32 @@ final class UsageStore {
         }
     }
 
+    func currentRemoteUsage(now: Date = .now) async -> RemoteUsageData {
+        await scanner.remoteUsage(now: now)
+    }
+
     func refresh(forceAccount: Bool = false) async {
-        if isRefreshing {
+        if let activeRefreshTask {
             if forceAccount {
                 pendingForceAccount = true
             }
+            await activeRefreshTask.value
             return
         }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runRefreshLoop(initialForceAccount: forceAccount)
+        }
+        activeRefreshTask = task
+        await task.value
+        activeRefreshTask = nil
+    }
+
+    private func runRefreshLoop(initialForceAccount: Bool) async {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        var nextForceAccount = forceAccount
+        var nextForceAccount = initialForceAccount
         while true {
             let now = ContinuousClock.now
             let shouldRefreshAccount = nextForceAccount
@@ -122,6 +176,7 @@ final class UsageStore {
                 lastAccountRefresh = now
             }
             async let accounts = shouldRefreshAccount ? accountReader.currentAccounts() : nil
+            var updatedSnapshot = false
             if let next = await scanner.refresh() {
                 let previousToday = snapshot?.reports[.today]?.overall.tokens.total
                 snapshot = next
@@ -132,9 +187,15 @@ final class UsageStore {
                     usageIncreaseTick += 1
                 }
                 onSnapshotChange?()
+                updatedSnapshot = true
             }
+            var updatedAccounts = false
             if let accounts = await accounts {
                 appAccounts = accounts
+                updatedAccounts = true
+            }
+            if updatedSnapshot || updatedAccounts {
+                onDataUpdate?(updatedSnapshot ? snapshot : nil, updatedAccounts ? appAccounts : nil)
             }
 
             if pendingForceAccount {

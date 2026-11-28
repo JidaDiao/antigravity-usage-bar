@@ -14,6 +14,13 @@ struct ModelDisplayName: Equatable, Sendable {
     let variant: String?
     let family: ModelFamily
 
+    var fullLabel: String {
+        if let variant, !variant.isEmpty {
+            return "\(name) (\(variant))"
+        }
+        return name
+    }
+
     private static let variants: Set<String> = [
         "minimal", "low", "medium", "high", "xhigh", "max", "thinking", "byom", "preview", "latest",
     ]

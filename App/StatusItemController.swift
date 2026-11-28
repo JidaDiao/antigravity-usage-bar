@@ -15,6 +15,7 @@ final class StatusItemController: NSObject {
 
     private let store: UsageStore
     private let updater: AppUpdater
+    private let remoteSync: RemoteSyncManager
     private let state: PanelState
     private let statusItem: NSStatusItem
     private let panel: UsagePanelWindow
@@ -25,9 +26,10 @@ final class StatusItemController: NSObject {
     private var lastHiddenAt = Date.distantPast
     private var seenIncreaseTick = 0
 
-    init(store: UsageStore, updater: AppUpdater) {
+    init(store: UsageStore, updater: AppUpdater, remoteSync: RemoteSyncManager) {
         self.store = store
         self.updater = updater
+        self.remoteSync = remoteSync
         let state = PanelState()
         self.state = state
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -35,6 +37,7 @@ final class StatusItemController: NSObject {
         let hosting = NSHostingView(rootView: PanelRoot(
             store: store,
             updater: updater,
+            remoteSync: remoteSync,
             state: state,
             cardWidth: Self.cardWidth,
             sideMargin: Self.sideMargin,
@@ -69,11 +72,22 @@ final class StatusItemController: NSObject {
             MainActor.assumeIsolated { self?.updateTitle() }
         })
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
-            observers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.hidePanel() }
-            })
-        }
+        observers.append(workspace.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard activated != NSRunningApplication.current else { return }
+            MainActor.assumeIsolated { self?.hidePanel() }
+        })
+        observers.append(workspace.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hidePanel() }
+        })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -297,11 +311,29 @@ final class StatusItemController: NSObject {
     private func handleKey(_ event: NSEvent) -> Bool {
         guard panel.isKeyWindow else { return false }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let editingText = panel.firstResponder is NSText
+        let hasMarkedText = (panel.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+
         if event.keyCode == 53 {
+            if hasMarkedText { return false }
             if !state.handleEscape() { hidePanel() }
             return true
         }
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if editingText {
+            if modifiers == .command {
+                switch key {
+                case "c": return NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                case "v": return NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                case "x": return NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+                case "a": return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                case "z": return NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                default: break
+                }
+            } else if modifiers == [.command, .shift], key == "z" {
+                return NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+            }
+        }
         if modifiers == .command {
             switch key {
             case "r": refresh()
