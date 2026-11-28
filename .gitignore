@@ -1,5 +1,6 @@
 .DS_Store
 DerivedData/
+dist/
 xcuserdata/
 __pycache__/
 *.py[cod]

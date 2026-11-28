@@ -76,7 +76,20 @@
 - **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮或按 `⌘R` 可立即更新；点头像查看当前登录账号（App 与 CLI 共用同一账号）。「登录时启动」在设置页（`⌘,`）中，由 macOS `SMAppService` 管理。
 - **菜单栏今日用量**：默认在仪表图标旁显示今日 Token，有新用量时指针摆动一次；可在设置中关闭。
 
-### 构建并安装
+### 直接下载 DMG 安装（推荐，无需 Xcode）
+
+需要 **macOS 15 或更新版本**（Universal 通用安装包，同时支持 Apple Silicon 与 Intel Mac）。
+
+1. 前往 [GitHub Releases](https://github.com/JidaDiao/antigravity-usage-bar/releases/latest) 下载最新的 `Antigravity-Usage-Bar-<version>-macOS.dmg`。
+2. 双击挂载 `.dmg`，将 `Antigravity Usage Bar.app` 拖入 `Applications` 文件夹（升级时先退出旧进程再覆盖）。
+3. 首次打开说明：当前安装包使用免证书 ad-hoc 签名（未经过 Apple Developer 公证），从浏览器下载后首次启动可能会触发 macOS Gatekeeper 提示。可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行一次：
+
+```sh
+xattr -cr "/Applications/Antigravity Usage Bar.app"
+open "/Applications/Antigravity Usage Bar.app"
+```
+
+### 从源码构建或本地打包 DMG
 
 需要 **macOS 15 或更新版本** 和 **Xcode 16 或更新版本**。
 
@@ -84,6 +97,10 @@
 git clone https://github.com/JidaDiao/antigravity-usage-bar.git
 cd antigravity-usage-bar
 
+# 方式一：一键编译并生成通用 .dmg（输出到 dist/）
+./scripts/build-dmg.sh
+
+# 方式二：直接编译 Release .app
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/antigravity-usage-bar.XXXXXX")"
 xcodebuild -project AntigravityUsageBar.xcodeproj -scheme AntigravityUsageBar \
   -configuration Release -destination 'platform=macOS' \
