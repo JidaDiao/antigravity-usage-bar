@@ -1,0 +1,506 @@
+# 远程用量推送协议规范（Schema v1）
+
+本文档定义了 **Antigravity Usage Bar**（macOS 菜单栏应用与 Linux `agy-usage` 后台服务/CLI）向外部接收服务推送本机 Token 用量、账号与机器信息的统一契约。
+
+该协议面向「家庭组 / 团队多设备用量看板」等独立服务端项目设计：服务端只需实现 **1 个 HTTP POST 接收接口**，即可接收来自 macOS 与 Linux 多台设备的定期上报并完成成员归属、趋势聚合与在线状态展示。
+
+---
+
+## 1. 传输与请求约定
+
+| 项目 | 规范 |
+| --- | --- |
+| 方法 | `POST` |
+| 地址 | 用户在客户端填写的完整 URL（例如 `https://usage.example.com/api/v1/ingest` 或 `http://192.168.1.10:8080/ingest`），客户端原样请求，不自动拼接路径 |
+| 允许协议 | `https://` 与 `http://`（兼容局域网 / Tailscale / 自建内网部署；客户端走系统 TLS 校验） |
+| 编码 | UTF-8 JSON（`Content-Type: application/json; charset=utf-8`） |
+| 超时 | 单次请求 `10s` |
+| 重定向 | **不跟随重定向**（收到 `3xx` 视为失败，防止 `Authorization` 头在跨站重定向中泄漏） |
+| 无变化心跳 | 即使距离上次推送没有新增 Token，定时任务仍会照常发送最新快照，兼作设备在线心跳 |
+
+### 请求头（Headers）
+
+```http
+POST /api/v1/usage/push HTTP/1.1
+Content-Type: application/json; charset=utf-8
+Accept: application/json
+User-Agent: AntigravityUsageBar/1.0.0 (macos)
+X-Usage-Schema-Version: 1
+X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
+Authorization: Bearer <optional-token>
+```
+
+- `X-Usage-Schema-Version`：当前固定为 `"1"`，便于服务端版本协商。
+- `X-Device-Id`：与请求体中的 `device.device_id` 相同，便于网关层做日志追踪或限流。
+- `Authorization`：**可选**。仅当客户端配置了非空 Token 时发送 `Bearer <token>`；留空时不发送该请求头。
+
+---
+
+## 2. 服务端响应与客户端重试约定
+
+| HTTP 状态码 | 客户端判定 | 客户端行为 |
+| --- | --- | --- |
+| `200`–`299`（如 `200 OK` / `202 Accepted` / `204 No Content`） | **成功** | 记录最近成功时间，重置连续失败计数与退避周期；不强制要求响应体格式 |
+| `401` / `403` | **鉴权失败** | 在状态中明确标记鉴权错误，进入指数退避 |
+| `3xx` | **失败（拒绝重定向）** | 提示检查服务器地址是否为最终 URL，进入指数退避 |
+| `4xx` / `5xx` / 网络超时 | **失败** | 记录状态码与服务端错误信息，进入指数退避 |
+
+- **错误详情透传**：当服务端返回非 `2xx` 时，建议返回类似 `{"error": "invalid token"}` 或 `{"message": "..."}` 的简短 JSON（或纯文本）。客户端会读取前 16 KB，优先提取 `error` / `message` 字段（截断至 200 字符）展示在 macOS 设置页或 `agy-usage sync status` 中。
+- **失败退避策略**：设用户配置的周期为 `I` 分钟（可选 `1 / 5 / 15 / 30 / 60`，默认 `5`）。连续失败第 `k` 次（`k >= 1`）后，下次调度间隔为 `min(I * 2^k, 60)` 分钟。用户手动点击「立即推送」或修改配置后立即清零退避计数。
+
+---
+
+## 3. 请求体（Payload）完整字段定义
+
+所有时间戳均为带时区偏移的 ISO-8601 字符串，日历边界与本机面板一致，统一按 **`Asia/Shanghai` (`+08:00`)** 切分。所有 Token 与调用计数均为非负整数（JSON integer）。
+
+### 3.1 顶层结构
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `schema_version` | `integer` | 是 | 协议版本号，当前固定为 `1` |
+| `event_id` | `string` (UUID) | 是 | 本次推送的唯一标识，用于日志追踪与请求去重 |
+| `trigger` | `string` | 是 | 触发原因：`"startup"`（启动首推）、`"scheduled"`（定时周期）、`"manual"`（手动立即推送）、`"test"`（测试连接） |
+| `sent_at` | `string` (ISO-8601) | 是 | 客户端发出请求的时间（`+08:00`） |
+| `timezone` | `string` | 是 | 统计日历时区，当前固定为 `"Asia/Shanghai"` |
+| `device` | `object` | 是 | 机器与客户端元信息 |
+| `member` | `object` | 是 | 成员与本机 Antigravity 账号信息 |
+| `usage` | `object` | 是 | Token 用量汇总与时间桶明细（不包含具体任务标题与对话内容） |
+
+### 3.2 `device`（机器信息）
+
+不采集 IP 地址、MAC 地址、磁盘序列号或系统登录用户名。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `device_id` | `string` (UUID) | 是 | 客户端首次生成并持久化的唯一设备 ID（**服务端设备主键**） |
+| `label` | `string \| null` | 是 | 用户自定义设备备注名（如 `"家里 MacBook Pro"`），未填为 `null` |
+| `hostname` | `string` | 是 | 系统主机名（macOS 优先本地化主机名/系统名，Linux 为 `socket.gethostname()`） |
+| `platform` | `string` | 是 | `"macos"` 或 `"linux"` |
+| `os_version` | `string` | 是 | 操作系统版本描述（如 `"macOS 15.4"`、`"Ubuntu 24.04.1 LTS"`） |
+| `arch` | `string` | 是 | CPU 架构（如 `"arm64"`、`"x86_64"`） |
+| `client_kind` | `string` | 是 | `"macos-app"` 或 `"linux-cli"` |
+| `client_version` | `string` | 是 | 客户端版本号（如 `"1.0.0"`） |
+
+### 3.3 `member`（成员与账号信息）
+
+> **说明**：Antigravity 的本机账号需在 Antigravity daemon 运行时通过本机回环读取。当 Antigravity 暂时未运行时，客户端会自动回退到最近一次成功读取并本地缓存的账号，并通过 `account_source` 显式告知服务端。即使本机从未观测到账号，客户端仍会照常推送。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `display_name` | `string \| null` | 是 | 用户可选填的家庭组成员显示名（如 `"小明"`），未填为 `null` |
+| `primary_account` | `Account \| null` | 是 | 当前主账号（`accounts` 首项），无可用账号时为 `null` |
+| `accounts` | `Account[]` | 是 | 本机探测到（或缓存）的所有去重账号列表，按 `(name, email)` 排序 |
+| `account_source` | `string` | 是 | 账号数据来源：`"live"`（实时读取）、`"cached"`（本地最近缓存兜底）、`"none"`（暂无账号） |
+| `account_observed_at` | `string \| null` | 是 | 最近一次实时成功读到账号的 ISO-8601 时间；若 `account_source` 为 `"none"` 则为 `null` |
+
+`Account` 对象结构：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `string` | Antigravity 显示名 |
+| `email` | `string` | Antigravity 登录邮箱（推荐作为家庭组跨设备合并「人」的自然键，建议统一按小写归一化） |
+
+### 3.4 `usage`（用量数据）
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `generated_at` | `string` (ISO-8601) | 是 | 本机快照统计基准时间（`+08:00`） |
+| `file_count` | `integer` | 是 | 本机扫描到的 `transcript_full.jsonl` 日志文件数 |
+| `read_failures` | `integer` | 是 | 本次扫描中读取失败的文件/目录数（正常为 `0`） |
+| `summary` | `object` | 是 | 四个常用时间窗口的聚合快照：`today`、`7d`、`30d`、`all` |
+| `buckets` | `object` | 是 | 按小时与按天拆分的时间桶聚合明细，用于趋势图与历史持久留存 |
+
+#### `summary.<range>`（`today` / `7d` / `30d` / `all`）
+
+每个窗口包含：
+
+- `overall`：`OverallMetrics`
+- `models`：`ModelMetrics[]`（按 `total_tokens` 降序，再按名称升序）
+- `sources`：`SourceMetrics[]`（`"App"` / `"CLI"`，按 `total_tokens` 降序）
+
+指标字段定义：
+
+| 字段 | 类型 | 出现位置 | 说明 |
+| --- | --- | --- | --- |
+| `input_tokens` | `integer` | `overall` / `models` / `sources` / `buckets` | 非缓存输入 Token |
+| `output_tokens` | `integer` | `overall` / `models` / `sources` / `buckets` | 输出 Token |
+| `cache_read_tokens` | `integer` | `overall` / `models` / `sources` / `buckets` | 缓存读取 Token |
+| `total_tokens` | `integer` | `overall` / `models` / `sources` / `buckets` | `input_tokens + output_tokens + cache_read_tokens` |
+| `cache_share` | `number \| null` | `overall` / `models` / `sources` / `buckets` | `cache_read_tokens / (input_tokens + cache_read_tokens)`，分母为 `0` 时为 `null` |
+| `responses` | `integer` | `overall` / `models` / `sources` / `buckets` | 模型响应轮次（`PLANNER_RESPONSE` 条数） |
+| `tool_calls` | `integer` | `overall` / `models` / `sources` / `buckets` | 工具调用总次数 |
+| `user_prompts` | `integer` | `overall` / `sources` / `*_prompts` | 用户提问次数（`USER_INPUT` 条数；日志中提问不绑定具体模型，因此不放在 `models` 维度） |
+| `model` | `string \| null` | `models` / `hourly` / `daily` | 日志原始模型 ID（可能为 `null`） |
+| `display_name` | `string` | `models` / `hourly` / `daily` | 客户端生成的人类可读模型名（如 `"Gemini 2.5 Pro"`、`"Claude Opus 4.5 (thinking)"`、`null` 时为 `"未知模型"`） |
+| `source` | `string` | `sources` / `hourly` / `daily` / `*_prompts` | 固定为 `"App"` 或 `"CLI"` |
+
+#### `buckets`（时间桶明细）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `hourly_window_hours` | `integer` | 固定为 `48`：包含当前小时及之前 47 小时（按 `Asia/Shanghai` 整点对齐，覆盖今天与昨天） |
+| `daily_window_days` | `integer` | 固定为 `90`：包含今天及之前 89 个自然日（按 `Asia/Shanghai` 零点对齐） |
+| `hourly` | `HourlyBucket[]` | 仅包含非空桶，按 `(bucket_start, source, model)` 升序；`bucket_start` 形如 `"2026-11-28T17:00:00+08:00"` |
+| `daily` | `DailyBucket[]` | 仅包含非空桶，按 `(date, source, model)` 升序；`date` 形如 `"2026-11-28"` |
+| `hourly_prompts` | `HourlyPromptBucket[]` | 48 小时内按 `(bucket_start, source)` 聚合的 `user_prompts`（仅含 `user_prompts > 0`） |
+| `daily_prompts` | `DailyPromptBucket[]` | 90 天内按 `(date, source)` 聚合的 `user_prompts`（仅含 `user_prompts > 0`） |
+
+---
+
+## 4. 完整示例 Payload
+
+```json
+{
+  "schema_version": 1,
+  "event_id": "550e8400-e29b-41d4-a716-446655440000",
+  "trigger": "scheduled",
+  "sent_at": "2026-11-28T17:45:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "device": {
+    "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
+    "label": "家里 MacBook Pro",
+    "hostname": "MacBook-Pro.local",
+    "platform": "macos",
+    "os_version": "macOS 15.4",
+    "arch": "arm64",
+    "client_kind": "macos-app",
+    "client_version": "1.0.0"
+  },
+  "member": {
+    "display_name": "小明",
+    "primary_account": {
+      "name": "Xiao Ming",
+      "email": "xiaoming@example.com"
+    },
+    "accounts": [
+      {
+        "name": "Xiao Ming",
+        "email": "xiaoming@example.com"
+      }
+    ],
+    "account_source": "live",
+    "account_observed_at": "2026-11-28T17:44:50+08:00"
+  },
+  "usage": {
+    "generated_at": "2026-11-28T17:45:00+08:00",
+    "file_count": 12,
+    "read_failures": 0,
+    "summary": {
+      "today": {
+        "overall": {
+          "input_tokens": 12000,
+          "output_tokens": 3500,
+          "cache_read_tokens": 84000,
+          "total_tokens": 99500,
+          "cache_share": 0.875,
+          "responses": 18,
+          "tool_calls": 42,
+          "user_prompts": 6
+        },
+        "models": [
+          {
+            "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+            "display_name": "Gemini 2.5 Pro",
+            "input_tokens": 12000,
+            "output_tokens": 3500,
+            "cache_read_tokens": 84000,
+            "total_tokens": 99500,
+            "cache_share": 0.875,
+            "responses": 18,
+            "tool_calls": 42
+          }
+        ],
+        "sources": [
+          {
+            "source": "App",
+            "input_tokens": 10000,
+            "output_tokens": 3000,
+            "cache_read_tokens": 70000,
+            "total_tokens": 83000,
+            "cache_share": 0.875,
+            "responses": 15,
+            "tool_calls": 35,
+            "user_prompts": 5
+          },
+          {
+            "source": "CLI",
+            "input_tokens": 2000,
+            "output_tokens": 500,
+            "cache_read_tokens": 14000,
+            "total_tokens": 16500,
+            "cache_share": 0.875,
+            "responses": 3,
+            "tool_calls": 7,
+            "user_prompts": 1
+          }
+        ]
+      },
+      "7d": {
+        "overall": {
+          "input_tokens": 12000,
+          "output_tokens": 3500,
+          "cache_read_tokens": 84000,
+          "total_tokens": 99500,
+          "cache_share": 0.875,
+          "responses": 18,
+          "tool_calls": 42,
+          "user_prompts": 6
+        },
+        "models": [
+          {
+            "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+            "display_name": "Gemini 2.5 Pro",
+            "input_tokens": 12000,
+            "output_tokens": 3500,
+            "cache_read_tokens": 84000,
+            "total_tokens": 99500,
+            "cache_share": 0.875,
+            "responses": 18,
+            "tool_calls": 42
+          }
+        ],
+        "sources": [
+          {
+            "source": "App",
+            "input_tokens": 10000,
+            "output_tokens": 3000,
+            "cache_read_tokens": 70000,
+            "total_tokens": 83000,
+            "cache_share": 0.875,
+            "responses": 15,
+            "tool_calls": 35,
+            "user_prompts": 5
+          },
+          {
+            "source": "CLI",
+            "input_tokens": 2000,
+            "output_tokens": 500,
+            "cache_read_tokens": 14000,
+            "total_tokens": 16500,
+            "cache_share": 0.875,
+            "responses": 3,
+            "tool_calls": 7,
+            "user_prompts": 1
+          }
+        ]
+      },
+      "30d": {
+        "overall": {
+          "input_tokens": 12000,
+          "output_tokens": 3500,
+          "cache_read_tokens": 84000,
+          "total_tokens": 99500,
+          "cache_share": 0.875,
+          "responses": 18,
+          "tool_calls": 42,
+          "user_prompts": 6
+        },
+        "models": [
+          {
+            "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+            "display_name": "Gemini 2.5 Pro",
+            "input_tokens": 12000,
+            "output_tokens": 3500,
+            "cache_read_tokens": 84000,
+            "total_tokens": 99500,
+            "cache_share": 0.875,
+            "responses": 18,
+            "tool_calls": 42
+          }
+        ],
+        "sources": [
+          {
+            "source": "App",
+            "input_tokens": 10000,
+            "output_tokens": 3000,
+            "cache_read_tokens": 70000,
+            "total_tokens": 83000,
+            "cache_share": 0.875,
+            "responses": 15,
+            "tool_calls": 35,
+            "user_prompts": 5
+          },
+          {
+            "source": "CLI",
+            "input_tokens": 2000,
+            "output_tokens": 500,
+            "cache_read_tokens": 14000,
+            "total_tokens": 16500,
+            "cache_share": 0.875,
+            "responses": 3,
+            "tool_calls": 7,
+            "user_prompts": 1
+          }
+        ]
+      },
+      "all": {
+        "overall": {
+          "input_tokens": 12000,
+          "output_tokens": 3500,
+          "cache_read_tokens": 84000,
+          "total_tokens": 99500,
+          "cache_share": 0.875,
+          "responses": 18,
+          "tool_calls": 42,
+          "user_prompts": 6
+        },
+        "models": [
+          {
+            "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+            "display_name": "Gemini 2.5 Pro",
+            "input_tokens": 12000,
+            "output_tokens": 3500,
+            "cache_read_tokens": 84000,
+            "total_tokens": 99500,
+            "cache_share": 0.875,
+            "responses": 18,
+            "tool_calls": 42
+          }
+        ],
+        "sources": [
+          {
+            "source": "App",
+            "input_tokens": 10000,
+            "output_tokens": 3000,
+            "cache_read_tokens": 70000,
+            "total_tokens": 83000,
+            "cache_share": 0.875,
+            "responses": 15,
+            "tool_calls": 35,
+            "user_prompts": 5
+          },
+          {
+            "source": "CLI",
+            "input_tokens": 2000,
+            "output_tokens": 500,
+            "cache_read_tokens": 14000,
+            "total_tokens": 16500,
+            "cache_share": 0.875,
+            "responses": 3,
+            "tool_calls": 7,
+            "user_prompts": 1
+          }
+        ]
+      }
+    },
+    "buckets": {
+      "hourly_window_hours": 48,
+      "daily_window_days": 90,
+      "hourly": [
+        {
+          "bucket_start": "2026-11-28T17:00:00+08:00",
+          "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+          "display_name": "Gemini 2.5 Pro",
+          "source": "App",
+          "input_tokens": 10000,
+          "output_tokens": 3000,
+          "cache_read_tokens": 70000,
+          "total_tokens": 83000,
+          "cache_share": 0.875,
+          "responses": 15,
+          "tool_calls": 35
+        },
+        {
+          "bucket_start": "2026-11-28T17:00:00+08:00",
+          "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+          "display_name": "Gemini 2.5 Pro",
+          "source": "CLI",
+          "input_tokens": 2000,
+          "output_tokens": 500,
+          "cache_read_tokens": 14000,
+          "total_tokens": 16500,
+          "cache_share": 0.875,
+          "responses": 3,
+          "tool_calls": 7
+        }
+      ],
+      "daily": [
+        {
+          "date": "2026-11-28",
+          "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+          "display_name": "Gemini 2.5 Pro",
+          "source": "App",
+          "input_tokens": 10000,
+          "output_tokens": 3000,
+          "cache_read_tokens": 70000,
+          "total_tokens": 83000,
+          "cache_share": 0.875,
+          "responses": 15,
+          "tool_calls": 35
+        },
+        {
+          "date": "2026-11-28",
+          "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+          "display_name": "Gemini 2.5 Pro",
+          "source": "CLI",
+          "input_tokens": 2000,
+          "output_tokens": 500,
+          "cache_read_tokens": 14000,
+          "total_tokens": 16500,
+          "cache_share": 0.875,
+          "responses": 3,
+          "tool_calls": 7
+        }
+      ],
+      "hourly_prompts": [
+        {
+          "bucket_start": "2026-11-28T17:00:00+08:00",
+          "source": "App",
+          "user_prompts": 5
+        },
+        {
+          "bucket_start": "2026-11-28T17:00:00+08:00",
+          "source": "CLI",
+          "user_prompts": 1
+        }
+      ],
+      "daily_prompts": [
+        {
+          "date": "2026-11-28",
+          "source": "App",
+          "user_prompts": 5
+        },
+        {
+          "date": "2026-11-28",
+          "source": "CLI",
+          "user_prompts": 1
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
+## 5. 服务端建模与幂等聚合建议
+
+为方便家庭组看板服务端快速落地，推荐采用以下落库与聚合策略：
+
+1. **设备主表（`devices`）**：
+   - 主键：`device_id`。
+   - 每次收到推送即 `UPSERT`：`label`、`hostname`、`platform`、`os_version`、`arch`、`client_kind`、`client_version`、`member_display_name`、`account_email`（小写归一化）、`account_name`、`account_source`、`account_observed_at`、`last_seen_at = sent_at`、`last_summary_json = usage.summary`。
+   - **成员归属建议**：优先以 `lower(member.primary_account.email)` 归并同一成员名下的多台设备（如一台 Mac + 两台 Linux 开发机）；若 `primary_account` 为 `null`，则暂用 `member.display_name` 或 `device_id` 作为临时展示分组，待后续设备观测到邮箱后自动归并。
+   - **在线状态判定**：`now - last_seen_at <= max(15min, 2 * expected_interval)` 视为在线。
+
+2. **按小时 / 按天事实表（`usage_hourly` / `usage_daily`）**：
+   - 唯一键：
+     - `usage_hourly`: `(device_id, bucket_start, source, model_key)`
+     - `usage_daily`: `(device_id, date, source, model_key)`
+     - （注意：`model` 字段可能为 `null`，入库主键建议归一化为 `model_key = model ?? ""`。）
+   - 写入策略：**幂等覆盖（`ON CONFLICT DO UPDATE`）**。
+     - 因为本机日志可能随时间被 Antigravity 清理，若希望保留已被本地清理的历史峰值，也可以对**早于昨天**的历史桶采用 `GREATEST(existing, incoming)` 或仅覆盖最近几天的数据；对今天/最近 48 小时直接用最新值覆盖。
+   - 提问数同理，使用唯一键 `(device_id, bucket_start, source)` / `(device_id, date, source)` 做 `UPSERT`。
+
+3. **家庭组看板查询**：
+   - **全组今日 / 近 7 天 / 近 30 天 / 任意日期排行**：直接对 `usage_daily`（今日小时图查 `usage_hourly`）按 `account_email`（或成员表）做 `SUM(input_tokens)`、`SUM(output_tokens)`、`SUM(cache_read_tokens)`、`SUM(total_tokens)`、`SUM(responses)`、`SUM(tool_calls)` 即可，天然支持单人多机合并且无重复计数。
+   - **单设备即时总览**：可直接读 `devices.last_summary_json`，零聚合延迟。
+   - **鉴权校验**：若启用 Token，校验 `Authorization: Bearer <token>` 与服务端预设家庭组密钥（使用常量时间比较）即可；也可为每位成员发放不同 Token 并在服务端记录归属。
+
+---
+
+## 6. 调试技巧
+
+- **macOS**：在菜单栏面板点击「设置 → 远程推送」，点击「复制 Payload 示例」即可把当前本机真实生成的完整 JSON 复制到剪贴板，用于模拟 `curl -X POST` 调试服务端。
+- **Linux**：运行 `agy-usage sync push --dry-run` 可在不发起网络请求的情况下直接输出完整 JSON Payload。
