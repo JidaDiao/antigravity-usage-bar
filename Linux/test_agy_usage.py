@@ -726,6 +726,38 @@ class UsageTests(unittest.TestCase):
             {"name": "Bob", "email": "bob@example.test"},
         ])
 
+    def test_daemon_endpoint_pid_check_on_darwin_and_linux(self):
+        daemon_dir = self.gemini / "antigravity" / "daemon"
+        daemon_dir.mkdir(parents=True, exist_ok=True)
+        path = daemon_dir / "ls_aaaa.json"
+        pid = os.getpid()
+        path.write_text(json.dumps({"pid": pid, "httpPort": 45123, "csrfToken": "tok-1"}), encoding="utf-8")
+        path.chmod(0o600)
+
+        with patch.object(usage.sys, "platform", "darwin"):
+            with patch.object(usage.os, "kill", return_value=None) as kill_mock:
+                self.assertEqual(usage.daemon_endpoint(path), (45123, "tok-1"))
+                kill_mock.assert_called_once_with(pid, 0)
+            with patch.object(usage.os, "kill", side_effect=ProcessLookupError):
+                self.assertIsNone(usage.daemon_endpoint(path))
+            with patch.object(usage.os, "kill", side_effect=PermissionError):
+                self.assertIsNone(usage.daemon_endpoint(path))
+
+        original_stat = Path.stat
+
+        def fake_stat_factory(uid):
+            def fake_stat(path_self, *args, **kwargs):
+                if str(path_self) == f"/proc/{pid}":
+                    return SimpleNamespace(st_uid=uid)
+                return original_stat(path_self, *args, **kwargs)
+            return fake_stat
+
+        with patch.object(usage.sys, "platform", "linux"):
+            with patch.object(Path, "stat", fake_stat_factory(os.geteuid())):
+                self.assertEqual(usage.daemon_endpoint(path), (45123, "tok-1"))
+            with patch.object(Path, "stat", fake_stat_factory(os.geteuid() + 1)):
+                self.assertIsNone(usage.daemon_endpoint(path))
+
     @unittest.skipIf(usage.curses is None, "curses unavailable")
     def test_dashboard_error_recovery_and_tui_edge_cases(self):
         # Create a main task with 0 user prompts in today's window plus 105 models for 3-digit rank width.
