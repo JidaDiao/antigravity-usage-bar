@@ -1153,3 +1153,422 @@ class UsageTests(unittest.TestCase):
             board2.retarget(0, "intro")
             board2.render(5.0)
             self.assertIn("Alice   ● Bob", narrow.lines()[1])
+
+
+class RemoteSyncTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.gemini = self.root / ".gemini"
+        self.config_path = self.root / "cfg" / "remote-sync.json"
+        self.tz = ZoneInfo("Asia/Shanghai")
+
+    @staticmethod
+    def write(path, contents):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+
+    def test_model_display_name_matches_macos_rules(self):
+        self.assertEqual(usage.format_model_display_name(None), "未知模型")
+        self.assertEqual(usage.format_model_display_name("MODEL_GOOGLE_GEMINI_2_5_PRO"), "Gemini 2.5 Pro")
+        self.assertEqual(usage.format_model_display_name("claude-opus-4-5-thinking"), "Claude Opus 4.5 (thinking)")
+        self.assertEqual(usage.format_model_display_name("MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"), "Gemini Internal (BYOM)")
+        self.assertEqual(usage.format_model_display_name("openai/gpt-5-20250101-high"), "GPT 5 (high)")
+
+    def test_url_validation_and_backoff(self):
+        self.assertEqual(usage.validate_sync_url("https://panel.example.com/api/v1/push")[1], None)
+        self.assertEqual(usage.validate_sync_url("http://192.168.1.10:8080/ingest")[1], None)
+        for bad in ("", "  ", "ftp://a.com", "a.com/push", "https://", "https://a.com/a b", "http://a.com:99999"):
+            self.assertIsNotNone(usage.validate_sync_url(bad)[1], f"expected invalid: {bad!r}")
+
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 0), 300)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 1), 600)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 2), 1200)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 4), 3600)
+        self.assertEqual(usage.remote_sync_backoff_seconds(60, 3), 3600)
+
+    def test_config_persistence_permissions_and_env_overrides(self):
+        cfg = usage.load_remote_sync_config(self.config_path)
+        self.assertFalse(cfg["enabled"])
+        self.assertTrue(cfg["device_id"])
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+
+        cfg["enabled"] = True
+        cfg["endpoint_url"] = "https://board.home.arpa/push"
+        cfg["token"] = "secret-123456"
+        cfg["interval_minutes"] = 15
+        cfg["member_display_name"] = "小明"
+        cfg["device_label"] = "DevBox"
+        usage.save_remote_sync_config(cfg, self.config_path)
+
+        reloaded = usage.load_remote_sync_config(self.config_path)
+        self.assertEqual(reloaded["device_id"], cfg["device_id"])
+        self.assertEqual(reloaded["token"], "secret-123456")
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+
+        effective = usage.resolve_effective_sync_config(reloaded, env={
+            "AGY_SYNC_URL": "http://100.64.0.1:8080/ingest",
+            "AGY_SYNC_TOKEN": "env-token",
+            "AGY_SYNC_INTERVAL": "30",
+            "AGY_SYNC_ENABLED": "false",
+            "AGY_SYNC_MEMBER": "妈妈",
+            "AGY_SYNC_DEVICE": "LinuxServer",
+        })
+        self.assertFalse(effective["enabled"])
+        self.assertEqual(effective["endpoint_url"], "http://100.64.0.1:8080/ingest")
+        self.assertEqual(effective["token"], "env-token")
+        self.assertEqual(effective["interval_minutes"], 30)
+        self.assertEqual(effective["member_display_name"], "妈妈")
+        self.assertEqual(effective["device_label"], "LinuxServer")
+
+    def test_build_remote_usage_windows_and_payload_contract(self):
+        app_log = self.gemini / "antigravity/brain/s1/.system_generated/logs/transcript_full.jsonl"
+        cli_log = self.gemini / "antigravity-cli/brain/s2/.system_generated/logs/transcript_full.jsonl"
+        now = datetime(2026, 4, 10, 15, 30, tzinfo=self.tz)
+
+        self.write(app_log, "\n".join([
+            json.dumps({"type": "USER_INPUT", "created_at": "2026-04-10T15:05:00+08:00"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-04-10T15:10:00+08:00",
+                "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+                "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 300,
+                "tool_calls": [{"name": "read_file"}, {"name": "edit_file"}],
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-04-09T10:20:00+08:00",
+                "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+                "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0,
+                "tool_calls": [{"name": "bash"}],
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-01-10T23:59:59+08:00",
+                "model": "MODEL_GOOGLE_GEMINI_2_5_PRO",
+                "input_tokens": 999, "output_tokens": 1, "cache_read_tokens": 0,
+            }),
+        ]) + "\n")
+        self.write(cli_log, "\n".join([
+            json.dumps({"type": "USER_INPUT", "created_at": "2026-04-10T15:12:00+08:00"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-04-10T15:15:00+08:00",
+                "model": None,
+                "input_tokens": 0, "output_tokens": 20, "cache_read_tokens": 0,
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T15:59:59+08:00",
+                "model": "claude-opus-4-5-thinking",
+                "input_tokens": 200, "output_tokens": 100, "cache_read_tokens": 0,
+            }),
+        ]) + "\n")
+
+        scanner = usage.Scanner(self.gemini)
+        scanner.scan(now)
+        usage_data = usage.build_remote_usage(scanner.cache, 0, now, self.tz)
+
+        self.assertEqual(usage_data["summary"]["today"]["overall"]["total_tokens"], 470)
+        self.assertEqual(usage_data["summary"]["today"]["overall"]["user_prompts"], 2)
+        self.assertEqual(usage_data["summary"]["today"]["overall"]["tool_calls"], 2)
+        self.assertEqual(usage_data["summary"]["7d"]["overall"]["total_tokens"], 785)
+        self.assertEqual(usage_data["summary"]["all"]["overall"]["total_tokens"], 1785)
+        self.assertEqual(usage_data["buckets"]["hourly_window_hours"], 48)
+        self.assertEqual(len(usage_data["buckets"]["hourly"]), 3)
+        self.assertEqual(len(usage_data["buckets"]["hourly_prompts"]), 2)
+        self.assertEqual(usage_data["buckets"]["daily_window_days"], 90)
+        self.assertEqual(len(usage_data["buckets"]["daily"]), 4)
+        self.assertEqual(len(usage_data["buckets"]["daily_prompts"]), 2)
+
+        cfg = usage.default_remote_sync_config(device_id="dev-fixed")
+        cfg["cached_accounts"] = [{"name": "Cached", "email": "cached@example.com"}]
+        cfg["account_observed_at"] = "2026-04-09T12:00:00+08:00"
+        payload = usage.build_remote_sync_payload(
+            cfg, usage_data, self.tz, live_accounts=[], trigger="manual", now=now, event_id="evt-1"
+        )
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["timezone"], "Asia/Shanghai")
+        self.assertEqual(payload["member"]["account_source"], "cached")
+        self.assertEqual(payload["member"]["primary_account"]["email"], "cached@example.com")
+        self.assertIsNone(payload["device"]["label"])
+        self.assertIsNone(payload["member"]["display_name"])
+
+    def test_push_client_headers_auth_errors_and_redirect_block(self):
+        class FakeResp:
+            def __init__(self, status, body=b""):
+                self.status = status
+                self._body = body
+            def getcode(self):
+                return self.status
+            def read(self, _limit=-1):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        captured = []
+        class FakeOpener:
+            def __init__(self, handler):
+                self.handler = handler
+            def open(self, req, timeout=None):
+                captured.append((req, timeout))
+                return self.handler(req)
+
+        cfg = usage.default_remote_sync_config(device_id="dev-xyz")
+        usage_data = usage.build_remote_usage({}, 0, datetime(2026, 4, 10, 15, 30, tzinfo=self.tz), self.tz)
+        payload = usage.build_remote_sync_payload(cfg, usage_data, self.tz, trigger="test", event_id="evt-9")
+
+        res = usage.push_remote_sync_payload(
+            payload, "https://panel.example.com/ingest", token="tok-abc",
+            opener=FakeOpener(lambda _req: FakeResp(204)),
+        )
+        self.assertEqual(res["status_code"], 204)
+        req, timeout = captured[-1]
+        self.assertEqual(timeout, 10)
+        self.assertEqual(req.get_method(), "POST")
+        headers_lower = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers_lower["authorization"], "Bearer tok-abc")
+        self.assertEqual(headers_lower["x-usage-schema-version"], "1")
+        self.assertEqual(headers_lower["x-device-id"], "dev-xyz")
+
+        # Without token: no Authorization header
+        usage.push_remote_sync_payload(
+            payload, "http://127.0.0.1:8080/ingest", token="",
+            opener=FakeOpener(lambda _req: FakeResp(200)),
+        )
+        headers_lower = {k.lower(): v for k, v in captured[-1][0].header_items()}
+        self.assertNotIn("authorization", headers_lower)
+
+        # 401 extracts server JSON error
+        def raise_401(_req):
+            import io
+            raise usage.urllib_error.HTTPError(
+                "https://panel.example.com/ingest", 401, "Unauthorized", {},
+                io.BytesIO(b'{"error":"bad family token"}'),
+            )
+        with self.assertRaises(usage.RemoteSyncError) as ctx:
+            usage.push_remote_sync_payload(
+                payload, "https://panel.example.com/ingest", token="wrong",
+                opener=FakeOpener(raise_401),
+            )
+        self.assertTrue(ctx.exception.is_auth_error)
+        self.assertIn("bad family token", ctx.exception.message)
+
+        # 302 redirect is rejected
+        def raise_302(_req):
+            import io
+            raise usage.urllib_error.HTTPError(
+                "https://panel.example.com/ingest", 302, "Found", {"Location": "https://evil.test"},
+                io.BytesIO(b""),
+            )
+        with self.assertRaises(usage.RemoteSyncError) as ctx302:
+            usage.push_remote_sync_payload(
+                payload, "https://panel.example.com/ingest", token="secret",
+                opener=FakeOpener(raise_302),
+            )
+        self.assertEqual(ctx302.exception.status_code, 302)
+        self.assertIn("重定向", ctx302.exception.message)
+
+    def test_cli_sync_config_status_and_dry_run_and_worker(self):
+        script = Path(usage.__file__).resolve()
+        env = {**os.environ, "HOME": str(self.root)}
+
+        proc = subprocess.run(
+            [sys.executable, str(script), "sync", "config",
+             "--config", str(self.config_path),
+             "--enable", "--url", "https://board.example.com/api/push",
+             "--token", "family-key-123456", "--interval", "15",
+             "--member", "小明", "--device", "DevBox", "--json"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        configured = json.loads(proc.stdout)
+        self.assertTrue(configured["enabled"])
+        self.assertEqual(configured["interval_minutes"], 15)
+        self.assertTrue(configured["token_configured"])
+
+        proc_status = subprocess.run(
+            [sys.executable, str(script), "sync", "status",
+             "--config", str(self.config_path), "--json"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        status = json.loads(proc_status.stdout)
+        self.assertTrue(status["url_valid"])
+        self.assertEqual(status["member_display_name"], "小明")
+
+        proc_dry = subprocess.run(
+            [sys.executable, str(script), "sync", "push",
+             "--gemini-root", str(self.gemini),
+             "--config", str(self.config_path), "--dry-run", "--test"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        dry_payload = json.loads(proc_dry.stdout)
+        self.assertEqual(dry_payload["schema_version"], 1)
+        self.assertEqual(dry_payload["trigger"], "test")
+        self.assertEqual(dry_payload["member"]["display_name"], "小明")
+        self.assertEqual(dry_payload["device"]["label"], "DevBox")
+
+        # Test RemoteSyncWorker pushes startup payload and records ok state.
+        pushed = []
+        class DummyResp:
+            status = 200
+            def getcode(self): return 200
+            def read(self, _limit=-1): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        class DummyOpener:
+            def open(self, req, timeout=None):
+                pushed.append(json.loads(req.data.decode("utf-8")))
+                return DummyResp()
+
+        stopped = usage.Event()
+        with patch.object(usage, "current_accounts", return_value=[{"name": "Xiao Ming", "email": "ming@example.com"}]):
+            worker = usage.RemoteSyncWorker(
+                self.gemini, self.tz, stopped, config_path=self.config_path, opener=DummyOpener()
+            )
+            worker.start()
+            worker.update_cache({}, 0)
+            deadline = time.monotonic() + 3.0
+            while not pushed and time.monotonic() < deadline:
+                time.sleep(0.05)
+            stopped.set()
+            worker.join(timeout=3.0)
+
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["trigger"], "startup")
+        self.assertEqual(pushed[0]["member"]["account_source"], "live")
+        state = usage.load_remote_sync_state(self.config_path)
+        self.assertEqual(state["status"], "ok")
+        self.assertEqual(state["last_status_code"], 200)
+
+    def test_token_validation_http_exception_and_dirty_accounts(self):
+        self.assertEqual(usage.validate_sync_token("")[1], None)
+        self.assertEqual(usage.validate_sync_token("valid-tok_123")[1], None)
+        for bad_tok in ("line1\nline2", "tok\r\nInject: 1", "中文token"):
+            self.assertIsNotNone(usage.validate_sync_token(bad_tok)[1])
+
+        cfg = usage.default_remote_sync_config(device_id="dev-1")
+        cfg["cached_accounts"] = [
+            {"name": "Bob", "email": "bob@example.com"},
+            {"name": "Alice", "email": "alice@example.com"},
+        ]
+        cfg["account_observed_at"] = "2026-04-09T12:00:00+08:00"
+        now = datetime(2026, 4, 10, 15, 30, tzinfo=self.tz)
+        usage_data = usage.build_remote_usage({}, 0, now, self.tz)
+
+        # Dirty live accounts should fall back cleanly to sorted cached accounts.
+        payload = usage.build_remote_sync_payload(
+            cfg, usage_data, self.tz, live_accounts=[{"name": " ", "email": ""}], now=now
+        )
+        self.assertEqual(payload["member"]["account_source"], "cached")
+        self.assertEqual(
+            [a["email"] for a in payload["member"]["accounts"]],
+            ["alice@example.com", "bob@example.com"],
+        )
+
+        # Invalid token raises RemoteSyncError before opening network.
+        with self.assertRaises(usage.RemoteSyncError):
+            usage.push_remote_sync_payload(payload, "https://panel.example.com/push", token="a\nb")
+
+        # http.client.BadStatusLine must be caught as RemoteSyncError rather than escaping.
+        import http.client
+        class BadOpener:
+            def open(self, _req, timeout=None):
+                raise http.client.BadStatusLine("garbage")
+        with self.assertRaises(usage.RemoteSyncError) as ctx:
+            usage.push_remote_sync_payload(
+                payload, "https://panel.example.com/push", token="ok", opener=BadOpener()
+            )
+        self.assertIn("HTTP", ctx.exception.message)
+
+    def test_corrupted_config_protection_and_cli_validation_guards(self):
+        script = Path(usage.__file__).resolve()
+        env = {**os.environ, "HOME": str(self.root)}
+
+        # Misplaced `sync` after options must fail rather than falling through to local usage output.
+        bad_order = subprocess.run(
+            [sys.executable, str(script), "--json", "sync"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertNotEqual(bad_order.returncode, 0)
+
+        # `sync push` without URL must fail fast without writing failure state.
+        empty_cfg = self.root / "empty-cfg" / "remote-sync.json"
+        no_url = subprocess.run(
+            [sys.executable, str(script), "sync", "push",
+             "--gemini-root", str(self.gemini), "--config", str(empty_cfg), "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(no_url.returncode, 1)
+        self.assertFalse(usage.remote_sync_state_path(empty_cfg).exists())
+
+        # Corrupted config must not be overwritten by account cache or `sync config`.
+        corrupt_cfg = self.root / "corrupt-cfg" / "remote-sync.json"
+        corrupt_cfg.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_cfg.write_text("{corrupt", encoding="utf-8")
+
+        _, err = usage.load_remote_sync_config_checked(corrupt_cfg, create_if_missing=False)
+        self.assertIsNotNone(err)
+        written, _ = usage._persist_account_cache_if_needed(
+            corrupt_cfg, [{"name": "Alice", "email": "a@example.com"}], "2026-04-10T15:30:00+08:00"
+        )
+        self.assertFalse(written)
+        self.assertEqual(corrupt_cfg.read_text(encoding="utf-8"), "{corrupt")
+
+        bad_cfg_cmd = subprocess.run(
+            [sys.executable, str(script), "sync", "config", "--config", str(corrupt_cfg), "--enable"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(bad_cfg_cmd.returncode, 1)
+        self.assertEqual(corrupt_cfg.read_text(encoding="utf-8"), "{corrupt")
+
+        status_cmd = subprocess.run(
+            [sys.executable, str(script), "sync", "status", "--config", str(corrupt_cfg), "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(status_cmd.returncode, 1)
+        self.assertIsNotNone(json.loads(status_cmd.stdout)["config_error"])
+
+    def test_worker_env_only_persists_stable_device_id_and_survives_errors(self):
+        env_cfg_path = self.root / "env-only" / "remote-sync.json"
+        pushed = []
+        calls = {"count": 0}
+
+        class FlakyOpener:
+            def open(self, req, timeout=None):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise RuntimeError("unexpected boom")
+                pushed.append(json.loads(req.data.decode("utf-8")))
+                class Resp:
+                    status = 200
+                    def getcode(self): return 200
+                    def read(self, _limit=-1): return b""
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                return Resp()
+
+        stopped = usage.Event()
+        with patch.dict(os.environ, {
+            "AGY_SYNC_ENABLED": "1",
+            "AGY_SYNC_URL": "https://board.example.com/ingest",
+            "AGY_SYNC_INTERVAL": "1",
+        }, clear=False), \
+             patch.object(usage, "current_accounts", return_value=[]), \
+             patch.object(usage, "remote_sync_backoff_seconds", return_value=0.05):
+            worker = usage.RemoteSyncWorker(
+                self.gemini, self.tz, stopped, config_path=env_cfg_path, opener=FlakyOpener()
+            )
+            worker.start()
+            worker.update_cache({}, 0)
+            deadline = time.monotonic() + 5.0
+            while len(pushed) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            alive_before_stop = worker.is_alive()
+            stopped.set()
+            worker.join(timeout=3.0)
+
+        self.assertTrue(alive_before_stop)
+        self.assertGreaterEqual(len(pushed), 2)
+        self.assertEqual(pushed[0]["device"]["device_id"], pushed[1]["device"]["device_id"])
+        self.assertTrue(env_cfg_path.exists())
+        saved = usage.load_remote_sync_config(env_cfg_path, create_if_missing=False)
+        self.assertEqual(saved["device_id"], pushed[0]["device"]["device_id"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -15,21 +16,24 @@ import locale
 import math
 import os
 from pathlib import Path
+import platform
 from queue import Empty, SimpleQueue
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, time as wall_time
 from unicodedata import category as unicode_category, combining, east_asian_width
 from urllib import error as urllib_error, request as urllib_request
 from urllib.parse import quote, urlparse
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -38,7 +42,7 @@ except ImportError:
     curses = None
 
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
 UPDATE_CHECK_INTERVAL = 12 * 3600
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
@@ -82,6 +86,26 @@ SKIPPED_CLI_DIRS = frozenset({".git", "node_modules"})
 EPOCH = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
 CORE_REPORT_FIELDS = ("overall", "models", "sources", "file_count", "read_failures")
 REPORT_FIELDS = ("overall", "models", "sources", "tasks", "file_count", "read_failures")
+
+REMOTE_SYNC_SCHEMA_VERSION = 1
+REMOTE_SYNC_TIMEZONE = "Asia/Shanghai"
+REMOTE_SYNC_HOURLY_WINDOW_HOURS = 48
+REMOTE_SYNC_DAILY_WINDOW_DAYS = 90
+REMOTE_SYNC_TIMEOUT = 10
+REMOTE_SYNC_MAX_ERROR_BYTES = 16 * 1024
+REMOTE_SYNC_MAX_ERROR_LEN = 200
+REMOTE_SYNC_MAX_BACKOFF_MINUTES = 60
+REMOTE_SYNC_DEFAULT_INTERVAL = 5
+REMOTE_SYNC_CONFIG_FILENAME = "remote-sync.json"
+REMOTE_SYNC_STATE_FILENAME = "remote-sync-state.json"
+
+_MODEL_VARIANTS = frozenset({
+    "minimal", "low", "medium", "high", "xhigh", "max", "thinking", "byom", "preview", "latest",
+})
+_MODEL_ACRONYMS = {
+    "gpt": "GPT", "byom": "BYOM", "glm": "GLM", "api": "API", "cli": "CLI",
+}
+_MODEL_PREFIXES = frozenset({"model", "models", "google", "anthropic", "openai"})
 
 
 @dataclass(frozen=True)
@@ -656,6 +680,7 @@ class Scanner:
         self.previous_failures = None
         self.reports = None
         self.last_changed = True
+        self.last_failures = Counter()
 
     def _cli_session_id(self, cli_root, path):
         try:
@@ -722,6 +747,7 @@ class Scanner:
                     next_cache[key] = previous
         changed = changed or self.cache.keys() != next_cache.keys()
         self.cache = next_cache
+        self.last_failures = Counter(failures)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         rebuilt = changed or today != self.previous_day or failures != self.previous_failures or self.reports is None
         self.last_changed = rebuilt
@@ -848,7 +874,7 @@ def cached_report(root, now, source, usage_range):
     return select_report(load_snapshot(root, now), source, usage_range)
 
 
-def serve(root, timezone):
+def serve(root, timezone, sync_config_path=None):
     directory = runtime_directory(create=True)
     if directory is None:
         raise OSError("找不到可用的 XDG_RUNTIME_DIR，请通过 systemd 用户服务启动")
@@ -862,6 +888,8 @@ def serve(root, timezone):
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         signal.signal(signal.SIGINT, lambda *_: stopped.set())
         scanner = Scanner(root)
+        sync_worker = RemoteSyncWorker(root, timezone, stopped, config_path=sync_config_path)
+        sync_worker.start()
         snapshot_written = False
         try:
             while not stopped.is_set():
@@ -874,10 +902,16 @@ def serve(root, timezone):
                     else:
                         # Avoid re-serializing multi-megabyte snapshots when nothing changed.
                         write_heartbeat(directory, root, now)
+                    sync_worker.update_cache(
+                        dict(scanner.cache),
+                        sum(scanner.last_failures.values()),
+                    )
                 except OSError as error:
                     print(f"agy-usage serve: {error}", file=sys.stderr)
                 stopped.wait(INTERVAL)
         finally:
+            stopped.set()
+            sync_worker.join(timeout=3.0)
             (directory / "usage.json").unlink(missing_ok=True)
             (directory / HEARTBEAT_FILE).unlink(missing_ok=True)
 
@@ -991,6 +1025,1265 @@ def display_accounts(accounts):
             print(f'账号  {printable(account["name"])}  <{printable(account["email"])}>')
     else:
         print("账号  当前账号不可用")
+
+
+# ---- Remote usage push (Schema v1) ----------------------------------------------------------
+
+
+class RemoteSyncError(Exception):
+    def __init__(self, message, status_code=None, is_auth_error=False):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.is_auth_error = is_auth_error
+
+
+def format_model_display_name(model_id):
+    if not isinstance(model_id, str) or not model_id.strip():
+        return "未知模型"
+    raw = model_id.strip()
+    lower = raw.lower()
+    base = lower.split("/")[-1]
+    tokens = [tok for tok in re.split(r"[-_\s]+", base) if tok]
+    while len(tokens) > 1 and tokens[0] in _MODEL_PREFIXES:
+        tokens.pop(0)
+    tokens = [tok for tok in tokens if not (len(tok) >= 6 and tok.isdigit())]
+
+    variant = None
+    if len(tokens) > 1 and tokens[-1] in _MODEL_VARIANTS:
+        last = tokens.pop()
+        variant = _MODEL_ACRONYMS.get(last, last)
+
+    words = []
+    previous_was_number = False
+    for tok in tokens:
+        is_number = tok.isdigit()
+        if is_number and previous_was_number and words:
+            words[-1] = f"{words[-1]}.{tok}"
+        else:
+            words.append(_MODEL_ACRONYMS.get(tok, tok[:1].upper() + tok[1:]))
+        previous_was_number = is_number
+
+    name = " ".join(words) if words else raw
+    if variant:
+        return f"{name} ({variant})"
+    return name
+
+
+def format_iso_shanghai(dt, timezone):
+    return dt.astimezone(timezone).replace(microsecond=0).isoformat()
+
+
+def remote_sync_config_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "agy-usage"
+    return Path.home() / ".config" / "agy-usage"
+
+
+def remote_sync_config_path(override=None):
+    if override is not None:
+        return Path(override).expanduser().absolute()
+    return remote_sync_config_dir() / REMOTE_SYNC_CONFIG_FILENAME
+
+
+def remote_sync_state_path(config_path=None):
+    return remote_sync_config_path(config_path).parent / REMOTE_SYNC_STATE_FILENAME
+
+
+@contextmanager
+def _remote_sync_lock(config_path):
+    path = remote_sync_config_path(config_path)
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    lock_path = directory / f".{path.name}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _write_private_json_atomic(path, payload):
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    temp_path = directory / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            try:
+                os.fchmod(stream.fileno(), 0o600)
+            except OSError:
+                pass
+        os.replace(temp_path, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_private_json(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            return None
+        return json.loads(stream.read().decode("utf-8"))
+
+
+def default_remote_sync_config(device_id=None):
+    return {
+        "enabled": False,
+        "endpoint_url": "",
+        "token": "",
+        "interval_minutes": REMOTE_SYNC_DEFAULT_INTERVAL,
+        "member_display_name": "",
+        "device_label": "",
+        "device_id": device_id or str(uuid.uuid4()),
+        "cached_accounts": [],
+        "account_observed_at": None,
+    }
+
+
+def _is_valid_device_id(value):
+    return isinstance(value, str) and bool(value) and all(0x21 <= ord(ch) <= 0x7E for ch in value)
+
+
+def _normalize_cached_accounts(raw):
+    if not isinstance(raw, list):
+        return []
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        email = item.get("email")
+        if isinstance(name, str) and isinstance(email, str):
+            name, email = name.strip(), email.strip()
+            if name and email:
+                cleaned.append({"name": name, "email": email})
+    cleaned.sort(key=lambda item: (item["name"], item["email"]))
+    accounts = []
+    seen = set()
+    for item in cleaned:
+        key = item["email"].casefold()
+        if key not in seen:
+            seen.add(key)
+            accounts.append(item)
+    return accounts
+
+
+def normalize_remote_sync_config(raw):
+    base = default_remote_sync_config()
+    if not isinstance(raw, dict):
+        return base
+    enabled = bool(raw.get("enabled", False))
+    endpoint_url = raw.get("endpoint_url") if isinstance(raw.get("endpoint_url"), str) else ""
+    token = raw.get("token") if isinstance(raw.get("token"), str) else ""
+    interval = raw.get("interval_minutes", REMOTE_SYNC_DEFAULT_INTERVAL)
+    if type(interval) is not int:
+        interval = REMOTE_SYNC_DEFAULT_INTERVAL
+    interval = min(max(interval, 1), 1440)
+    member_name = raw.get("member_display_name") if isinstance(raw.get("member_display_name"), str) else ""
+    device_label = raw.get("device_label") if isinstance(raw.get("device_label"), str) else ""
+    raw_device_id = raw.get("device_id") if isinstance(raw.get("device_id"), str) else ""
+    device_id = raw_device_id.strip()
+    if not _is_valid_device_id(device_id):
+        device_id = base["device_id"]
+    cached_accounts = _normalize_cached_accounts(raw.get("cached_accounts"))
+    observed_at = raw.get("account_observed_at")
+    if not isinstance(observed_at, str) or not observed_at.strip():
+        observed_at = None
+    return {
+        "enabled": enabled,
+        "endpoint_url": endpoint_url,
+        "token": token,
+        "interval_minutes": interval,
+        "member_display_name": member_name,
+        "device_label": device_label,
+        "device_id": device_id,
+        "cached_accounts": cached_accounts,
+        "account_observed_at": observed_at,
+    }
+
+
+def load_remote_sync_config_checked(config_path=None, create_if_missing=True):
+    """Returns `(config, load_error)`. Distinguishes missing files from corrupt/unreadable ones."""
+    path = remote_sync_config_path(config_path)
+    try:
+        raw = _read_private_json(path)
+        if not isinstance(raw, dict):
+            return default_remote_sync_config(), f"配置文件格式无效或非常规文件：{path}"
+        return normalize_remote_sync_config(raw), None
+    except FileNotFoundError:
+        if not create_if_missing:
+            return default_remote_sync_config(), None
+        try:
+            with _remote_sync_lock(path):
+                try:
+                    raw = _read_private_json(path)
+                    if isinstance(raw, dict):
+                        return normalize_remote_sync_config(raw), None
+                    return default_remote_sync_config(), f"配置文件格式无效或非常规文件：{path}"
+                except FileNotFoundError:
+                    config = default_remote_sync_config()
+                    _write_private_json_atomic(path, config)
+                    return config, None
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            return default_remote_sync_config(), f"无法初始化配置文件 {path}：{error}"
+    except (OSError, ValueError, TypeError, RecursionError) as error:
+        return default_remote_sync_config(), f"无法读取或解析配置文件 {path}：{error}"
+
+
+def load_remote_sync_config(config_path=None, create_if_missing=True):
+    config, _ = load_remote_sync_config_checked(config_path, create_if_missing=create_if_missing)
+    return config
+
+
+def save_remote_sync_config(config, config_path=None):
+    path = remote_sync_config_path(config_path)
+    normalized = normalize_remote_sync_config(config)
+    _write_private_json_atomic(path, normalized)
+    return normalized
+
+
+def _parse_bool_env(value):
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def resolve_effective_sync_config(config, env=None):
+    env = os.environ if env is None else env
+    effective = dict(config)
+    if "AGY_SYNC_ENABLED" in env:
+        parsed = _parse_bool_env(env["AGY_SYNC_ENABLED"])
+        if parsed is not None:
+            effective["enabled"] = parsed
+    if "AGY_SYNC_URL" in env:
+        effective["endpoint_url"] = env["AGY_SYNC_URL"]
+    if "AGY_SYNC_TOKEN" in env:
+        effective["token"] = env["AGY_SYNC_TOKEN"]
+    if "AGY_SYNC_INTERVAL" in env:
+        try:
+            minutes = int(env["AGY_SYNC_INTERVAL"].strip())
+            effective["interval_minutes"] = min(max(minutes, 1), 1440)
+        except ValueError:
+            pass
+    if "AGY_SYNC_MEMBER" in env:
+        effective["member_display_name"] = env["AGY_SYNC_MEMBER"]
+    if "AGY_SYNC_DEVICE" in env:
+        effective["device_label"] = env["AGY_SYNC_DEVICE"]
+    return normalize_remote_sync_config(effective)
+
+
+def load_remote_sync_state(config_path=None):
+    path = remote_sync_state_path(config_path)
+    try:
+        data = _read_private_json(path)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {}
+
+
+def save_remote_sync_state(state, config_path=None):
+    path = remote_sync_state_path(config_path)
+    try:
+        _write_private_json_atomic(path, state)
+    except OSError:
+        pass
+
+
+def validate_sync_url(raw):
+    if not isinstance(raw, str):
+        return None, "请先填写服务器地址"
+    trimmed = raw.strip()
+    if not trimmed:
+        return None, "请先填写服务器地址"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        return None, "地址不能包含空格或控制字符"
+    try:
+        parsed = urlparse(trimmed)
+    except ValueError:
+        return None, "服务器地址格式无效"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None, "地址需以 http:// 或 https:// 开头"
+    if not parsed.hostname:
+        return None, "地址缺少有效的主机名或 IP"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "端口号无效"
+    if port is not None and not (1 <= port <= 65535):
+        return None, "端口号无效"
+    return trimmed, None
+
+
+def validate_sync_token(raw):
+    if raw is None:
+        return "", None
+    if not isinstance(raw, str):
+        return None, "Token 格式无效"
+    trimmed = raw.strip()
+    if not trimmed:
+        return "", None
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in trimmed):
+        return None, "Token 不能包含换行、控制字符或非 ASCII 字符"
+    return trimmed, None
+
+
+def mask_secret(token):
+    trimmed = (token or "").strip()
+    if not trimmed:
+        return ""
+    if len(trimmed) <= 8:
+        return "****"
+    return f"{trimmed[:4]}…{trimmed[-4:]}"
+
+
+def _read_linux_os_version():
+    os_release = Path("/etc/os-release")
+    try:
+        text = os_release.read_text(encoding="utf-8", errors="ignore")
+        values = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            val = val.strip().strip('"').strip("'")
+            values[key.strip()] = val
+        if values.get("PRETTY_NAME"):
+            return values["PRETTY_NAME"]
+        if values.get("NAME") and values.get("VERSION_ID"):
+            return f'{values["NAME"]} {values["VERSION_ID"]}'
+    except OSError:
+        pass
+    return f"{platform.system()} {platform.release()}".strip()
+
+
+def collect_device_info():
+    try:
+        hostname = socket.gethostname().strip()
+    except OSError:
+        hostname = ""
+    if sys.platform == "darwin":
+        plat = "macos"
+        mac_ver = platform.mac_ver()[0]
+        os_version = f"macOS {mac_ver}" if mac_ver else f"macOS {platform.release()}"
+    else:
+        plat = "linux"
+        os_version = _read_linux_os_version()
+    return {
+        "hostname": hostname or plat,
+        "platform": plat,
+        "os_version": os_version,
+        "arch": platform.machine() or "unknown",
+        "client_kind": "linux-cli",
+        "client_version": APP_VERSION,
+    }
+
+
+def _metrics_dict(subtotal, include_prompts=False):
+    raw = subtotal.fields()
+    fields = {
+        "input_tokens": raw["input_tokens"],
+        "output_tokens": raw["output_tokens"],
+        "cache_read_tokens": raw["cache_read_tokens"],
+        "total_tokens": raw["total_tokens"],
+        "cache_share": raw["cache_share"],
+        "responses": raw["responses"],
+        "tool_calls": raw["tool_calls"],
+    }
+    if include_prompts:
+        fields["user_prompts"] = raw["user_prompts"]
+    return fields
+
+
+def _build_remote_range_summary(cache, days_back, today):
+    start = today - timedelta(days=days_back) if days_back is not None else None
+    end = today + timedelta(days=1)
+
+    overall = Subtotal()
+    by_model = defaultdict(Subtotal)
+    by_source = defaultdict(Subtotal)
+
+    for (_, source_key, _), (_, parsed) in cache.items():
+        responses, user_inputs = parsed
+        source_label = SOURCES[source_key]
+        for user_input in user_inputs:
+            if start is not None and not start <= user_input.time < end:
+                continue
+            overall.user_prompts += 1
+            by_source[source_label].user_prompts += 1
+        for response in responses:
+            if start is not None and not start <= response.time < end:
+                continue
+            overall.add(response)
+            by_model[response.model].add(response)
+            by_source[source_label].add(response)
+
+    models = []
+    for model_id, subtotal in sorted(
+        by_model.items(),
+        key=lambda item: (-item[1].total_tokens, format_model_display_name(item[0]), item[0] or ""),
+    ):
+        models.append({
+            "model": model_id,
+            "display_name": format_model_display_name(model_id),
+            **_metrics_dict(subtotal, include_prompts=False),
+        })
+
+    sources = []
+    for source_label, subtotal in sorted(
+        by_source.items(),
+        key=lambda item: (-item[1].total_tokens, item[0]),
+    ):
+        sources.append({
+            "source": source_label,
+            **_metrics_dict(subtotal, include_prompts=True),
+        })
+
+    return {
+        "overall": _metrics_dict(overall, include_prompts=True),
+        "models": models,
+        "sources": sources,
+    }
+
+
+def build_remote_usage(cache, read_failures, now, timezone):
+    local_now = now.astimezone(timezone)
+    today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    current_hour = local_now.replace(minute=0, second=0, microsecond=0)
+
+    hourly_start = current_hour - timedelta(hours=REMOTE_SYNC_HOURLY_WINDOW_HOURS - 1)
+    hourly_end = current_hour + timedelta(hours=1)
+    daily_start = today - timedelta(days=REMOTE_SYNC_DAILY_WINDOW_DAYS - 1)
+    daily_end = today + timedelta(days=1)
+
+    summary = {
+        name: _build_remote_range_summary(cache, days, today)
+        for name, days in RANGES.items()
+    }
+
+    hourly_map = defaultdict(Subtotal)
+    daily_map = defaultdict(Subtotal)
+    hourly_prompts_map = Counter()
+    daily_prompts_map = Counter()
+
+    for (_, source_key, _), (_, parsed) in cache.items():
+        responses, user_inputs = parsed
+        source_label = SOURCES[source_key]
+        for response in responses:
+            local_time = response.time.astimezone(timezone)
+            if hourly_start <= local_time < hourly_end:
+                bucket_hour = local_time.replace(minute=0, second=0, microsecond=0)
+                hourly_map[(bucket_hour, source_label, response.model)].add(response)
+            if daily_start <= local_time < daily_end:
+                bucket_day = local_time.strftime("%Y-%m-%d")
+                daily_map[(bucket_day, source_label, response.model)].add(response)
+        for user_input in user_inputs:
+            local_time = user_input.time.astimezone(timezone)
+            if hourly_start <= local_time < hourly_end:
+                bucket_hour = local_time.replace(minute=0, second=0, microsecond=0)
+                hourly_prompts_map[(bucket_hour, source_label)] += 1
+            if daily_start <= local_time < daily_end:
+                bucket_day = local_time.strftime("%Y-%m-%d")
+                daily_prompts_map[(bucket_day, source_label)] += 1
+
+    hourly = [
+        {
+            "bucket_start": format_iso_shanghai(bucket_hour, timezone),
+            "model": model_id,
+            "display_name": format_model_display_name(model_id),
+            "source": source_label,
+            **_metrics_dict(subtotal, include_prompts=False),
+        }
+        for (bucket_hour, source_label, model_id), subtotal in sorted(
+            hourly_map.items(),
+            key=lambda item: (item[0][0], item[0][1], item[0][2] or ""),
+        )
+    ]
+
+    daily = [
+        {
+            "date": date_str,
+            "model": model_id,
+            "display_name": format_model_display_name(model_id),
+            "source": source_label,
+            **_metrics_dict(subtotal, include_prompts=False),
+        }
+        for (date_str, source_label, model_id), subtotal in sorted(
+            daily_map.items(),
+            key=lambda item: (item[0][0], item[0][1], item[0][2] or ""),
+        )
+    ]
+
+    hourly_prompts = [
+        {
+            "bucket_start": format_iso_shanghai(bucket_hour, timezone),
+            "source": source_label,
+            "user_prompts": count,
+        }
+        for (bucket_hour, source_label), count in sorted(hourly_prompts_map.items())
+    ]
+
+    daily_prompts = [
+        {
+            "date": date_str,
+            "source": source_label,
+            "user_prompts": count,
+        }
+        for (date_str, source_label), count in sorted(daily_prompts_map.items())
+    ]
+
+    return {
+        "generated_at": format_iso_shanghai(now, timezone),
+        "file_count": len(cache),
+        "read_failures": read_failures,
+        "summary": summary,
+        "buckets": {
+            "hourly_window_hours": REMOTE_SYNC_HOURLY_WINDOW_HOURS,
+            "daily_window_days": REMOTE_SYNC_DAILY_WINDOW_DAYS,
+            "hourly": hourly,
+            "daily": daily,
+            "hourly_prompts": hourly_prompts,
+            "daily_prompts": daily_prompts,
+        },
+    }
+
+
+def build_remote_sync_payload(
+    config,
+    usage_data,
+    timezone,
+    live_accounts=None,
+    live_observed_at=None,
+    trigger="scheduled",
+    now=None,
+    event_id=None,
+    device_info=None,
+):
+    now = now or datetime.now(timezone)
+    device_info = device_info or collect_device_info()
+
+    normalized_live = _normalize_cached_accounts(live_accounts)
+    normalized_cached = _normalize_cached_accounts(config.get("cached_accounts"))
+
+    if normalized_live:
+        resolved_accounts = normalized_live
+        account_source = "live"
+        observed_at = format_iso_shanghai(live_observed_at or now, timezone)
+    elif normalized_cached:
+        resolved_accounts = normalized_cached
+        account_source = "cached"
+        observed_at = config.get("account_observed_at")
+    else:
+        resolved_accounts = []
+        account_source = "none"
+        observed_at = None
+
+    member_name = (config.get("member_display_name") or "").strip() or None
+    device_label = (config.get("device_label") or "").strip() or None
+
+    return {
+        "schema_version": REMOTE_SYNC_SCHEMA_VERSION,
+        "event_id": event_id or str(uuid.uuid4()),
+        "trigger": trigger,
+        "sent_at": format_iso_shanghai(now, timezone),
+        "timezone": REMOTE_SYNC_TIMEZONE,
+        "device": {
+            "device_id": config["device_id"],
+            "label": device_label,
+            "hostname": device_info["hostname"],
+            "platform": device_info["platform"],
+            "os_version": device_info["os_version"],
+            "arch": device_info["arch"],
+            "client_kind": device_info["client_kind"],
+            "client_version": device_info["client_version"],
+        },
+        "member": {
+            "display_name": member_name,
+            "primary_account": resolved_accounts[0] if resolved_accounts else None,
+            "accounts": resolved_accounts,
+            "account_source": account_source,
+            "account_observed_at": observed_at,
+        },
+        "usage": usage_data,
+    }
+
+
+def remote_sync_backoff_seconds(interval_minutes, consecutive_failures):
+    base_minutes = min(max(int(interval_minutes), 1), 1440)
+    if consecutive_failures <= 0:
+        return base_minutes * 60
+    shift = min(consecutive_failures, 6)
+    multiplied = base_minutes * (1 << shift)
+    capped = max(base_minutes, min(multiplied, REMOTE_SYNC_MAX_BACKOFF_MINUTES))
+    return capped * 60
+
+
+class _SyncNoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Never forward Bearer tokens across redirects and avoid parsing untrusted Location headers.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _extract_sync_error_detail(body_bytes):
+    if not body_bytes:
+        return None
+    limited = body_bytes[:REMOTE_SYNC_MAX_ERROR_BYTES]
+    try:
+        parsed = json.loads(limited.decode("utf-8", errors="ignore"))
+        if isinstance(parsed, dict):
+            for key in ("error", "message", "detail"):
+                value = parsed.get(key)
+                if isinstance(value, str):
+                    cleaned = " ".join(value.split())
+                    if cleaned:
+                        if len(cleaned) > REMOTE_SYNC_MAX_ERROR_LEN:
+                            return cleaned[:REMOTE_SYNC_MAX_ERROR_LEN] + "…"
+                        return cleaned
+    except ValueError:
+        pass
+    text = " ".join(limited.decode("utf-8", errors="ignore").split())
+    if not text:
+        return None
+    if len(text) > REMOTE_SYNC_MAX_ERROR_LEN:
+        return text[:REMOTE_SYNC_MAX_ERROR_LEN] + "…"
+    return text
+
+
+def push_remote_sync_payload(payload, endpoint_url, token="", opener=None):
+    valid_url, error_message = validate_sync_url(endpoint_url)
+    if error_message is not None:
+        raise RemoteSyncError(error_message)
+
+    trimmed_token, token_error = validate_sync_token(token)
+    if token_error is not None:
+        raise RemoteSyncError(token_error)
+
+    device_id = payload["device"]["device_id"]
+    if not _is_valid_device_id(device_id):
+        raise RemoteSyncError("设备 ID 格式无效")
+
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "User-Agent": f'AntigravityUsageBar/{payload["device"]["client_version"]} ({payload["device"]["platform"]})',
+        "X-Usage-Schema-Version": str(payload["schema_version"]),
+        "X-Device-Id": device_id,
+    }
+    if trimmed_token:
+        headers["Authorization"] = f"Bearer {trimmed_token}"
+
+    request = urllib_request.Request(valid_url, data=body, headers=headers, method="POST")
+    if opener is None:
+        opener = urllib_request.build_opener(
+            _SyncNoRedirectHandler(),
+            urllib_request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+
+    try:
+        with opener.open(request, timeout=REMOTE_SYNC_TIMEOUT) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            if 200 <= status <= 299:
+                return {"status_code": status, "event_id": payload["event_id"]}
+            detail = _extract_sync_error_detail(response.read(REMOTE_SYNC_MAX_ERROR_BYTES))
+            if 300 <= status <= 399:
+                raise RemoteSyncError(f"服务器返回重定向（HTTP {status}），请填写最终接收地址", status_code=status)
+            if status in (401, 403):
+                suffix = f"：{detail}" if detail else "，请检查 Token"
+                raise RemoteSyncError(f"鉴权失败（HTTP {status}）{suffix}", status_code=status, is_auth_error=True)
+            suffix = f"：{detail}" if detail else ""
+            raise RemoteSyncError(f"服务端返回异常（HTTP {status}）{suffix}", status_code=status)
+    except urllib_error.HTTPError as error:
+        status = error.code
+        try:
+            body_bytes = error.read(REMOTE_SYNC_MAX_ERROR_BYTES)
+        except (OSError, http.client.HTTPException):
+            body_bytes = b""
+        detail = _extract_sync_error_detail(body_bytes)
+        if 300 <= status <= 399:
+            raise RemoteSyncError(f"服务器返回重定向（HTTP {status}），请填写最终接收地址", status_code=status) from None
+        if status in (401, 403):
+            suffix = f"：{detail}" if detail else "，请检查 Token"
+            raise RemoteSyncError(f"鉴权失败（HTTP {status}）{suffix}", status_code=status, is_auth_error=True) from None
+        suffix = f"：{detail}" if detail else ""
+        raise RemoteSyncError(f"服务端拒绝（HTTP {status}）{suffix}", status_code=status) from None
+    except urllib_error.URLError as error:
+        reason = error.reason
+        if isinstance(reason, TimeoutError) or isinstance(reason, socket.timeout):
+            raise RemoteSyncError("连接超时（超过 10 秒）") from None
+        if isinstance(reason, ssl.SSLError):
+            raise RemoteSyncError(f"TLS 证书校验失败：{reason}") from None
+        raise RemoteSyncError(f"无法连接到服务器：{reason}") from None
+    except (TimeoutError, socket.timeout):
+        raise RemoteSyncError("连接超时（超过 10 秒）") from None
+    except (http.client.HTTPException, ValueError) as error:
+        raise RemoteSyncError(f"HTTP 协议或请求异常：{error}") from None
+    except OSError as error:
+        raise RemoteSyncError(f"网络错误：{error}") from None
+
+
+def _persist_account_cache_if_needed(
+    config_path,
+    accounts,
+    observed_at_iso,
+    create_if_missing=True,
+    fallback_device_id=None,
+):
+    """Persists latest observed live accounts under file lock without overwriting corrupt configs.
+    Returns `(written: bool, new_mtime_ns: int | None)`.
+    """
+    normalized = _normalize_cached_accounts(accounts)
+    if not normalized:
+        return False, None
+    path = remote_sync_config_path(config_path)
+    try:
+        with _remote_sync_lock(path):
+            file_exists = path.exists() or path.is_symlink()
+            if file_exists:
+                stored, load_error = load_remote_sync_config_checked(path, create_if_missing=False)
+                if load_error is not None:
+                    return False, None
+            else:
+                if not create_if_missing:
+                    return False, None
+                stored = default_remote_sync_config(device_id=fallback_device_id)
+
+            if file_exists and stored.get("cached_accounts") == normalized and stored.get("account_observed_at"):
+                try:
+                    prev_dt = datetime.fromisoformat(stored["account_observed_at"])
+                    curr_dt = datetime.fromisoformat(observed_at_iso)
+                    if (curr_dt - prev_dt).total_seconds() < 3600:
+                        return False, None
+                except ValueError:
+                    pass
+            stored["cached_accounts"] = normalized
+            stored["account_observed_at"] = observed_at_iso
+            save_remote_sync_config(stored, path)
+            try:
+                return True, path.stat().st_mtime_ns
+            except OSError:
+                return True, None
+    except OSError:
+        return False, None
+
+
+class RemoteSyncWorker(Thread):
+    """Background pusher owned by `agy-usage serve`, decoupled from the 5s local scan loop."""
+
+    def __init__(self, root, timezone, stopped, config_path=None, opener=None):
+        super().__init__(name="agy-remote-sync", daemon=True)
+        self.root = root
+        self.timezone = timezone
+        self.stopped = stopped
+        self.config_path = remote_sync_config_path(config_path)
+        self.opener = opener
+        self._lock = Lock()
+        self._cache = None
+        self._read_failures = 0
+        self._has_data = Event()
+
+    def update_cache(self, cache_copy, read_failures):
+        with self._lock:
+            self._cache = cache_copy
+            self._read_failures = read_failures
+        self._has_data.set()
+
+    def _config_mtime(self):
+        try:
+            return self.config_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _snapshot_cache(self):
+        with self._lock:
+            if self._cache is None:
+                return None, 0
+            return dict(self._cache), self._read_failures
+
+    def _ensure_persisted_device_id(self, candidate_config):
+        """Persists a stable device_id once when sync is enabled via env vars without a config file."""
+        try:
+            with _remote_sync_lock(self.config_path):
+                if self.config_path.exists() or self.config_path.is_symlink():
+                    loaded, load_error = load_remote_sync_config_checked(self.config_path, create_if_missing=False)
+                    if load_error is None:
+                        return loaded, self._config_mtime()
+                    return candidate_config, self._config_mtime()
+                saved = save_remote_sync_config(candidate_config, self.config_path)
+                return saved, self._config_mtime()
+        except OSError:
+            return candidate_config, self._config_mtime()
+
+    def run(self):
+        consecutive_failures = 0
+        last_mtime = object()
+        cached_base_config = None
+        config_load_error = None
+        tried_persist_missing = False
+        has_sent_startup = False
+        next_push_at = 0.0
+
+        while not self.stopped.is_set():
+            try:
+                current_mtime = self._config_mtime()
+                if current_mtime != last_mtime or cached_base_config is None:
+                    if current_mtime is None:
+                        # Keep a stable in-memory device_id when no config file exists yet.
+                        if cached_base_config is None or config_load_error is not None:
+                            cached_base_config = default_remote_sync_config()
+                        config_load_error = None
+                        tried_persist_missing = False
+                    else:
+                        loaded, load_error = load_remote_sync_config_checked(
+                            self.config_path, create_if_missing=False
+                        )
+                        if load_error is not None:
+                            config_load_error = load_error
+                            if cached_base_config is None:
+                                cached_base_config = loaded
+                        else:
+                            cached_base_config = loaded
+                            config_load_error = None
+                    if last_mtime is not None or current_mtime is not None:
+                        consecutive_failures = 0
+                        next_push_at = 0.0
+                    last_mtime = current_mtime
+
+                effective = resolve_effective_sync_config(cached_base_config)
+                valid_url, _ = validate_sync_url(effective["endpoint_url"])
+                if not effective["enabled"] or valid_url is None or config_load_error is not None:
+                    has_sent_startup = False
+                    next_push_at = 0.0
+                    self.stopped.wait(2.0)
+                    continue
+
+                if current_mtime is None and not tried_persist_missing:
+                    # Sync was enabled (e.g. via env vars) before a config file existed; persist device_id once.
+                    tried_persist_missing = True
+                    cached_base_config, persisted_mtime = self._ensure_persisted_device_id(cached_base_config)
+                    last_mtime = persisted_mtime
+                    effective = resolve_effective_sync_config(cached_base_config)
+
+                if not self._has_data.is_set():
+                    self.stopped.wait(1.0)
+                    continue
+
+                now_mono = monotonic()
+                if next_push_at > now_mono:
+                    self.stopped.wait(min(2.0, next_push_at - now_mono))
+                    continue
+
+                cache_copy, read_failures = self._snapshot_cache()
+                if cache_copy is None:
+                    self.stopped.wait(1.0)
+                    continue
+
+                trigger = "scheduled" if has_sent_startup else "startup"
+                now_dt = datetime.now(self.timezone)
+                live_accounts = current_accounts(self.root)
+                if live_accounts:
+                    observed_iso = format_iso_shanghai(now_dt, self.timezone)
+                    written, written_mtime = _persist_account_cache_if_needed(
+                        self.config_path,
+                        live_accounts,
+                        observed_iso,
+                        create_if_missing=True,
+                        fallback_device_id=cached_base_config["device_id"],
+                    )
+                    if written and written_mtime is not None and self._config_mtime() == written_mtime:
+                        last_mtime = written_mtime
+                    cached_base_config["cached_accounts"] = _normalize_cached_accounts(live_accounts)
+                    cached_base_config["account_observed_at"] = observed_iso
+                    effective["cached_accounts"] = cached_base_config["cached_accounts"]
+                    effective["account_observed_at"] = observed_iso
+
+                usage_data = build_remote_usage(cache_copy, read_failures, now_dt, self.timezone)
+                payload = build_remote_sync_payload(
+                    effective,
+                    usage_data,
+                    self.timezone,
+                    live_accounts=live_accounts,
+                    live_observed_at=now_dt if live_accounts else None,
+                    trigger=trigger,
+                    now=now_dt,
+                )
+
+                try:
+                    result = push_remote_sync_payload(
+                        payload,
+                        effective["endpoint_url"],
+                        effective["token"],
+                        opener=self.opener,
+                    )
+                    has_sent_startup = True
+                    consecutive_failures = 0
+                    save_remote_sync_state({
+                        "status": "ok",
+                        "last_attempt_at": payload["sent_at"],
+                        "last_success_at": payload["sent_at"],
+                        "last_status_code": result["status_code"],
+                        "last_error": None,
+                        "consecutive_failures": 0,
+                        "trigger": trigger,
+                    }, self.config_path)
+                except RemoteSyncError as error:
+                    has_sent_startup = True
+                    consecutive_failures += 1
+                    previous = load_remote_sync_state(self.config_path)
+                    save_remote_sync_state({
+                        "status": "error",
+                        "last_attempt_at": payload["sent_at"],
+                        "last_success_at": previous.get("last_success_at"),
+                        "last_status_code": error.status_code,
+                        "last_error": error.message,
+                        "consecutive_failures": consecutive_failures,
+                        "trigger": trigger,
+                    }, self.config_path)
+                    print(f"agy-usage serve sync: {error.message}", file=sys.stderr)
+
+                delay = remote_sync_backoff_seconds(effective["interval_minutes"], consecutive_failures)
+                next_push_at = monotonic() + delay
+            except Exception as error:
+                # Never let an unexpected error terminate the background sync thread.
+                consecutive_failures += 1
+                interval = (
+                    cached_base_config.get("interval_minutes", REMOTE_SYNC_DEFAULT_INTERVAL)
+                    if isinstance(cached_base_config, dict)
+                    else REMOTE_SYNC_DEFAULT_INTERVAL
+                )
+                print(f"agy-usage serve sync unexpected error: {error}", file=sys.stderr)
+                next_push_at = monotonic() + remote_sync_backoff_seconds(interval, consecutive_failures)
+                self.stopped.wait(2.0)
+
+
+def run_sync_command(argv):
+    parser = argparse.ArgumentParser(
+        prog="agy-usage sync",
+        description="配置或执行远程用量推送（Schema v1）",
+    )
+    subparsers = parser.add_subparsers(dest="action")
+
+    def add_common(sub):
+        sub.add_argument("--gemini-root", type=Path, default=Path.home() / ".gemini",
+                         help="Antigravity 数据目录，默认 ~/.gemini")
+        sub.add_argument("--config", type=Path, default=None,
+                         help="指定远程推送配置文件路径，默认 ~/.config/agy-usage/remote-sync.json")
+        sub.add_argument("--json", action="store_true", help="输出 JSON")
+
+    status_parser = subparsers.add_parser("status", help="查看当前推送配置与最近同步状态")
+    add_common(status_parser)
+
+    config_parser = subparsers.add_parser("config", help="修改远程推送配置")
+    add_common(config_parser)
+    toggle = config_parser.add_mutually_exclusive_group()
+    toggle.add_argument("--enable", action="store_true", help="开启后台定时推送")
+    toggle.add_argument("--disable", action="store_true", help="关闭后台定时推送")
+    config_parser.add_argument("--url", type=str, default=None, help="完整接收地址（http:// 或 https://）")
+    token_group = config_parser.add_mutually_exclusive_group()
+    token_group.add_argument("--token", type=str, default=None, help="可选 Bearer Token")
+    token_group.add_argument("--token-stdin", action="store_true", help="从标准输入读取 Bearer Token，避免进入 shell 历史")
+    token_group.add_argument("--clear-token", action="store_true", help="清空已保存的 Token")
+    config_parser.add_argument("--interval", type=int, default=None, help="推送周期（分钟，推荐 1/5/15/30/60）")
+    member_group = config_parser.add_mutually_exclusive_group()
+    member_group.add_argument("--member", type=str, default=None, help="可选家庭组成员显示名")
+    member_group.add_argument("--clear-member", action="store_true", help="清空成员显示名")
+    device_group = config_parser.add_mutually_exclusive_group()
+    device_group.add_argument("--device", type=str, default=None, help="可选设备备注名")
+    device_group.add_argument("--clear-device", action="store_true", help="清空设备备注名")
+
+    push_parser = subparsers.add_parser("push", help="立即推送一次当前本机用量快照")
+    add_common(push_parser)
+    push_parser.add_argument("--dry-run", action="store_true", help="仅输出完整 JSON Payload，不发起网络请求")
+    push_parser.add_argument("--test", action="store_true", help="将 trigger 标记为 test 进行连接测试")
+
+    args = parser.parse_args(argv)
+    if not args.action:
+        parser.print_help()
+        return 1
+
+    config_path = remote_sync_config_path(args.config)
+
+    if args.action == "config":
+        raw_token_update = None
+        if args.token is not None:
+            raw_token_update = args.token
+        elif args.token_stdin:
+            raw_token_update = sys.stdin.read()
+        if raw_token_update is not None:
+            valid_token, token_error = validate_sync_token(raw_token_update)
+            if token_error is not None:
+                print(f"agy-usage sync: {token_error}", file=sys.stderr)
+                return 1
+        else:
+            valid_token = None
+
+        if args.url is not None:
+            url_trimmed = args.url.strip()
+            if url_trimmed:
+                valid_url, error = validate_sync_url(url_trimmed)
+                if error is not None:
+                    print(f"agy-usage sync: {error}", file=sys.stderr)
+                    return 1
+            else:
+                valid_url = ""
+        else:
+            valid_url = None
+
+        if args.interval is not None and not (1 <= args.interval <= 1440):
+            print("agy-usage sync: 推送周期需在 1 到 1440 分钟之间", file=sys.stderr)
+            return 1
+
+        try:
+            with _remote_sync_lock(config_path):
+                # Avoid nested lock acquisition when the file does not exist yet; we save below.
+                config, load_error = load_remote_sync_config_checked(config_path, create_if_missing=False)
+                if load_error is not None:
+                    print(f"agy-usage sync: {load_error}", file=sys.stderr)
+                    return 1
+                if args.enable:
+                    config["enabled"] = True
+                if args.disable:
+                    config["enabled"] = False
+                if valid_url is not None:
+                    config["endpoint_url"] = valid_url
+                if valid_token is not None:
+                    config["token"] = valid_token
+                elif args.clear_token:
+                    config["token"] = ""
+                if args.interval is not None:
+                    config["interval_minutes"] = args.interval
+                if args.member is not None:
+                    config["member_display_name"] = args.member.strip()
+                elif args.clear_member:
+                    config["member_display_name"] = ""
+                if args.device is not None:
+                    config["device_label"] = args.device.strip()
+                elif args.clear_device:
+                    config["device_label"] = ""
+                saved = save_remote_sync_config(config, config_path)
+        except OSError as error:
+            print(f"agy-usage sync: 保存配置失败：{error}", file=sys.stderr)
+            return 1
+
+        summary = {
+            "config_path": str(config_path),
+            "enabled": saved["enabled"],
+            "endpoint_url": saved["endpoint_url"],
+            "token_configured": bool(saved["token"]),
+            "token_masked": mask_secret(saved["token"]),
+            "interval_minutes": saved["interval_minutes"],
+            "member_display_name": saved["member_display_name"] or None,
+            "device_label": saved["device_label"] or None,
+            "device_id": saved["device_id"],
+        }
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(f'已保存推送配置：{config_path}')
+            print(f'状态：{"已开启" if saved["enabled"] else "未开启"} · 周期：{saved["interval_minutes"]} 分钟')
+            print(f'地址：{saved["endpoint_url"] or "（未填写）"}')
+            if saved["token"]:
+                print(f'Token：{mask_secret(saved["token"])}')
+                if saved["endpoint_url"].lower().startswith("http://"):
+                    print("提示：当前为 HTTP 明文传输，建议仅在内网或 Tailscale 内携带 Token")
+            print(f'设备 ID：{saved["device_id"]}')
+        return 0
+
+    if args.action == "status":
+        stored, load_error = load_remote_sync_config_checked(config_path, create_if_missing=True)
+        effective = resolve_effective_sync_config(stored)
+        state = load_remote_sync_state(config_path)
+        valid_url, url_error = validate_sync_url(effective["endpoint_url"])
+        _, token_error = validate_sync_token(effective["token"])
+        info = {
+            "config_path": str(config_path),
+            "config_error": load_error,
+            "enabled": effective["enabled"],
+            "endpoint_url": effective["endpoint_url"],
+            "url_valid": valid_url is not None,
+            "url_error": url_error if effective["endpoint_url"].strip() else None,
+            "token_configured": bool(effective["token"].strip()),
+            "token_masked": mask_secret(effective["token"]),
+            "token_error": token_error,
+            "interval_minutes": effective["interval_minutes"],
+            "member_display_name": effective["member_display_name"] or None,
+            "device_label": effective["device_label"] or None,
+            "device_id": effective["device_id"],
+            "cached_accounts": effective["cached_accounts"],
+            "account_observed_at": effective["account_observed_at"],
+            "last_sync": state or None,
+        }
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(f'配置文件  {config_path}')
+            if load_error:
+                print(f'配置异常  {load_error}')
+            print(f'定时推送  {"已开启" if effective["enabled"] else "未开启"}（周期 {effective["interval_minutes"]} 分钟）')
+            print(f'服务地址  {effective["endpoint_url"] or "（未填写）"}')
+            print(f'鉴权密钥  {mask_secret(effective["token"]) if effective["token"].strip() else "未设置"}')
+            if token_error:
+                print(f'密钥异常  {token_error}')
+            print(f'设备标识  {effective["device_id"]}' + (f'（{effective["device_label"]}）' if effective["device_label"] else ""))
+            if effective["member_display_name"]:
+                print(f'成员备注  {effective["member_display_name"]}')
+            if state:
+                status_label = "成功" if state.get("status") == "ok" else "失败"
+                code = state.get("last_status_code")
+                code_text = f" · HTTP {code}" if code is not None else ""
+                print(f'最近同步  {status_label}{code_text} · {state.get("last_attempt_at") or "—"}')
+                if state.get("last_error"):
+                    print(f'失败原因  {state["last_error"]}')
+            else:
+                print("最近同步  尚未推送")
+        return 1 if load_error else 0
+
+    if args.action == "push":
+        try:
+            timezone = ZoneInfo(REMOTE_SYNC_TIMEZONE)
+        except ZoneInfoNotFoundError:
+            print("无法读取 Asia/Shanghai 时区，请安装系统 tzdata。", file=sys.stderr)
+            return 1
+
+        stored, load_error = load_remote_sync_config_checked(config_path, create_if_missing=True)
+        if load_error is not None:
+            if args.json:
+                print(json.dumps({"ok": False, "error": load_error}, ensure_ascii=False, indent=2))
+            else:
+                print(f"推送失败：{load_error}", file=sys.stderr)
+            return 1
+
+        effective = resolve_effective_sync_config(stored)
+        if not args.dry_run:
+            _, url_error = validate_sync_url(effective["endpoint_url"])
+            _, token_error = validate_sync_token(effective["token"])
+            precheck_error = url_error or token_error
+            if precheck_error is not None:
+                if args.json:
+                    print(json.dumps({
+                        "ok": False,
+                        "status_code": None,
+                        "error": precheck_error,
+                    }, ensure_ascii=False, indent=2))
+                else:
+                    print(f"推送失败：{precheck_error}", file=sys.stderr)
+                return 1
+
+        root = args.gemini_root.expanduser().absolute()
+        now = datetime.now(timezone)
+        scanner = Scanner(root)
+        scanner.scan(now)
+        usage_data = build_remote_usage(scanner.cache, sum(scanner.last_failures.values()), now, timezone)
+        live_accounts = current_accounts(root)
+        if live_accounts:
+            observed_iso = format_iso_shanghai(now, timezone)
+            _persist_account_cache_if_needed(
+                config_path,
+                live_accounts,
+                observed_iso,
+                create_if_missing=True,
+                fallback_device_id=effective["device_id"],
+            )
+            effective["cached_accounts"] = _normalize_cached_accounts(live_accounts)
+            effective["account_observed_at"] = observed_iso
+
+        trigger = "test" if args.test else "manual"
+        payload = build_remote_sync_payload(
+            effective,
+            usage_data,
+            timezone,
+            live_accounts=live_accounts,
+            live_observed_at=now if live_accounts else None,
+            trigger=trigger,
+            now=now,
+        )
+
+        if args.dry_run:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        try:
+            result = push_remote_sync_payload(payload, effective["endpoint_url"], effective["token"])
+            save_remote_sync_state({
+                "status": "ok",
+                "last_attempt_at": payload["sent_at"],
+                "last_success_at": payload["sent_at"],
+                "last_status_code": result["status_code"],
+                "last_error": None,
+                "consecutive_failures": 0,
+                "trigger": trigger,
+            }, config_path)
+            if args.json:
+                print(json.dumps({
+                    "ok": True,
+                    "status_code": result["status_code"],
+                    "event_id": result["event_id"],
+                    "sent_at": payload["sent_at"],
+                    "device_id": payload["device"]["device_id"],
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(f'推送成功（HTTP {result["status_code"]}）· event_id={result["event_id"]}')
+            return 0
+        except RemoteSyncError as error:
+            previous = load_remote_sync_state(config_path)
+            save_remote_sync_state({
+                "status": "error",
+                "last_attempt_at": payload["sent_at"],
+                "last_success_at": previous.get("last_success_at"),
+                "last_status_code": error.status_code,
+                "last_error": error.message,
+                "consecutive_failures": int(previous.get("consecutive_failures") or 0) + 1,
+                "trigger": trigger,
+            }, config_path)
+            if args.json:
+                print(json.dumps({
+                    "ok": False,
+                    "status_code": error.status_code,
+                    "error": error.message,
+                    "event_id": payload["event_id"],
+                    "sent_at": payload["sent_at"],
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(f"推送失败：{error.message}", file=sys.stderr)
+            return 1
+
+    return 1
 
 
 # ---- Self-updater ---------------------------------------------------------------------------
@@ -3025,9 +4318,12 @@ def show_dashboard(root, timezone, usage_range, source):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "sync":
+        return run_sync_command(sys.argv[2:])
+
     parser = argparse.ArgumentParser(prog="agy-usage", description="查看本机 Antigravity 用量")
-    parser.add_argument("command", nargs="?", choices=("account", "serve", "update"),
-                        help="account 查看当前账号，serve 启动后台采集进程，update 检查或安装新版本")
+    parser.add_argument("command", nargs="?", choices=("account", "serve", "sync", "update"),
+                        help="account 查看当前账号，serve 启动后台采集与推送进程，sync 管理远程推送，update 检查或安装新版本")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {APP_VERSION}")
     parser.add_argument("--range", choices=RANGES, default="today", help="用量时间范围，默认 today")
     parser.add_argument("--source", choices=("all", *SOURCES), default="all", help="用量来源，默认 all")
@@ -3041,6 +4337,8 @@ def main():
     parser.add_argument("--gemini-root", type=Path, default=Path.home() / ".gemini",
                         help="Antigravity 数据目录，默认 ~/.gemini")
     args = parser.parse_args()
+    if args.command == "sync":
+        parser.error("sync 子命令需放在参数首位，例如：agy-usage sync status / config / push")
     if args.command == "update":
         return run_update_command(args)
 
