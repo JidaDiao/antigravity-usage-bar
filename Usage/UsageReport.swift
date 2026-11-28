@@ -139,6 +139,8 @@ struct UsageReport: Equatable, Sendable {
     let tasks: [UsageTask]
     let series: [UsagePoint]
     let chartInterval: Range<Date>?
+    /// Per-bucket subtotals keyed by bucket start (hour for today, day otherwise); drives chart hover details.
+    let bucketSubtotals: [Date: UsageSubtotal]
 
     private struct SessionAccumulator {
         let key: SessionKey
@@ -159,7 +161,7 @@ struct UsageReport: Equatable, Sendable {
         var overall = UsageSubtotal()
         var models: [String?: UsageSubtotal] = [:]
         var sources: [String?: UsageSubtotal] = [:]
-        var buckets: [Date: Decimal] = [:]
+        var buckets: [Date: UsageSubtotal] = [:]
         var sessions: [SessionKey: SessionAccumulator] = [:]
         var sessionPrompts: [SessionKey: Int] = [:]
 
@@ -175,7 +177,7 @@ struct UsageReport: Equatable, Sendable {
             models[response.model, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             sources[response.source.rawValue, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             if let start = calendar.dateInterval(of: range.chartUnit, for: response.time)?.start {
-                buckets[start, default: 0] += response.tokens.total
+                buckets[start, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             }
 
             let key = SessionKey(source: response.source, sessionID: response.sessionID)
@@ -215,7 +217,8 @@ struct UsageReport: Equatable, Sendable {
         self.models = Self.sortedGroups(models)
         self.sources = Self.sortedGroups(sources)
         self.tasks = Self.buildTasks(sessions: sessions, metadata: sessionMetadata)
-        series = buckets.map { UsagePoint(time: $0.key, total: $0.value) }.sorted { $0.time < $1.time }
+        bucketSubtotals = buckets
+        series = buckets.map { UsagePoint(time: $0.key, total: $0.value.tokens.total) }.sorted { $0.time < $1.time }
         if let interval {
             chartInterval = interval
         } else if let first = series.first,
@@ -366,5 +369,78 @@ struct UsageReport: Equatable, Sendable {
         guard !sessionID.isEmpty else { return "未命名会话" }
         let prefix = String(sessionID.prefix(8))
         return "会话 \(prefix)"
+    }
+}
+
+enum UsageChartUnit: Sendable {
+    case hour
+    case day
+    case week
+}
+
+struct UsageChartBucket: Identifiable, Equatable, Sendable {
+    let start: Date
+    let end: Date
+    let subtotal: UsageSubtotal
+    let isCurrent: Bool
+    let isFuture: Bool
+
+    var id: Date { start }
+}
+
+struct UsageChart: Equatable, Sendable {
+    let unit: UsageChartUnit
+    let buckets: [UsageChartBucket]
+
+    static let empty = UsageChart(unit: .day, buckets: [])
+}
+
+extension UsageReport {
+    /// Beyond this many days the "all" range switches to weekly bars so each bar stays readable.
+    static let maxDailyChartBuckets = 45
+    private static let maxChartBuckets = 400
+
+    /// Continuous buckets across the chart interval, including empty and future slots.
+    func chart(range: UsageRange, now: Date, calendar: Calendar = UsageCalendar.shanghai) -> UsageChart {
+        guard let interval = chartInterval else { return .empty }
+
+        var unit: UsageChartUnit = range == .today ? .hour : .day
+        var lowerBound = interval.lowerBound
+        if unit == .day,
+           let days = calendar.dateComponents([.day], from: interval.lowerBound, to: interval.upperBound).day,
+           days > Self.maxDailyChartBuckets,
+           let weekStart = calendar.dateInterval(of: .weekOfYear, for: interval.lowerBound)?.start {
+            unit = .week
+            lowerBound = weekStart
+        }
+
+        let component: Calendar.Component
+        switch unit {
+        case .hour: component = .hour
+        case .day: component = .day
+        case .week: component = .weekOfYear
+        }
+
+        let entries = bucketSubtotals.sorted { $0.key < $1.key }
+        var buckets: [UsageChartBucket] = []
+        var cursor = lowerBound
+        while cursor < interval.upperBound,
+              buckets.count < Self.maxChartBuckets,
+              let next = calendar.date(byAdding: component, value: 1, to: cursor),
+              next > cursor {
+            var subtotal = UsageSubtotal()
+            for entry in entries where entry.key >= cursor && entry.key < next {
+                subtotal.merge(entry.value)
+            }
+            buckets.append(UsageChartBucket(
+                start: cursor,
+                end: next,
+                subtotal: subtotal,
+                isCurrent: cursor <= now && now < next,
+                isFuture: cursor > now
+            ))
+            cursor = next
+        }
+        return UsageChart(unit: unit, buckets: buckets)
     }
 }

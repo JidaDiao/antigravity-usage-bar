@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
+import Observation
 import ServiceManagement
-import SwiftUI
 
 @main
 enum AntigravityEntryPoint {
@@ -11,7 +11,11 @@ enum AntigravityEntryPoint {
         let arguments = Array(CommandLine.arguments.dropFirst())
         let register = arguments == ["--register-login-item"]
         guard register || arguments == ["--unregister-login-item"] else {
-            AntigravityUsageApp.main()
+            let app = NSApplication.shared
+            let delegate = UsageAppDelegate()
+            app.delegate = delegate
+            app.setActivationPolicy(.accessory)
+            withExtendedLifetime(delegate) { app.run() }
             return
         }
 
@@ -45,33 +49,13 @@ enum AntigravityEntryPoint {
     }
 }
 
-struct AntigravityUsageApp: App {
-    @NSApplicationDelegateAdaptor(UsageAppDelegate.self) private var delegate
-
-    var body: some Scene {
-        MenuBarExtra {
-            UsagePanel(store: delegate.store)
-                .preferredColorScheme(.dark)
-        } label: {
-            if let icon = NSImage(systemSymbolName: "gauge.medium", accessibilityDescription: "Antigravity Usage Bar") {
-                Image(nsImage: template(icon))
-                    .accessibilityLabel("Antigravity Usage Bar")
-            }
-        }
-        .menuBarExtraStyle(.window)
-    }
-
-    private func template(_ image: NSImage) -> NSImage {
-        image.isTemplate = true
-        return image
-    }
-}
-
 @MainActor
 final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     let store = UsageStore()
+    private var statusController: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        statusController = StatusItemController(store: store)
         store.start()
     }
 }
@@ -88,6 +72,13 @@ final class UsageStore {
     private(set) var snapshot: UsageSnapshot?
     private(set) var appAccounts: [AppAccountIdentity]?
     private(set) var isRefreshing = false
+    /// Last time a refresh finished, whether or not anything changed.
+    private(set) var lastChecked: Date?
+    /// Increments whenever a new snapshot replaces the previous one.
+    private(set) var snapshotTick = 0
+    /// Increments when today's token total grows; drives the menu bar needle and hero flash.
+    private(set) var usageIncreaseTick = 0
+    var onSnapshotChange: (@MainActor () -> Void)?
 
     func start() {
         guard pollingTask == nil else { return }
@@ -130,7 +121,15 @@ final class UsageStore {
             }
             async let accounts = shouldRefreshAccount ? accountReader.currentAccounts() : nil
             if let next = await scanner.refresh() {
+                let previousToday = snapshot?.reports[.today]?.overall.tokens.total
                 snapshot = next
+                snapshotTick += 1
+                if let previousToday,
+                   let today = next.reports[.today]?.overall.tokens.total,
+                   today > previousToday {
+                    usageIncreaseTick += 1
+                }
+                onSnapshotChange?()
             }
             if let accounts = await accounts {
                 appAccounts = accounts
@@ -143,5 +142,6 @@ final class UsageStore {
             }
             break
         }
+        lastChecked = .now
     }
 }

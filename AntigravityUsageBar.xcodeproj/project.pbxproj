@@ -22,6 +22,12 @@
 		100000000000000000000014 /* TokenFormatter.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000012 /* TokenFormatter.swift */; };
 		100000000000000000000015 /* SessionMetadataReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* SessionMetadataReader.swift */; };
 		100000000000000000000016 /* SessionMetadataReader.swift in Tests */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* SessionMetadataReader.swift */; };
+		100000000000000000000017 /* PanelComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000014 /* PanelComponents.swift */; };
+		100000000000000000000018 /* PanelRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000015 /* PanelRows.swift */; };
+		100000000000000000000019 /* PanelChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000016 /* PanelChrome.swift */; };
+		100000000000000000000020 /* StatusItemController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000017 /* StatusItemController.swift */; };
+		100000000000000000000021 /* ModelDisplayName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000018 /* ModelDisplayName.swift */; };
+		100000000000000000000022 /* ModelDisplayName.swift in Tests */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000018 /* ModelDisplayName.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,6 +44,11 @@
 		200000000000000000000011 /* AppAccountReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAccountReader.swift; sourceTree = "<group>"; };
 		200000000000000000000012 /* TokenFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TokenFormatter.swift; sourceTree = "<group>"; };
 		200000000000000000000013 /* SessionMetadataReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMetadataReader.swift; sourceTree = "<group>"; };
+		2000000000000000000000014 /* PanelComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelComponents.swift; sourceTree = "<group>"; };
+		2000000000000000000000015 /* PanelRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelRows.swift; sourceTree = "<group>"; };
+		2000000000000000000000016 /* PanelChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelChrome.swift; sourceTree = "<group>"; };
+		2000000000000000000000017 /* StatusItemController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusItemController.swift; sourceTree = "<group>"; };
+		2000000000000000000000018 /* ModelDisplayName.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDisplayName.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -53,13 +64,13 @@
 		};
 		300000000000000000000002 /* App */ = {
 			isa = PBXGroup;
-			children = (200000000000000000000001, 200000000000000000000002, 200000000000000000000007, 200000000000000000000010);
+			children = (200000000000000000000001, 200000000000000000000002, 2000000000000000000000014, 2000000000000000000000015, 2000000000000000000000016, 2000000000000000000000017, 200000000000000000000007, 200000000000000000000010);
 			path = App;
 			sourceTree = "<group>";
 		};
 		300000000000000000000003 /* Usage */ = {
 			isa = PBXGroup;
-			children = (200000000000000000000003, 200000000000000000000004, 200000000000000000000005, 200000000000000000000011, 200000000000000000000012, 200000000000000000000013);
+			children = (200000000000000000000003, 200000000000000000000004, 200000000000000000000005, 200000000000000000000011, 200000000000000000000012, 200000000000000000000013, 2000000000000000000000018);
 			path = Usage;
 			sourceTree = "<group>";
 		};
@@ -132,13 +143,13 @@
 		600000000000000000000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000004, 100000000000000000000005, 100000000000000000000011, 100000000000000000000013, 100000000000000000000015);
+			files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000004, 100000000000000000000005, 100000000000000000000011, 100000000000000000000013, 100000000000000000000015, 100000000000000000000017, 100000000000000000000018, 100000000000000000000019, 100000000000000000000020, 100000000000000000000021);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		600000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (100000000000000000000006, 100000000000000000000007, 100000000000000000000008, 100000000000000000000009, 100000000000000000000012, 100000000000000000000014, 100000000000000000000016);
+			files = (100000000000000000000006, 100000000000000000000007, 100000000000000000000008, 100000000000000000000009, 100000000000000000000012, 100000000000000000000014, 100000000000000000000016, 100000000000000000000022);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */

@@ -514,6 +514,63 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
     }
 
+    func testModelDisplayNamesAreReadable() {
+        let cases: [(String?, String, String?, ModelFamily)] = [
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon", "xhigh", .gemini),
+            ("MODEL_GOOGLE_GEMINI_INTERNAL_BYOM", "Gemini Internal", "BYOM", .gemini),
+            ("claude-opus-5-5-high", "Claude Opus 5.5", "high", .claude),
+            ("claude-3-5-sonnet-20241022", "Claude 3.5 Sonnet", nil, .claude),
+            ("models/gemini-2.5-pro", "Gemini 2.5 Pro", nil, .gemini),
+            ("gpt-5.1-codex", "GPT 5.1 Codex", nil, .gpt),
+            ("custom", "Custom", nil, .other),
+            (nil, "未知模型", nil, .other),
+            ("  ", "未知模型", nil, .other),
+        ]
+        for (id, name, variant, family) in cases {
+            let display = ModelDisplayName(id: id)
+            XCTAssertEqual(display.name, name, "\(id ?? "nil")")
+            XCTAssertEqual(display.variant, variant, "\(id ?? "nil")")
+            XCTAssertEqual(display.family, family, "\(id ?? "nil")")
+        }
+    }
+
+    func testTodayChartHasContinuousHourlyBucketsWithCurrentAndFutureFlags() throws {
+        let timestamps = ["2026-01-01T16:00:00Z", "2026-01-01T16:30:00Z", "2026-01-01T17:00:00Z"]
+        let data = timestamps.map { response($0, fields: #","input_tokens":1,"tool_calls":[{"name":"run"}]"#) }
+            .joined(separator: "\n") + "\n"
+        let responses = TranscriptParser.parse(Data(data.utf8), source: .app)
+        let report = UsageReport(responses: responses, range: .today, now: now)
+        let chart = report.chart(range: .today, now: now)
+
+        XCTAssertEqual(chart.unit, .hour)
+        XCTAssertEqual(chart.buckets.count, 24)
+        XCTAssertEqual(chart.buckets[0].subtotal.tokens.total, 2)
+        XCTAssertEqual(chart.buckets[0].subtotal.responses, 2)
+        XCTAssertEqual(chart.buckets[1].subtotal.tokens.total, 1)
+        XCTAssertEqual(chart.buckets.map(\.subtotal.tokens.total).reduce(0, +), report.overall.tokens.total)
+        // now = 2026-01-02 08:00 in Shanghai → bucket 8 is current, later hours are future.
+        XCTAssertEqual(chart.buckets.firstIndex(where: \.isCurrent), 8)
+        XCTAssertFalse(chart.buckets[8].isFuture)
+        XCTAssertTrue(chart.buckets[9].isFuture)
+        XCTAssertFalse(chart.buckets[7].isFuture)
+    }
+
+    func testAllRangeChartSwitchesToWeeksForLongHistories() throws {
+        let timestamps = ["2025-09-01T02:00:00Z", "2025-11-15T02:00:00Z", "2026-01-01T17:00:00Z"]
+        let data = timestamps.map { response($0, fields: #","input_tokens":5"#) }.joined(separator: "\n") + "\n"
+        let responses = TranscriptParser.parse(Data(data.utf8), source: .app)
+        let report = UsageReport(responses: responses, range: .all, now: now)
+        let chart = report.chart(range: .all, now: now)
+
+        XCTAssertEqual(chart.unit, .week)
+        XCTAssertLessThanOrEqual(chart.buckets.count, 20)
+        XCTAssertEqual(chart.buckets.map(\.subtotal.tokens.total).reduce(0, +), 15)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(chart.buckets.first).start, try XCTUnwrap(report.series.first).time)
+
+        let short = UsageReport(responses: Array(responses.suffix(1)), range: .all, now: now)
+        XCTAssertEqual(short.chart(range: .all, now: now).unit, .day)
+    }
+
     private func response(_ timestamp: String, fields: String) -> String {
         #"{"type":"PLANNER_RESPONSE","created_at":"\#(timestamp)","model":"\#(model)"\#(fields)}"#
     }
