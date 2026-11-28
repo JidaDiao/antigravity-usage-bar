@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Usage Bar</h1>
 
 <p align="center">
-  在 <strong>macOS 菜单栏</strong> 或 <strong>Linux 终端（CLI / TUI）</strong> 实时查看 Antigravity Token 用量、任务调用过程与当前 App 登录账号。
+  在 <strong>macOS 菜单栏</strong> 或 <strong>Linux 终端（CLI / TUI）</strong> 实时查看 Antigravity Token 用量、任务调用过程与当前登录账号。
 </p>
 
 <p align="center">
@@ -16,6 +16,31 @@
 
 ## 效果预览
 
+### macOS 菜单栏面板
+
+全新悬浮卡片界面，自动跟随系统深浅色，支持数字滚入、走势图悬停逐时段检视、时间范围与「模型 / 任务 / 来源」切换、子 Agent 逐轮调用过程展开，以及统一账号弹窗与独立设置页。
+
+<p align="center">
+  <img src="docs/macos-panel-demo.gif" width="400" alt="macOS 菜单栏面板动画演示：包含开场数字滚入、悬停走势检视、7 天切换、任务与子 Agent 展开、App 与 CLI 来源拆分、账号弹窗与设置页">
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="33.3%">
+      <img src="docs/menu-bar-preview.png" width="260" alt="macOS 深色总览：总 Token、输入输出缓存构成条、每小时走势与可读模型排行"><br>
+      <sub><b>深色总览与模型排行</b><br>统一 K/M/B/T 单位，悬停查看精确原值</sub>
+    </td>
+    <td align="center" width="33.3%">
+      <img src="docs/menu-bar-tasks-preview.png" width="260" alt="macOS 任务过程视图：展开主任务、子 Agent 分组与逐轮工具调用时间线"><br>
+      <sub><b>任务与调用过程</b><br>父子 Agent 归组，展开查看每轮工具明细</sub>
+    </td>
+    <td align="center" width="33.3%">
+      <img src="docs/menu-bar-light-preview.png" width="260" alt="macOS 浅色外观：自动跟随系统深浅色切换"><br>
+      <sub><b>系统浅色外观</b><br>自动跟随 macOS 深浅色无缝切换</sub>
+    </td>
+  </tr>
+</table>
+
 ### Linux 终端交互式仪表盘（CLI / TUI）
 
 支持大号粗线框数字滚动、小时/按日梯度走势图、逐时段游标检视、`K/M` 与精确个位一键切换、按任务展开主会话与子 Agent 逐轮调用过程，以及侧边快捷键抽屉。
@@ -24,32 +49,17 @@
   <img src="docs/linux-tui-demo.gif" width="820" alt="Linux 终端仪表盘动画演示：包含大号数字入场、走势游标、K/M 与精确切换、任务逐轮调用过程及快捷键抽屉">
 </p>
 
-### macOS 菜单栏面板
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/menu-bar-preview.png" width="350" alt="macOS 深色用量弹窗：总 Token、输入输出缓存拆分、模型与工具调用、走势图与模型排行"><br>
-      <sub><b>总览与模型排行</b>（统一 K/M/B/T 单位，悬停查看精确原值）</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/menu-bar-tasks-preview.png" width="350" alt="macOS 任务过程视图：按任务聚合主会话与子 Agent，并展开逐轮调用与工具明细"><br>
-      <sub><b>任务与调用过程</b>（父子 Agent 归组，展开查看每轮模型与工具）</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center"><em>以上界面截图与终端动画均使用模拟数据生成。</em></p>
+<p align="center"><em>以上界面截图与动画演示均使用模拟数据生成。</em></p>
 
 ---
 
 ## 核心特性
 
-- **专业统一的 Token 单位**：macOS 与 Linux 全界面（总览、输入/输出/缓存拆分、排行榜、走势图 Y 轴）统一采用 `K / M / B / T` 紧凑单位，同时支持一键切换精确个位（macOS 右上角 `K/M` 按钮 + 全字段悬停原值；Linux 仪表盘 `U` 键与 `--exact` 参数）。
+- **专业统一的 Token 单位**：macOS 与 Linux 全界面（总览、输入/输出/缓存拆分、排行榜、走势图 Y 轴）统一采用 `K / M / B / T` 紧凑单位，同时支持一键切换精确个位（macOS 点击总数字或在设置中切换 + 全字段悬停原值；Linux 仪表盘 `U` 键与 `--exact` 参数）。
 - **模型调用与工具调用拆分**：明确区分「模型调用（`PLANNER_RESPONSE` 轮次）」「工具调用（`tool_calls` 次数）」与「用户提问（`USER_INPUT` 次数）」，避免任务内多步并行工具调用带来的口径困惑。
 - **任务与子 Agent 调用过程可查**：只读结合 `conversation_summaries.db` 获取真实会话标题与父子关系，自动将子 Agent 归入所属主任务汇总（无重复计数）；点击/回车可展开逐轮调用明细（时间、`#step`、模型、入/出/缓 Token 及去重工具列表）。
-- **原生双端体验**：macOS 采用 SwiftUI + Charts + ServiceManagement；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
-- **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity App 显示名与邮箱；全部日志与数据库均以只读方式本地处理，不修改文件、不上传外部服务器。
+- **原生双端体验**：macOS 采用 SwiftUI + AppKit 状态栏 + ServiceManagement，面板跟随系统深浅色；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
+- **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity 显示名与邮箱（App 与 CLI 共用同一登录账号，用量统计仍按 App / CLI 独立拆分）；全部日志与数据库均以只读方式本地处理，不修改文件、不上传外部服务器。
 
 ---
 
@@ -59,10 +69,12 @@
 
 启动后点击菜单栏仪表图标即可打开面板：
 
-- **时间范围**：支持「今天」「7 天」「30 天」「全部」，按 `Asia/Shanghai` 日历统计；今天按小时汇总，其余范围按天汇总。
-- **单位与精度**：默认显示 `K / M / B / T`，鼠标悬停任意数字可看精确个位；点击卡片右上角 `K/M` / `精确` 可全局切换显示模式。
+- **时间范围**：支持「今天」「7 天」「30 天」「全部」（键盘 `1`–`4`），按 `Asia/Shanghai` 日历统计；今天按小时汇总，其余按天汇总，「全部」超过 45 天时按周汇总。
+- **走势联动**：鼠标在柱状图上悬停滑动，总数字、输入/输出/缓存构成条和调用次数会切换到该时段。
+- **单位与精度**：默认显示 `K / M / B / T`，鼠标悬停任意数字可看精确个位；点击总数字或在「设置 → 数字格式」中全局切换。
 - **三维度明细**：在「模型」「任务」「来源」之间切换；在「任务」页签点击任意任务可展开该任务的 Token 拆分、子任务分组与逐轮调用过程。
-- **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮可立即更新；底部「登录时启动」由 macOS `SMAppService` 管理。
+- **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮或按 `⌘R` 可立即更新；点头像查看当前登录账号（App 与 CLI 共用同一账号）。「登录时启动」在设置页（`⌘,`）中，由 macOS `SMAppService` 管理。
+- **菜单栏今日用量**：默认在仪表图标旁显示今日 Token，有新用量时指针摆动一次；可在设置中关闭。
 
 ### 构建并安装
 
@@ -134,7 +146,7 @@ agy-usage --range 7d --source app  # 指定初始时间范围与来源
 agy-usage --plain                  # 一次性紧凑文本报告（含按模型 / 按任务 / 按来源）
 agy-usage --plain --exact          # 一次性精确个位文本报告
 agy-usage --range all --json       # 输出 JSON（含 overall、models、sources、tasks）
-agy-usage account                  # 查看当前本机 Antigravity App 显示名与邮箱
+agy-usage account                  # 查看当前本机 Antigravity 登录账号（App 与 CLI 共用）
 agy-usage account --json
 ```
 
