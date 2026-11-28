@@ -1,4 +1,4 @@
-name: Release macOS DMG
+name: Release macOS & Linux CLI
 
 on:
   push:
@@ -51,10 +51,15 @@ jobs:
       - name: Run Linux unit tests
         run: python3 -B -m unittest discover -s Linux -v
 
-      - name: Build macOS Universal DMG
+      - name: Build macOS Universal DMG and ZIP
         run: |
           chmod +x scripts/build-dmg.sh
-          ./scripts/build-dmg.sh --version "${{ steps.meta.outputs.version }}" --output-dir dist
+          ./scripts/build-dmg.sh --version "${{ steps.meta.outputs.version }}" --output-dir dist --zip
+
+      - name: Package standalone CLI script
+        run: |
+          chmod +x scripts/build-cli.sh
+          ./scripts/build-cli.sh --version "${{ steps.meta.outputs.version }}" --output-dir dist
 
       - name: Publish GitHub Release
         env:
@@ -69,12 +74,25 @@ jobs:
           sha_path="${dmg_path}.sha256"
           sha_value="$(awk '{print $1}' "$sha_path")"
 
+          zip_name="Antigravity-Usage-Bar-${VERSION}-macOS.zip"
+          zip_path="dist/${zip_name}"
+          zip_sha_path="${zip_path}.sha256"
+          zip_sha_value="$(awk '{print $1}' "$zip_sha_path")"
+
+          cli_name="agy-usage"
+          cli_path="dist/${cli_name}"
+          cli_sha_path="${cli_path}.sha256"
+          cli_sha_value="$(awk '{print $1}' "$cli_sha_path")"
+
+          assets=("$dmg_path" "$sha_path" "$zip_path" "$zip_sha_path" "$cli_path" "$cli_sha_path")
+
           notes_file="$RUNNER_TEMP/release-notes.md"
           cat > "$notes_file" <<EOF
-          ## macOS 安装包（无需 Xcode）
+          ## macOS 安装与更新（无需 Xcode）
 
           - 系统要求：**macOS 15 或更新版本**（Universal 通用二进制，支持 Apple Silicon 与 Intel）
-          - 下载 \`${dmg_name}\`，双击打开并将 \`Antigravity Usage Bar.app\` 拖入 \`Applications\` 文件夹。
+          - **首次安装**：下载 \`${dmg_name}\`，双击打开并将 \`Antigravity Usage Bar.app\` 拖入 \`Applications\` 文件夹。
+          - **应用内更新**：已安装支持应用内更新的版本可直接点击菜单栏面板中的更新提示，或在「设置 → 更新」点击「立即更新」自动完成下载、校验、替换与重启，无需重新下载 DMG。
 
           ### 首次打开说明
 
@@ -85,28 +103,42 @@ jobs:
           open "/Applications/Antigravity Usage Bar.app"
           \`\`\`
 
+          ## Linux / CLI 安装与更新
+
+          - **一键更新**：已安装支持自更新的版本可直接执行 \`agy-usage update\`（或在交互式 TUI 面板中按 \`V\`），自动完成 SHA-256 校验、原子替换并在运行 systemd 用户服务时自动重启。
+          - **首次安装**：下载本页的 \`${cli_name}\` 到 \`~/.local/bin/agy-usage\` 并赋予执行权限（\`chmod +x ~/.local/bin/agy-usage\`）。
+
           ### 校验值（SHA-256）
 
           \`\`\`text
           ${sha_value}  ${dmg_name}
+          ${zip_sha_value}  ${zip_name}
+          ${cli_sha_value}  ${cli_name}
           \`\`\`
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-              gh release upload "$TAG" "$dmg_path" "$sha_path" --clobber
+              gh release upload "$TAG" "${assets[@]}" --clobber
               gh release edit "$TAG" --notes-file "$notes_file"
             else
               existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-              if grep -Fxq "$dmg_name" <<< "$existing_assets"; then
-                echo "Release $TAG already contains $dmg_name; skipping duplicate upload."
+              missing=0
+              for asset in "$dmg_name" "${dmg_name}.sha256" "$zip_name" "${zip_name}.sha256" "$cli_name" "${cli_name}.sha256"; do
+                if ! grep -Fxq "$asset" <<< "$existing_assets"; then
+                  missing=1
+                  break
+                fi
+              done
+              if [[ "$missing" -eq 0 ]]; then
+                echo "Release $TAG already contains all macOS and CLI assets; skipping duplicate upload."
               else
-                gh release upload "$TAG" "$dmg_path" "$sha_path" --clobber
+                gh release upload "$TAG" "${assets[@]}" --clobber
                 gh release edit "$TAG" --notes-file "$notes_file"
               fi
             fi
           else
-            gh release create "$TAG" "$dmg_path" "$sha_path" \
+            gh release create "$TAG" "${assets[@]}" \
               --target "$GITHUB_SHA" \
               --title "Antigravity Usage Bar $TAG" \
               --notes-file "$notes_file"

@@ -17,6 +17,7 @@ Options:
   --version <ver>         Marketing version (e.g. 1.0.0 or v1.0.0). Defaults to MARKETING_VERSION in Xcode project.
   --build-number <num>    CFBundleVersion build number. Defaults to CURRENT_PROJECT_VERSION in Xcode project.
   --output-dir <dir>      Output directory for .dmg and .sha256 (default: dist).
+  --zip                   Also build a compressed .zip + .sha256 for fast in-app updates.
   --archs "<archs>"       Space-separated architectures (default: "arm64 x86_64").
   --sign-identity <id>    Code signing identity (default: $CODESIGN_IDENTITY or "-" for ad-hoc signing).
   -h, --help              Show this help message.
@@ -39,6 +40,7 @@ read_pbx_setting() {
 VERSION=""
 BUILD_NUMBER=""
 OUTPUT_DIR="$REPO_ROOT/dist"
+BUILD_ZIP=0
 ARCHS="arm64 x86_64"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
@@ -55,6 +57,10 @@ while [[ $# -gt 0 ]]; do
     --output-dir)
       OUTPUT_DIR="${2:?Missing value for --output-dir}"
       shift 2
+      ;;
+    --zip)
+      BUILD_ZIP=1
+      shift
       ;;
     --archs)
       ARCHS="${2:?Missing value for --archs}"
@@ -173,14 +179,21 @@ ln -s /Applications "$STAGE_DIR/Applications"
 
 read -r -a arch_list <<< "$ARCHS"
 if [[ "${#arch_list[@]}" -gt 1 ]]; then
-  DMG_NAME="Antigravity-Usage-Bar-${VERSION}-macOS.dmg"
+  ARTIFACT_BASE="Antigravity-Usage-Bar-${VERSION}-macOS"
 else
-  DMG_NAME="Antigravity-Usage-Bar-${VERSION}-macOS-${arch_list[0]}.dmg"
+  ARTIFACT_BASE="Antigravity-Usage-Bar-${VERSION}-macOS-${arch_list[0]}"
 fi
+DMG_NAME="${ARTIFACT_BASE}.dmg"
 DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
 SHA_PATH="${DMG_PATH}.sha256"
+ZIP_NAME="${ARTIFACT_BASE}.zip"
+ZIP_PATH="$OUTPUT_DIR/$ZIP_NAME"
+ZIP_SHA_PATH="${ZIP_PATH}.sha256"
 
 rm -f "$DMG_PATH" "$SHA_PATH"
+if [[ "$BUILD_ZIP" -eq 1 ]]; then
+  rm -f "$ZIP_PATH" "$ZIP_SHA_PATH"
+fi
 
 echo "==> Creating DMG: $DMG_PATH"
 created=0
@@ -218,12 +231,30 @@ hdiutil verify "$DMG_PATH"
   shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
 )
 
+if [[ "$BUILD_ZIP" -eq 1 ]]; then
+  echo "==> Creating ZIP for in-app updates: $ZIP_PATH"
+  ditto -c -k --keepParent --norsrc "$STAGE_DIR/${APP_NAME}.app" "$ZIP_PATH"
+  unzip -tq "$ZIP_PATH" >/dev/null
+  (
+    cd -- "$OUTPUT_DIR"
+    shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+  )
+fi
+
 DMG_SIZE="$(du -h "$DMG_PATH" | awk '{print $1}')"
 SHA_VALUE="$(awk '{print $1}' "$SHA_PATH")"
 
 echo ""
 echo "Build complete:"
 echo "  DMG:     $DMG_PATH ($DMG_SIZE)"
+if [[ "$BUILD_ZIP" -eq 1 ]]; then
+  ZIP_SIZE="$(du -h "$ZIP_PATH" | awk '{print $1}')"
+  ZIP_SHA_VALUE="$(awk '{print $1}' "$ZIP_SHA_PATH")"
+  echo "  ZIP:     $ZIP_PATH ($ZIP_SIZE)"
+fi
 echo "  Archs:   $ACTUAL_ARCHS"
 echo "  Version: $ACTUAL_VERSION ($BUILD_NUMBER)"
 echo "  SHA-256: $SHA_VALUE"
+if [[ "$BUILD_ZIP" -eq 1 ]]; then
+  echo "  ZIP SHA: $ZIP_SHA_VALUE"
+fi

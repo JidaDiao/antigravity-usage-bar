@@ -59,7 +59,7 @@
 - **模型调用与工具调用拆分**：明确区分「模型调用（`PLANNER_RESPONSE` 轮次）」「工具调用（`tool_calls` 次数）」与「用户提问（`USER_INPUT` 次数）」，避免任务内多步并行工具调用带来的口径困惑。
 - **任务与子 Agent 调用过程可查**：只读结合 `conversation_summaries.db` 获取真实会话标题与父子关系，自动将子 Agent 归入所属主任务汇总（无重复计数）；点击/回车可展开逐轮调用明细（时间、`#step`、模型、入/出/缓 Token 及去重工具列表）。
 - **原生双端体验**：macOS 采用 SwiftUI + AppKit 状态栏 + ServiceManagement，面板跟随系统深浅色；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
-- **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity 显示名与邮箱（App 与 CLI 共用同一登录账号，用量统计仍按 App / CLI 独立拆分）；全部日志与数据库均以只读方式本地处理，不修改文件、不上传外部服务器。
+- **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity 显示名与邮箱（App 与 CLI 共用同一登录账号，用量统计仍按 App / CLI 独立拆分）；全部用量日志与数据库均以只读方式本地处理，不修改文件、不上传外部服务器（macOS 与 CLI 更新功能仅可选向 GitHub Releases 查询发布版本号与下载官方安装包）。
 
 ---
 
@@ -75,6 +75,7 @@
 - **三维度明细**：在「模型」「任务」「来源」之间切换；在「任务」页签点击任意任务可展开该任务的 Token 拆分、子任务分组与逐轮调用过程。
 - **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮或按 `⌘R` 可立即更新；点头像查看当前登录账号（App 与 CLI 共用同一账号）。「登录时启动」在设置页（`⌘,`）中，由 macOS `SMAppService` 管理。
 - **菜单栏今日用量**：默认在仪表图标旁显示今日 Token，有新用量时指针摆动一次；可在设置中关闭。
+- **应用内一键更新**：支持从 GitHub Releases 自动或手动检查新版本；发现新版本后可直接点击面板提示或「设置 → 更新 → 立即更新」，自动完成下载、SHA-256 与签名校验、替换应用包及重启，无需重新下载 DMG（可在设置中关闭自动检查）。
 
 ### 直接下载 DMG 安装（推荐，无需 Xcode）
 
@@ -136,11 +137,11 @@ systemctl --user daemon-reload
 systemctl --user enable --now agy-usage.service
 ```
 
-> 升级旧版安装后，请执行 `systemctl --user restart agy-usage.service` 让后台快照升级到最新格式。
+> 升级旧版安装后，如手动覆盖脚本，请执行 `systemctl --user restart agy-usage.service`；若使用 `agy-usage update`（或在 TUI 中按 `V`），更新完成后会自动校验 SHA-256、原子替换脚本并在后台服务运行时自动重启。
 
 ### 交互式仪表盘快捷键
 
-将 `$HOME/.local/bin` 加入 `PATH` 后直接运行 `agy-usage` 即可进入全屏交互式仪表盘（后台服务未启动时自动回退直读本机日志）：
+将 `$HOME/.local/bin` 加入 `PATH` 后直接运行 `agy-usage` 即可进入全屏交互式仪表盘（后台服务未启动时自动回退直读本机日志；设置环境变量 `AGY_NO_UPDATE_CHECK=1` 可关闭 TUI 启动自动检查更新）：
 
 | 按键 | 操作 |
 | --- | --- |
@@ -152,6 +153,7 @@ systemctl --user enable --now agy-usage.service
 | `↑` `↓` / `k` `j` | 排行焦点：上下选择条目；调用过程焦点：上下滚动步骤与子任务 |
 | `Enter` | 模型/来源：只看选中项走势；任务：展开该任务的「调用过程」视图 |
 | `R` | 立即刷新用量与登录账号 |
+| `V` | 检查更新；发现新版本时一键下载校验、替换并重启仪表盘 |
 | `?` | 打开/关闭侧边快捷键抽屉 |
 | `Esc` / `Q` | 关闭抽屉 / 退出钻取返回全部 / 退出仪表盘 |
 
@@ -165,6 +167,9 @@ agy-usage --plain --exact          # 一次性精确个位文本报告
 agy-usage --range all --json       # 输出 JSON（含 overall、models、sources、tasks）
 agy-usage account                  # 查看当前本机 Antigravity 登录账号（App 与 CLI 共用）
 agy-usage account --json
+agy-usage update --check           # 仅检查 GitHub Releases 是否有新版本（支持 --json）
+agy-usage update                   # 自动下载、校验 SHA-256、替换脚本并重启后台服务
+agy-usage --version                # 查看当前 CLI 版本
 ```
 
 使用 Mac App 的 **Connect over SSH** 连接远端开发机时，用量日志写在 Linux 用户的 `~/.gemini`。在远端安装 `agy-usage` 后，即可直接通过 SSH 别名查看（若远端使用 Bash，建议将 `$HOME/.local/bin` 的 `PATH` 导出放在 `~/.bashrc` 交互式检查之前）：
