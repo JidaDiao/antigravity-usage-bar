@@ -960,10 +960,9 @@ def printable(value):
 def display_accounts(accounts):
     if accounts:
         for account in accounts:
-            print(f'App  {printable(account["name"])}  <{printable(account["email"])}>')
+            print(f'账号  {printable(account["name"])}  <{printable(account["email"])}>')
     else:
-        print("App  当前账号不可用")
-    print("CLI  当前账号不可用")
+        print("账号  当前账号不可用")
 
 
 def public_report(report):
@@ -1595,7 +1594,7 @@ class Dashboard:
 
     def account_line(self, row, left, width, now):
         def build(show_email):
-            parts = [("App  ", "label")]
+            parts = [("账号  ", "label")]
             if self.accounts is None:
                 parts += [(SPINNER[int(now / 0.08) % len(SPINNER)], "accent"), (" 正在读取账号", "dim")]
             elif not self.accounts:
@@ -1607,12 +1606,11 @@ class Dashboard:
                     parts += [("● ", "green"), (printable(account["name"]), "text", True)]
                     if show_email:
                         parts.append((f'  {printable(account["email"])}', "dim"))
-            parts += [("     CLI  ", "label"), ("○ ", "faint"), ("当前账号不可用", "dim")]
             return parts
 
         parts = build(show_email=True)
         if sum(cells(part[0]) for part in parts) > width:
-            # Narrow terminals keep the names and both sources; emails go first.
+            # Narrow terminals keep the names; emails go first.
             parts = build(show_email=False)
         self.screen.parts(row, left, parts, width)
 
@@ -2266,8 +2264,8 @@ def main():
         accounts = current_accounts(root)
         if args.json:
             print(json.dumps({
-                "app": {"status": "signed_in" if accounts else "unavailable", "accounts": accounts},
-                "cli": {"status": "unavailable", "accounts": []},
+                "status": "signed_in" if accounts else "unavailable",
+                "accounts": accounts,
             }, ensure_ascii=False))
         else:
             display_accounts(accounts)

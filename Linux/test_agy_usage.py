@@ -207,8 +207,12 @@ class UsageTests(unittest.TestCase):
         result = subprocess.check_output([
             sys.executable, "-B", usage.__file__, "account", "--json", "--gemini-root", str(self.gemini),
         ])
-        unavailable = {"status": "unavailable", "accounts": []}
-        self.assertEqual(json.loads(result), {"app": unavailable, "cli": unavailable})
+        self.assertEqual(json.loads(result), {"status": "unavailable", "accounts": []})
+        plain = subprocess.check_output([
+            sys.executable, "-B", usage.__file__, "account", "--gemini-root", str(self.gemini),
+        ], text=True)
+        self.assertEqual(plain.strip(), "账号  当前账号不可用")
+        self.assertNotIn("CLI", plain)
 
     def open_terminal(self, *arguments):
         master, slave = pty.openpty()
@@ -343,6 +347,7 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(board.effective_focus(), "rank")
             self.assertIn("Alice   ● Bob", lines[1])
             self.assertNotIn("alice@example.com", lines[1])
+            self.assertNotIn("CLI", lines[1])
             self.assertIn("Token 排行", "\n".join(lines))
             self.assertIn("Q 退出", lines[-1])
             board.handle_key(usage.curses.KEY_RIGHT, 6)
