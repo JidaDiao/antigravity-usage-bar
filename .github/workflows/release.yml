@@ -95,12 +95,14 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
               gh release upload "$TAG" "$dmg_path" "$sha_path" --clobber
+              gh release edit "$TAG" --notes-file "$notes_file"
             else
               existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
               if grep -Fxq "$dmg_name" <<< "$existing_assets"; then
                 echo "Release $TAG already contains $dmg_name; skipping duplicate upload."
               else
                 gh release upload "$TAG" "$dmg_path" "$sha_path" --clobber
+                gh release edit "$TAG" --notes-file "$notes_file"
               fi
             fi
           else

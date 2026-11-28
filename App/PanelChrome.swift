@@ -270,7 +270,9 @@ struct SettingsPane: View {
                             Spacer()
                             Toggle("登录时启动", isOn: Binding(
                                 get: { loginStatus == .enabled || loginStatus == .requiresApproval },
-                                set: setLoginItem
+                                // Wrap in a closure: passing a @MainActor method reference directly
+                                // triggers a Swift 6.1.2 (Xcode 16.4) IRGen crash.
+                                set: { setLoginItem($0) }
                             ))
                             .labelsHidden()
                             .toggleStyle(.switch)
