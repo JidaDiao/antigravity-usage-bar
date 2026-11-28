@@ -874,7 +874,12 @@ def daemon_endpoint(path):
     if (type(pid) is not int or pid <= 1 or type(port) is not int or not 1 <= port <= 65535
             or not isinstance(csrf, str) or not csrf or not csrf.isascii() or not csrf.isprintable()):
         return None
-    if Path(f"/proc/{pid}").stat().st_uid != os.geteuid():
+    if sys.platform == "darwin":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+    elif Path(f"/proc/{pid}").stat().st_uid != os.geteuid():
         return None
     return port, csrf
 
