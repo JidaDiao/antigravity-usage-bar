@@ -159,6 +159,7 @@ struct AccountPopover: View {
 
 struct PanelFooter: View {
     let store: UsageStore
+    let updater: AppUpdater
     @Bindable var state: PanelState
 
     @Environment(\.palette) private var palette
@@ -175,9 +176,21 @@ struct PanelFooter: View {
             .foregroundStyle(palette.faint)
             .lineLimit(1)
             Spacer(minLength: 8)
-            Button("设置") { state.setSettings(true) }
-                .buttonStyle(PanelTextButtonStyle())
-                .help("设置  ⌘,")
+            Button {
+                state.setSettings(true)
+            } label: {
+                HStack(spacing: 4) {
+                    if updater.hasPendingUpdate {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                    Text("设置")
+                }
+            }
+            .buttonStyle(PanelTextButtonStyle())
+            .help(updater.hasPendingUpdate ? "设置（有新版本可用）  ⌘," : "设置  ⌘,")
             Button("退出") { NSApplication.shared.terminate(nil) }
                 .buttonStyle(PanelTextButtonStyle())
                 .help("退出  ⌘Q")
@@ -228,6 +241,7 @@ struct LiveDot: View {
 struct SettingsPane: View {
     @Bindable var state: PanelState
     let accounts: [AppAccountIdentity]?
+    let updater: AppUpdater
 
     @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
     @AppStorage(PanelDefaults.showTodayInMenuBar) private var showToday = true
@@ -374,6 +388,8 @@ struct SettingsPane: View {
                     }
                     .panelCard(palette)
 
+                    UpdateSettingsSection(updater: updater)
+
                     Button {
                         NSApplication.shared.terminate(nil)
                     } label: {
@@ -388,7 +404,7 @@ struct SettingsPane: View {
                     .panelCard(palette)
                     .padding(.top, 14)
 
-                    Text("版本 \(Self.version) · 数据只在本机读取")
+                    Text("版本 \(Self.version) · 用量数据只在本机读取")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.faint)
                         .frame(maxWidth: .infinity)

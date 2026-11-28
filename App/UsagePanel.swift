@@ -62,6 +62,7 @@ final class PanelState {
 
 struct PanelRoot: View {
     let store: UsageStore
+    let updater: AppUpdater
     @Bindable var state: PanelState
     let cardWidth: CGFloat
     let sideMargin: CGFloat
@@ -75,7 +76,7 @@ struct PanelRoot: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let presented = state.isPresented
 
-        UsagePanel(store: store, state: state)
+        UsagePanel(store: store, updater: updater, state: state)
             .frame(width: cardWidth)
             .background(palette.background)
             .clipShape(shape)
@@ -110,6 +111,7 @@ struct UsagePanel: View {
     static let footerHeight: CGFloat = 40
 
     let store: UsageStore
+    let updater: AppUpdater
     @Bindable var state: PanelState
 
     @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
@@ -137,7 +139,7 @@ struct UsagePanel: View {
             .opacity(showSettings ? 0 : 1)
             .allowsHitTesting(!showSettings)
             .overlay {
-                SettingsPane(state: state, accounts: store.appAccounts)
+                SettingsPane(state: state, accounts: store.appAccounts, updater: updater)
                     .background(palette.background)
                     .offset(x: showSettings ? 0 : 400)
                     .allowsHitTesting(showSettings)
@@ -176,12 +178,17 @@ struct UsagePanel: View {
             }
             .scrollIndicators(.automatic)
             .frame(height: scrollHeight)
-            PanelFooter(store: store, state: state)
+            PanelFooter(store: store, updater: updater, state: state)
         }
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if updater.shouldShowBanner {
+                UpdateBanner(updater: updater)
+                    .padding(.bottom, 10)
+            }
+
             PanelSegmented(
                 items: UsageRange.allCases.map { (value: $0, title: $0.rawValue) },
                 selection: Binding(get: { state.range }, set: { state.range = $0 })

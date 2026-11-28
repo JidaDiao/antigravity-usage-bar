@@ -14,6 +14,7 @@ final class StatusItemController: NSObject {
     private static let maxCardHeight: CGFloat = 720
 
     private let store: UsageStore
+    private let updater: AppUpdater
     private let state: PanelState
     private let statusItem: NSStatusItem
     private let panel: UsagePanelWindow
@@ -24,14 +25,16 @@ final class StatusItemController: NSObject {
     private var lastHiddenAt = Date.distantPast
     private var seenIncreaseTick = 0
 
-    init(store: UsageStore) {
+    init(store: UsageStore, updater: AppUpdater) {
         self.store = store
+        self.updater = updater
         let state = PanelState()
         self.state = state
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         let hosting = NSHostingView(rootView: PanelRoot(
             store: store,
+            updater: updater,
             state: state,
             cardWidth: Self.cardWidth,
             sideMargin: Self.sideMargin,

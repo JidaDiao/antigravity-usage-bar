@@ -52,11 +52,13 @@ enum AntigravityEntryPoint {
 @MainActor
 final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     let store = UsageStore()
+    let updater = AppUpdater()
     private var statusController: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusController = StatusItemController(store: store)
+        statusController = StatusItemController(store: store, updater: updater)
         store.start()
+        updater.start()
     }
 }
 

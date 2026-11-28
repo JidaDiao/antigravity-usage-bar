@@ -22,6 +22,7 @@ struct PanelPalette: Sendable {
     let muted: Color
     let faint: Color
     let accent: Color
+    let accentForeground: Color
     let accentSoft: Color
     let segmentTrack: Color
     let segmentThumb: Color
@@ -59,6 +60,7 @@ struct PanelPalette: Sendable {
         muted: Color(hex: 0x9C9CA6),
         faint: Color(hex: 0x80808A),
         accent: Color(hex: 0xA5B4FC),
+        accentForeground: Color(hex: 0x16161B),
         accentSoft: Color(hex: 0x2B2C47),
         segmentTrack: Color.white.opacity(0.045),
         segmentThumb: Color.white.opacity(0.14),
@@ -88,6 +90,7 @@ struct PanelPalette: Sendable {
         muted: Color(hex: 0x74747C),
         faint: Color(hex: 0x8E8E97),
         accent: Color(hex: 0x4F46E5),
+        accentForeground: Color(hex: 0xFFFFFF),
         accentSoft: Color(hex: 0xEEEDFD),
         segmentTrack: Color(hex: 0xE6E6EB),
         segmentThumb: Color(hex: 0xFFFFFF),
@@ -369,12 +372,15 @@ struct HoverHighlight: ViewModifier {
 }
 
 struct PanelIconButtonStyle: ButtonStyle {
+    var size: CGFloat = 28
+
     func makeBody(configuration: Configuration) -> some View {
-        IconButtonBody(configuration: configuration)
+        IconButtonBody(configuration: configuration, size: size)
     }
 
     private struct IconButtonBody: View {
         let configuration: ButtonStyleConfiguration
+        let size: CGFloat
 
         @State private var hovering = false
         @Environment(\.palette) private var palette
@@ -382,7 +388,7 @@ struct PanelIconButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .foregroundStyle(hovering ? palette.foreground : palette.muted)
-                .frame(width: 28, height: 28)
+                .frame(width: size, height: size)
                 .background(hovering ? palette.hover : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .scaleEffect(configuration.isPressed ? 0.92 : 1)
                 .contentShape(Rectangle())
@@ -437,6 +443,36 @@ struct PanelLinkButtonStyle: ButtonStyle {
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
+        }
+    }
+}
+
+struct PanelAccentButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        AccentButtonBody(configuration: configuration)
+    }
+
+    private struct AccentButtonBody: View {
+        let configuration: ButtonStyleConfiguration
+
+        @State private var hovering = false
+        @Environment(\.palette) private var palette
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.accentForeground)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(
+                    palette.accent.opacity(hovering ? 0.9 : 1),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .scaleEffect(configuration.isPressed ? 0.96 : 1)
+                .opacity(configuration.isPressed ? 0.85 : 1)
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+                .animation(.easeOut(duration: 0.12), value: hovering)
         }
     }
 }
