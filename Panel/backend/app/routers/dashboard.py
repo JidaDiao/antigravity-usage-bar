@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -130,16 +131,16 @@ def get_setup_guide(
             quote_via=quote,
         )
 
-    linux_import_cmd = (
-        f"agy-usage sync import '{import_uri}' --push"
-        if import_uri
-        else f"agy-usage sync config --enable --url {push_url} --token '{token_for_cmd}' --interval 5 && agy-usage sync push"
-    )
     linux_cmd = (
-        f"agy-usage sync config --enable --url {push_url} "
-        f"--token '{token_for_cmd}' --interval 5"
+        f"agy-usage sync config --enable --url {shlex.quote(push_url)} "
+        f"--token {shlex.quote(token_for_cmd)} --interval 5"
     )
     linux_test_cmd = "agy-usage sync push"
+    linux_import_cmd = (
+        f"agy-usage sync import {shlex.quote(import_uri)} --push"
+        if import_uri
+        else f"{linux_cmd} && {linux_test_cmd}"
+    )
 
     return {
         "group_name": group_name,

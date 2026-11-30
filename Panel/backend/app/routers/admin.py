@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import shlex
 import sqlite3
 from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -1148,7 +1149,7 @@ def create_admin_token(
         "bound_user_id": bound_uid,
         "bound_member_id": bound_uid,
         "import_uri": import_uri,
-        "linux_import_command": f"agy-usage sync import '{import_uri}' --push",
+        "linux_import_command": f"agy-usage sync import {shlex.quote(import_uri)} --push",
         "created_at": now_iso,
     }
 

@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import type {
   AccountRole,
   AdminAccountItem,
@@ -187,12 +188,9 @@ export function AdminDrawer({
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1800);
-    } catch {
-      // ignore
     }
   };
 
@@ -1869,19 +1867,21 @@ export function AdminDrawer({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => copyText('fresh-uri', freshToken.import_uri)}
-                              className="px-2 py-0.5 rounded bg-[var(--card)] text-[var(--fg)] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              onClick={() => copyText('fresh-cli', freshToken.linux_import_command)}
+                              title="复制完整导入命令，可直接粘贴到 Linux / SSH 终端回车执行，也可粘贴到 macOS 一键导入"
+                              className="px-2.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer hover:opacity-92 transition-opacity"
                             >
-                              {copiedKey === 'fresh-uri' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
-                              复制导入链接
+                              {copiedKey === 'fresh-cli' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                              复制导入命令
                             </button>
                             <button
                               type="button"
-                              onClick={() => copyText('fresh-cli', freshToken.linux_import_command)}
+                              onClick={() => copyText('fresh-uri', freshToken.import_uri)}
+                              title="仅用于 macOS 浏览器唤起或设置页粘贴，不能直接在终端执行"
                               className="px-2 py-0.5 rounded bg-[var(--card)] text-[var(--fg)] text-[11px] inline-flex items-center gap-1 cursor-pointer"
                             >
-                              {copiedKey === 'fresh-cli' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
-                              Linux 命令
+                              {copiedKey === 'fresh-uri' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
+                              仅协议链接
                             </button>
                             <button
                               type="button"
@@ -1893,9 +1893,13 @@ export function AdminDrawer({
                             </button>
                           </div>
                         </div>
-                        <code className="block font-mono text-[11.5px] bg-[var(--card)] rounded px-2.5 py-1.5 break-all text-[var(--fg)]">
-                          {freshToken.token}
-                        </code>
+                        <pre className="block font-mono text-[11.5px] bg-[var(--card)] rounded px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
+                          {freshToken.linux_import_command}
+                        </pre>
+                        <div className="text-[11px] text-[var(--secondary)] space-y-0.5">
+                          <div>复制上方命令可直接粘贴到 Linux / SSH 终端回车执行，也可粘贴到 macOS 设置页「一键导入」。</div>
+                          <div className="text-[var(--faint)] font-mono break-all">Token: {freshToken.token}</div>
+                        </div>
                       </div>
                     )}
 

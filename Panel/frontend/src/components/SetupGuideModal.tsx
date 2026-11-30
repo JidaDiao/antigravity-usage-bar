@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Eye, EyeOff, Laptop, Sparkles, Terminal, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import type { SetupGuideResponse } from '../types/api';
 
 interface SetupGuideModalProps {
@@ -8,16 +9,21 @@ interface SetupGuideModalProps {
   onClose: () => void;
 }
 
-function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+function CopyButton({
+  text,
+  label = '复制',
+  title,
+}: {
+  text: string;
+  label?: string;
+  title?: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Fallback ignored
     }
   };
 
@@ -25,6 +31,7 @@ function CopyButton({ text, label = '复制' }: { text: string; label?: string }
     <button
       type="button"
       onClick={handleCopy}
+      title={title}
       className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] hover:border-[var(--accent)] text-[11.5px] text-[var(--secondary)] hover:text-[var(--fg)] inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
     >
       {copied ? (
@@ -119,10 +126,14 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--fg)]">
                       <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
-                      一键导入配置（macOS &amp; Linux 通用）
+                      一键导入配置（终端 &amp; macOS 通用）
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <CopyButton text={guide.import_uri} label="复制导入链接" />
+                      <CopyButton
+                        text={guide.linux_import_command}
+                        label="复制导入命令"
+                        title="复制完整终端命令，可直接粘贴到 Linux / SSH 终端回车执行，也可粘贴到 macOS 一键导入"
+                      />
                       <a
                         href={guide.import_uri}
                         className="h-7 px-2.5 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] text-[11.5px] font-medium inline-flex items-center gap-1 hover:opacity-92 transition-opacity"
@@ -132,8 +143,13 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                       </a>
                     </div>
                   </div>
+                  <pre className="text-[11.5px] font-mono bg-[var(--card)]/90 border border-[var(--line)] rounded-lg px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
+                    {guide.linux_import_command}
+                  </pre>
                   <p className="text-[11.5px] text-[var(--secondary)]">
-                    点击「拉起 macOS 导入」可直接唤起本机 Antigravity Usage Bar 确认导入；或复制链接发给车友，在 macOS 设置页点「一键导入」或在 Linux 运行下方单行命令。
+                    <strong>Linux / SSH 终端</strong>：复制上方命令直接粘贴回车，即可保存配置并首次推送；
+                    <strong>macOS</strong>：点「拉起 macOS 导入」，或复制命令后在设置页点「一键导入」（自动识别内嵌{' '}
+                    <code>agy-sync://</code> 链接）。
                   </p>
                 </div>
               )}
@@ -210,37 +226,53 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
               </div>
 
               {tab === 'macos' ? (
-                <ol className="space-y-2.5 text-[12.5px] text-[var(--secondary)] list-decimal pl-5">
-                  <li>
-                    <strong>一键导入（推荐）</strong>：直接点击上方 <strong>「拉起 macOS 导入」</strong>；或点击{' '}
-                    <strong>「复制导入链接」</strong> 后，打开菜单栏 <strong>Antigravity Usage Bar → 设置 → 远程推送</strong>，点右上角{' '}
-                    <strong>「一键导入」</strong> 即可自动填好地址、Token、开启定时同步并立即推送验证。
-                  </li>
-                  <li>
-                    <strong>手动配置（兼容旧版）</strong>：打开「定时推送到服务器」开关，分别粘贴上方的服务器地址与鉴权 Token，推荐周期保持{' '}
-                    <strong>{guide.recommended_interval_minutes} 分钟</strong>，点「立即推送」确认显示绿色「同步成功 · HTTP 200」。
-                  </li>
-                </ol>
+                <div className="space-y-3">
+                  <ol className="space-y-2.5 text-[12.5px] text-[var(--secondary)] list-decimal pl-5">
+                    <li>
+                      <strong>一键导入（推荐）</strong>：直接点击上方 <strong>「拉起 macOS 导入」</strong>；或点击{' '}
+                      <strong>「复制导入命令」</strong> 后，打开菜单栏 <strong>Antigravity Usage Bar → 设置 → 远程推送</strong>，点右上角{' '}
+                      <strong>「一键导入」</strong>（会自动识别命令中的 <code>agy-sync://</code> 链接），即可填好地址、Token、开启定时同步并立即推送验证。
+                    </li>
+                    <li>
+                      <strong>手动配置（兼容旧版）</strong>：打开「定时推送到服务器」开关，分别粘贴上方的服务器地址与鉴权 Token，推荐周期保持{' '}
+                      <strong>{guide.recommended_interval_minutes} 分钟</strong>，点「立即推送」确认显示绿色「同步成功 · HTTP 200」。
+                    </li>
+                  </ol>
+                  {guide.token_visible && guide.import_uri && (
+                    <div className="pt-2 border-t border-[var(--separator)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--faint)]">
+                      <span>仅需分享裸协议链接（非终端命令）</span>
+                      <CopyButton
+                        text={guide.import_uri}
+                        label="复制 agy-sync:// 链接"
+                        title="仅用于 macOS 浏览器唤起或设置页粘贴，不能直接在终端执行"
+                      />
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="space-y-3 text-[12.5px]">
                   <p className="text-[var(--secondary)]">
-                    在已安装 <code>agy-usage</code> 的 Linux 开发机终端中执行单行导入命令（自动保存配置、开启定时同步并立即验证推送）：
+                    在已安装 <code>agy-usage</code> 的 Linux / SSH 服务器终端中直接粘贴执行（自动保存配置、开启定时同步并立即验证推送）：
                   </p>
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[11.5px] text-[var(--muted)]">一键导入并首次推送（推荐）</span>
                       <CopyButton text={guide.linux_import_command} label="复制命令" />
                     </div>
-                    <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all">
+                    <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all select-all">
                       {guide.linux_import_command}
                     </pre>
                   </div>
+                  <p className="text-[11.5px] text-[var(--muted)]">
+                    提示：若远端提示不支持 <code>import</code>，先执行 <code>agy-usage update</code>；SSH 断开后若需持续定时推送，请确保已启用{' '}
+                    <code>systemctl --user enable --now agy-usage.service</code> 与 <code>loginctl enable-linger &quot;$USER&quot;</code>。
+                  </p>
                   <div className="space-y-1.5 pt-1 border-t border-[var(--separator)]">
                     <div className="flex items-center justify-between">
                       <span className="text-[11.5px] text-[var(--faint)]">兼容旧版 CLI（手动参数配置）</span>
                       <CopyButton text={`${guide.linux_config_command} && ${guide.linux_push_command}`} label="复制命令" />
                     </div>
-                    <pre className="text-[11.5px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all text-[var(--muted)]">
+                    <pre className="text-[11.5px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--muted)]">
                       {guide.linux_config_command} &amp;&amp; {guide.linux_push_command}
                     </pre>
                   </div>

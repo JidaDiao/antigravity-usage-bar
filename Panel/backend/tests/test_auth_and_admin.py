@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 from fastapi.testclient import TestClient
 
 from tests.conftest import make_payload
@@ -212,3 +213,51 @@ def test_pool_primary_account_consistency_and_account_delete_clears_device_email
     ov_after = client.get("/api/dashboard/overview?range=today").json()
     ov_dev = next(d for d in ov_after["devices"] if d["device_id"] == "dev-del-acc")
     assert ov_dev["account_email"] is None
+
+
+def test_import_commands_are_shell_safe_and_directly_runnable(client: TestClient):
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    tricky_name = "Antigravity 拼车'看板 $USER & 组"
+    assert client.patch("/api/admin/settings", json={"group_name": tricky_name}).status_code == 200
+
+    guide = client.get("/api/dashboard/setup-guide").json()
+    assert guide["import_uri"] is not None
+    assert shlex.split(guide["linux_import_command"]) == [
+        "agy-usage",
+        "sync",
+        "import",
+        guide["import_uri"],
+        "--push",
+    ]
+    assert "'" not in guide["import_uri"]
+
+    created = client.post("/api/admin/tokens", json={"name": "SSH Devbox"}).json()
+    assert shlex.split(created["linux_import_command"]) == [
+        "agy-usage",
+        "sync",
+        "import",
+        created["import_uri"],
+        "--push",
+    ]
+
+    assert client.patch("/api/admin/settings", json={"expose_group_token_to_viewers": False}).status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.post("/api/auth/login", json={"password": "viewer-pass-123"}).status_code == 200
+    hidden_guide = client.get("/api/dashboard/setup-guide").json()
+    assert hidden_guide["import_uri"] is None
+    assert hidden_guide["linux_import_command"] == (
+        f"{hidden_guide['linux_config_command']} && {hidden_guide['linux_push_command']}"
+    )
+    assert shlex.split(hidden_guide["linux_config_command"]) == [
+        "agy-usage",
+        "sync",
+        "config",
+        "--enable",
+        "--url",
+        hidden_guide["push_url"],
+        "--token",
+        "<请向车主获取推送 Token>",
+        "--interval",
+        "5",
+    ]
+
