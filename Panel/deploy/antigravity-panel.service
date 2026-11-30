@@ -1,0 +1,21 @@
+[Unit]
+Description=Antigravity Carpool Usage Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agypanel
+Group=agypanel
+WorkingDirectory=/opt/antigravity-panel/backend
+EnvironmentFile=/opt/antigravity-panel/.env
+ExecStart=/opt/antigravity-panel/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 9095 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -4,3 +4,13 @@ dist/
 xcuserdata/
 __pycache__/
 *.py[cod]
+.env
+*.db
+*.db-wal
+*.db-shm
+Panel/backend/.venv/
+Panel/backend/data/
+Panel/backend/.pytest_cache/
+Panel/frontend/node_modules/
+Panel/frontend/dist/
+

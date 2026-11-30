@@ -1,0 +1,168 @@
+import type { CostCurrency } from '../types/api';
+
+interface Tier {
+  divisor: number;
+  suffix: string;
+}
+
+const TIERS: Tier[] = [
+  { divisor: 1_000, suffix: 'K' },
+  { divisor: 1_000_000, suffix: 'M' },
+  { divisor: 1_000_000_000, suffix: 'B' },
+  { divisor: 1_000_000_000_000, suffix: 'T' },
+];
+
+const EXACT_INT = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 0,
+  useGrouping: true,
+});
+
+function roundHalfUp(value: number, scale: number): number {
+  const factor = 10 ** scale;
+  return Math.floor(value * factor + 0.5 + 1e-12) / factor;
+}
+
+function formatTiered(magnitude: number, sign: string, fixedScale: number | null): string {
+  let tierIndex = 0;
+  while (tierIndex + 1 < TIERS.length && magnitude >= TIERS[tierIndex + 1].divisor) {
+    tierIndex += 1;
+  }
+
+  while (true) {
+    const tier = TIERS[tierIndex];
+    const scaled = magnitude / tier.divisor;
+    const fractionDigits = fixedScale ?? (scaled < 100 ? 2 : 1);
+    const rounded = roundHalfUp(scaled, fractionDigits);
+
+    if (rounded >= 1_000 && tierIndex + 1 < TIERS.length) {
+      tierIndex += 1;
+      continue;
+    }
+
+    const formatted = new Intl.NumberFormat('en-US', {
+      useGrouping: rounded >= 1_000,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: fractionDigits,
+    }).format(rounded);
+    return `${sign}${formatted}${tier.suffix}`;
+  }
+}
+
+function formatCompactInternal(value: number, fixedScale: number | null): string {
+  if (!Number.isFinite(value)) return '0';
+  const negative = value < 0;
+  const magnitude = Math.abs(value);
+  const sign = negative ? '-' : '';
+
+  if (magnitude < 1_000) {
+    const roundedInt = roundHalfUp(magnitude, 0);
+    if (roundedInt < 1_000) {
+      return `${sign}${Math.trunc(roundedInt)}`;
+    }
+    return formatTiered(roundedInt, sign, fixedScale);
+  }
+  return formatTiered(magnitude, sign, fixedScale);
+}
+
+/** Matches Usage/TokenFormatter.swift compact formatting rules. */
+export function formatCompact(value: number): string {
+  return formatCompactInternal(value, null);
+}
+
+/** Matches Usage/TokenFormatter.swift compactAxis formatting rules. */
+export function formatCompactAxis(value: number): string {
+  return formatCompactInternal(value, 1);
+}
+
+export function formatExact(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  return EXACT_INT.format(Math.round(value));
+}
+
+export function formatTokens(value: number, compact: boolean): string {
+  return compact ? formatCompact(value) : formatExact(value);
+}
+
+export function formatPercent(ratio: number | null | undefined, digits = 1): string {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '—';
+  const pct = ratio * 100;
+  if (pct > 0 && pct < 0.1) return '<0.1%';
+  return `${pct.toFixed(digits)}%`;
+}
+
+export function formatCurrency(amount: number | null | undefined, currency: CostCurrency): string {
+  if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
+  const symbol = currency === 'CNY' ? '¥' : '$';
+  return `${symbol}${amount.toFixed(2)}`;
+}
+
+export function relativeTime(isoString: string | null | undefined, nowMs: number = Date.now()): string {
+  if (!isoString) return '从未上报';
+  const ts = Date.parse(isoString);
+  if (Number.isNaN(ts)) return '—';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 15) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86_400)} 天前`;
+}
+
+export type ModelFamily = 'gemini' | 'claude' | 'gpt' | 'other';
+
+/** Matches Usage/ModelDisplayName.swift family classification. */
+export function detectModelFamily(modelId: string | null | undefined, displayName?: string): ModelFamily {
+  const probe = `${modelId ?? ''} ${displayName ?? ''}`.toLowerCase();
+  if (probe.includes('gemini')) return 'gemini';
+  if (probe.includes('claude')) return 'claude';
+  if (
+    probe.includes('gpt') ||
+    probe.includes('codex') ||
+    /\bo[134]\b/.test(probe) ||
+    probe.startsWith('o1') ||
+    probe.startsWith('o3') ||
+    probe.startsWith('o4')
+  ) {
+    return 'gpt';
+  }
+  return 'other';
+}
+
+export function familyColorVar(family: ModelFamily): string {
+  switch (family) {
+    case 'gemini':
+      return 'var(--fam-gemini)';
+    case 'claude':
+      return 'var(--fam-claude)';
+    case 'gpt':
+      return 'var(--fam-gpt)';
+    default:
+      return 'var(--fam-other)';
+  }
+}
+
+export const MEMBER_COLOR_TOKENS = [
+  'indigo',
+  'sky',
+  'emerald',
+  'coral',
+  'amber',
+  'violet',
+  'rose',
+  'teal',
+  'blue',
+  'orange',
+] as const;
+
+export function memberColorVar(token: string | null | undefined): string {
+  if (token && (MEMBER_COLOR_TOKENS as readonly string[]).includes(token)) {
+    return `var(--mc-${token})`;
+  }
+  return 'var(--mc-indigo)';
+}
+
+export function memberInitial(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '?';
+  return Array.from(trimmed)[0].toUpperCase();
+}
