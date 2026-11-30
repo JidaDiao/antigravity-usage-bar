@@ -465,6 +465,135 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(accounts.map(\.email), ["ALICE@example.test", "bob@example.test"])
     }
 
+    func testAppAccountIdentityParsesDualShapeQuotaAndDegradesGracefully() throws {
+        let decoder = JSONDecoder()
+
+        let shapeA = #"""
+        {
+          "name": "Ultra Owner",
+          "email": "owner@example.com",
+          "userTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" },
+          "quotaInfo": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.72, "resetTime": "2026-11-30T20:00:00Z" },
+                { "bucketId": "gemini-weekly", "window": "weekly", "resetTime": "2026-12-06T00:00:00Z" }
+              ]
+            }
+          ]
+        }
+        """#
+        let parsedA = try decoder.decode(AppAccountIdentity.self, from: Data(shapeA.utf8))
+        XCTAssertEqual(parsedA.tierID, "g1-ultra-tier")
+        XCTAssertEqual(parsedA.tierName, "Google AI Ultra")
+        XCTAssertEqual(parsedA.quota?.buckets.count, 2)
+        XCTAssertEqual(parsedA.quota?.buckets[0].remainingFraction, 0.72)
+        XCTAssertEqual(parsedA.quota?.buckets[1].remainingFraction, 0.0)
+
+        let shapeB = #"""
+        {
+          "name": "Sub Member",
+          "email": "sub@example.com",
+          "planStatus": { "planInfo": { "planName": "Ultra" } },
+          "cascadeModelConfigData": {
+            "clientModelConfigs": [
+              {
+                "label": "Gemini 3.1 Pro (High)",
+                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_3_1_PRO_HIGH" },
+                "quotaInfo": { "remainingFraction": 0.45, "resetTime": "2099-01-01T00:00:00Z" }
+              },
+              {
+                "label": "Gemini 3.1 Pro (Low)",
+                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_3_1_PRO_LOW" },
+                "quotaInfo": { "remainingFraction": 0.45, "resetTime": "2099-01-01T00:00:00Z" }
+              },
+              {
+                "label": "Claude Opus 4.5",
+                "modelOrAlias": { "model": "MODEL_ANTHROPIC_CLAUDE_OPUS_4_5" },
+                "quotaInfo": { "resetTime": "2099-01-02T00:00:00Z" }
+              }
+            ]
+          }
+        }
+        """#
+        let parsedB = try decoder.decode(AppAccountIdentity.self, from: Data(shapeB.utf8))
+        XCTAssertEqual(parsedB.tierName, "Ultra")
+        XCTAssertEqual(parsedB.quota?.buckets.count, 2)
+        let claudeBucket = parsedB.quota?.buckets.first(where: { $0.label == "Claude" })
+        XCTAssertEqual(claudeBucket?.remainingFraction, 0.0)
+
+        let malformed = #"{"name":"Safe","email":"safe@example.com","quotaInfo":"invalid","cascadeModelConfigData":123}"#
+        let parsedMalformed = try decoder.decode(AppAccountIdentity.self, from: Data(malformed.utf8))
+        XCTAssertEqual(parsedMalformed.email, "safe@example.com")
+        XCTAssertNil(parsedMalformed.quota)
+
+        // Cached remote sync accounts strip time-sensitive quota while preserving tier metadata.
+        let cached = RemoteSyncAccount.normalized([RemoteSyncAccount(parsedA)], keepQuota: false)
+        XCTAssertEqual(cached.first?.tierName, "Google AI Ultra")
+        XCTAssertNil(cached.first?.quota)
+
+        // Regression: Shape B models in the same family with different fractions merge into one unique bucket
+        // (keeping the lower remainingFraction & earlier resetTime); invalid resetTime is stripped; "24_hour" -> "daily".
+        let edgeCase = #"""
+        {
+          "name": "Edge User",
+          "email": "edge@example.com",
+          "userTier": { "id": "tier-id", "name": "Ultra" },
+          "cascadeModelConfigData": {
+            "clientModelConfigs": [
+              {
+                "label": "Gemini 3.1 Pro",
+                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_3_1_PRO" },
+                "quotaInfo": { "remainingFraction": 0.80, "resetTime": "2099-01-05T00:00:00Z" }
+              },
+              {
+                "label": "Gemini 2.5 Pro",
+                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_2_5_PRO" },
+                "quotaInfo": { "remainingFraction": 0.25, "resetTime": "2099-01-03T00:00:00Z" }
+              },
+              {
+                "label": "GPT Bad Reset",
+                "modelOrAlias": { "model": "MODEL_OPENAI_GPT_5" },
+                "quotaInfo": { "remainingFraction": 0.5, "resetTime": "not-an-iso-timestamp" }
+              },
+              {
+                "label": "Claude Invalid Only Reset",
+                "modelOrAlias": { "model": "MODEL_ANTHROPIC_CLAUDE" },
+                "quotaInfo": { "resetTime": "invalid-reset-should-drop" }
+              }
+            ]
+          }
+        }
+        """#
+        let parsedEdge = try decoder.decode(AppAccountIdentity.self, from: Data(edgeCase.utf8))
+        XCTAssertEqual(parsedEdge.quota?.buckets.count, 2)
+        let geminiEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "Gemini Pro" })
+        XCTAssertEqual(geminiEdge?.remainingFraction, 0.25)
+        XCTAssertEqual(geminiEdge?.resetTime, "2099-01-03T00:00:00Z")
+        let gptEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "GPT" })
+        XCTAssertEqual(gptEdge?.remainingFraction, 0.5)
+        XCTAssertNil(gptEdge?.resetTime)
+
+        let dailyShape = #"""
+        {
+          "name": "Daily User",
+          "email": "daily@example.com",
+          "quotaInfo": [
+            {
+              "displayName": "Daily Pool",
+              "buckets": [
+                { "bucketId": "b1", "window": "24_hour", "remainingFraction": 0.9, "resetTime": "not-iso" }
+              ]
+            }
+          ]
+        }
+        """#
+        let parsedDaily = try decoder.decode(AppAccountIdentity.self, from: Data(dailyShape.utf8))
+        XCTAssertEqual(parsedDaily.quota?.buckets.first?.window, "daily")
+        XCTAssertNil(parsedDaily.quota?.buckets.first?.resetTime)
+    }
+
     private func writeSummariesDatabase(at url: URL, rows: [(String, String, String, String)]) throws {
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(url.path(percentEncoded: false), &db), SQLITE_OK)

@@ -96,10 +96,21 @@ Authorization: Bearer <optional-token>
 
 `Account` 对象结构：
 
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `name` | `string` | 是 | Antigravity 显示名 |
+| `email` | `string` | 是 | Antigravity 登录邮箱（服务端按小写归一化登记到独立 `accounts` 表） |
+| `tier_id` | `string` | 否 | 本机 `GetUserStatus` 可选探测到的套餐 ID（如 `"g1-ultra-tier"`），读不到时省略 |
+| `tier_name` | `string` | 否 | 本机 `GetUserStatus` 可选探测到的套餐名称（如 `"Google AI Ultra"`），读不到时省略 |
+| `quota` | `AccountQuotaSnapshot` | 否 | 仅当 `account_source` 为 `"live"` 且本机 `GetUserStatus` 返回有效配额信息时附带（不写入客户端本地磁盘缓存） |
+
+`AccountQuotaSnapshot` 对象结构（可选）：
+
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `name` | `string` | Antigravity 显示名 |
-| `email` | `string` | Antigravity 登录邮箱（推荐作为家庭组跨设备合并「人」的自然键，建议统一按小写归一化） |
+| `observed_at` | `string` (ISO-8601) | 本机实时观测配额快照的时间（`+08:00`） |
+| `source` | `string` | 固定为 `"live"` |
+| `buckets` | `QuotaBucket[]` | 各模型池余量条目：`{ bucket_id, label, window ("5h" \| "weekly" \| "daily" \| "model"), remaining_fraction (0.0~1.0), reset_time (ISO-8601 \| null) }` |
 
 ### 3.4 `usage`（用量数据）
 

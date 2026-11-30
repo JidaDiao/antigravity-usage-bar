@@ -43,7 +43,7 @@ except ImportError:
     curses = None
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
 UPDATE_CHECK_INTERVAL = 12 * 3600
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
@@ -942,6 +942,221 @@ def daemon_endpoint(path):
     return port, csrf
 
 
+def _clean_optional_text(value, max_length=128):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if max_length is not None and len(cleaned) > max_length:
+        return cleaned[:max_length]
+    return cleaned
+
+
+def _clean_reset_time(value):
+    cleaned = _clean_optional_text(value, max_length=64)
+    if not cleaned:
+        return None, None
+    parsed = _parse_timestamp(cleaned)
+    if parsed is None:
+        return None, None
+    return cleaned, parsed
+
+
+def _normalize_quota_window(raw_window, reset_dt, now):
+    cleaned = _clean_optional_text(raw_window, max_length=64)
+    if cleaned:
+        low = cleaned.lower()
+        if "24h" in low or "24_hour" in low or "day" in low or "daily" in low:
+            return "daily"
+        if "week" in low or "7d" in low:
+            return "weekly"
+        if "5h" in low or "5_hour" in low or "hour" in low:
+            return "5h"
+        return low[:32]
+    if reset_dt is not None:
+        delta = (reset_dt - now).total_seconds()
+        if -60 <= delta <= 6 * 3600:
+            return "5h"
+        if delta > 6 * 3600:
+            return "weekly"
+    return "model"
+
+
+def _model_quota_group_label(label, model_id):
+    combined = f"{label or ''} {model_id or ''}".lower()
+    if "gemini" in combined:
+        return "Gemini Flash" if "flash" in combined else "Gemini Pro"
+    if "claude" in combined:
+        return "Claude"
+    if "gpt" in combined or "codex" in combined or "openai" in combined:
+        return "GPT"
+    return _clean_optional_text(label, max_length=128) or _clean_optional_text(model_id, max_length=128) or "Models"
+
+
+def _merge_quota_bucket(merged, index_by_key, key, bucket_dict, reset_dt):
+    if key in index_by_key:
+        idx = index_by_key[key]
+        prev_bucket, prev_dt = merged[idx]
+        merged_frac = min(prev_bucket["remaining_fraction"], bucket_dict["remaining_fraction"])
+        if prev_dt is not None and reset_dt is not None:
+            merged_reset, merged_dt = (
+                (prev_bucket["reset_time"], prev_dt) if prev_dt <= reset_dt else (bucket_dict["reset_time"], reset_dt)
+            )
+        elif prev_dt is not None:
+            merged_reset, merged_dt = prev_bucket["reset_time"], prev_dt
+        elif reset_dt is not None:
+            merged_reset, merged_dt = bucket_dict["reset_time"], reset_dt
+        else:
+            merged_reset, merged_dt = None, None
+        merged[idx] = (
+            {
+                **prev_bucket,
+                "remaining_fraction": merged_frac,
+                "reset_time": merged_reset,
+            },
+            merged_dt,
+        )
+    elif len(merged) < 64:
+        index_by_key[key] = len(merged)
+        merged.append((bucket_dict, reset_dt))
+
+
+def _extract_account_metadata(status, now=None):
+    """Best-effort extraction of tier and local quota snapshot from GetUserStatus.userStatus."""
+    if not isinstance(status, dict):
+        return {}
+    now = now or datetime.now(dt_timezone.utc)
+    meta = {}
+
+    user_tier = status.get("userTier") if isinstance(status.get("userTier"), dict) else {}
+    plan_status = status.get("planStatus") if isinstance(status.get("planStatus"), dict) else {}
+    plan_info = plan_status.get("planInfo") if isinstance(plan_status.get("planInfo"), dict) else {}
+    top_tier = _clean_optional_text(status.get("tier"), max_length=128)
+
+    tier_id = _clean_optional_text(user_tier.get("id"), max_length=128) or top_tier
+    tier_name = (
+        _clean_optional_text(user_tier.get("name"), max_length=128)
+        or _clean_optional_text(plan_info.get("planName"), max_length=128)
+        or top_tier
+    )
+    if tier_id:
+        meta["tier_id"] = tier_id
+    if tier_name:
+        meta["tier_name"] = tier_name
+
+    merged = []
+    index_by_key = {}
+
+    # Shape A: userStatus.quotaInfo: [{ displayName, buckets: [...] }]
+    raw_groups = status.get("quotaInfo")
+    if isinstance(raw_groups, list):
+        for group in raw_groups:
+            if not isinstance(group, dict):
+                continue
+            group_label = _clean_optional_text(group.get("displayName"), max_length=128) or "Models"
+            raw_buckets = group.get("buckets")
+            if not isinstance(raw_buckets, list):
+                continue
+            for bucket in raw_buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                reset_time, reset_dt = _clean_reset_time(bucket.get("resetTime"))
+                raw_frac = bucket.get("remainingFraction")
+                if isinstance(raw_frac, (int, float)) and not isinstance(raw_frac, bool) and math.isfinite(raw_frac):
+                    fraction = min(max(float(raw_frac), 0.0), 1.0)
+                elif reset_dt is not None:
+                    # Proto3 omits default 0.0 float values when a valid resetTime marks an exhausted window.
+                    fraction = 0.0
+                else:
+                    continue
+                window = _normalize_quota_window(bucket.get("window"), reset_dt, now)
+                rounded = round(fraction, 4)
+                fallback_id = f"{group_label.lower().replace(' ', '-')}-{window}"[:128]
+                bucket_id = _clean_optional_text(bucket.get("bucketId"), max_length=128) or fallback_id
+                dedup_key = (bucket_id, window)
+                _merge_quota_bucket(
+                    merged,
+                    index_by_key,
+                    dedup_key,
+                    {
+                        "bucket_id": bucket_id,
+                        "label": group_label,
+                        "window": window,
+                        "remaining_fraction": rounded,
+                        "reset_time": reset_time,
+                    },
+                    reset_dt,
+                )
+
+    # Shape B: userStatus.cascadeModelConfigData.clientModelConfigs[].quotaInfo
+    if not merged:
+        cascade = status.get("cascadeModelConfigData")
+        configs = cascade.get("clientModelConfigs") if isinstance(cascade, dict) else None
+        if isinstance(configs, list):
+            for cfg in configs:
+                if not isinstance(cfg, dict):
+                    continue
+                qinfo = cfg.get("quotaInfo")
+                if not isinstance(qinfo, dict):
+                    continue
+                reset_time, reset_dt = _clean_reset_time(qinfo.get("resetTime"))
+                raw_frac = qinfo.get("remainingFraction")
+                if isinstance(raw_frac, (int, float)) and not isinstance(raw_frac, bool) and math.isfinite(raw_frac):
+                    fraction = min(max(float(raw_frac), 0.0), 1.0)
+                elif reset_dt is not None:
+                    fraction = 0.0
+                else:
+                    continue
+                model_obj = cfg.get("modelOrAlias") if isinstance(cfg.get("modelOrAlias"), dict) else {}
+                group_label = _model_quota_group_label(cfg.get("label"), model_obj.get("model"))
+                window = _normalize_quota_window(None, reset_dt, now)
+                rounded = round(fraction, 4)
+                bucket_id = f"{group_label.lower().replace(' ', '-')}-{window}"[:128]
+                dedup_key = (group_label, window)
+                _merge_quota_bucket(
+                    merged,
+                    index_by_key,
+                    dedup_key,
+                    {
+                        "bucket_id": bucket_id,
+                        "label": group_label,
+                        "window": window,
+                        "remaining_fraction": rounded,
+                        "reset_time": reset_time,
+                    },
+                    reset_dt,
+                )
+
+    buckets = [item[0] for item in merged]
+    if buckets:
+        try:
+            shanghai_tz = ZoneInfo(REMOTE_SYNC_TIMEZONE)
+        except ZoneInfoNotFoundError:
+            shanghai_tz = dt_timezone(timedelta(hours=8))
+        meta["quota"] = {
+            "observed_at": format_iso_shanghai(now, shanghai_tz),
+            "source": "live",
+            "buckets": buckets,
+        }
+    return meta
+
+
+def _parse_user_status_account(payload_bytes, now=None):
+    status = json.loads(payload_bytes)["userStatus"]
+    name = status["name"].strip()
+    email = status["email"].strip()
+    if name and re.fullmatch(r"[^@\s]+@[^@\s]+", email) and email.isprintable():
+        account = {"name": name, "email": email}
+        try:
+            account.update(_extract_account_metadata(status, now=now))
+        except Exception:
+            # Never fail account identity extraction on unexpected internal quota fields.
+            pass
+        return account
+    return None
+
+
 def _query_account_endpoint(path):
     try:
         endpoint = daemon_endpoint(path)
@@ -961,11 +1176,7 @@ def _query_account_endpoint(path):
             payload = response.read(ACCOUNT_LIMIT + 1)
             if len(payload) > ACCOUNT_LIMIT:
                 return None
-            status = json.loads(payload)["userStatus"]
-            name = status["name"].strip()
-            email = status["email"].strip()
-            if name and re.fullmatch(r"[^@\s]+@[^@\s]+", email) and email.isprintable():
-                return {"name": name, "email": email}
+            return _parse_user_status_account(payload)
         finally:
             conn.close()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
@@ -1004,15 +1215,21 @@ def current_accounts(root):
             pool.shutdown(wait=False, cancel_futures=True)
     # Sort before case-insensitive deduplication so concurrent probe order stays deterministic.
     deduped = []
-    seen = set()
+    by_email = {}
     for account in sorted(
         (item for item in results if item is not None),
         key=lambda item: (item["name"], item["email"]),
     ):
         key = account["email"].casefold()
-        if key not in seen:
-            seen.add(key)
-            deduped.append(account)
+        if key not in by_email:
+            entry = dict(account)
+            by_email[key] = entry
+            deduped.append(entry)
+        else:
+            existing = by_email[key]
+            for opt_key in ("tier_id", "tier_name", "quota"):
+                if opt_key not in existing and opt_key in account:
+                    existing[opt_key] = account[opt_key]
     return deduped
 
 
@@ -1172,7 +1389,48 @@ def _is_valid_device_id(value):
     return isinstance(value, str) and bool(value) and all(0x21 <= ord(ch) <= 0x7E for ch in value)
 
 
-def _normalize_cached_accounts(raw):
+def _normalize_quota_snapshot(raw):
+    if not isinstance(raw, dict):
+        return None
+    observed_at, obs_dt = _clean_reset_time(raw.get("observed_at"))
+    source = _clean_optional_text(raw.get("source"), max_length=32) or "live"
+    raw_buckets = raw.get("buckets")
+    if not observed_at or obs_dt is None or not isinstance(raw_buckets, list):
+        return None
+    merged = []
+    index_by_key = {}
+    for item in raw_buckets:
+        if not isinstance(item, dict):
+            continue
+        bucket_id = _clean_optional_text(item.get("bucket_id"), max_length=128)
+        label = _clean_optional_text(item.get("label"), max_length=128)
+        window = _clean_optional_text(item.get("window"), max_length=32) or "unknown"
+        frac = item.get("remaining_fraction")
+        if not bucket_id or not label or not isinstance(frac, (int, float)) or isinstance(frac, bool):
+            continue
+        if not math.isfinite(frac):
+            continue
+        reset_time, reset_dt = _clean_reset_time(item.get("reset_time"))
+        _merge_quota_bucket(
+            merged,
+            index_by_key,
+            (bucket_id, window),
+            {
+                "bucket_id": bucket_id,
+                "label": label,
+                "window": window,
+                "remaining_fraction": round(min(max(float(frac), 0.0), 1.0), 4),
+                "reset_time": reset_time,
+            },
+            reset_dt,
+        )
+    buckets = [entry[0] for entry in merged]
+    if not buckets:
+        return None
+    return {"observed_at": observed_at, "source": source, "buckets": buckets}
+
+
+def _normalize_cached_accounts(raw, keep_quota=False):
     if not isinstance(raw, list):
         return []
     cleaned = []
@@ -1184,15 +1442,31 @@ def _normalize_cached_accounts(raw):
         if isinstance(name, str) and isinstance(email, str):
             name, email = name.strip(), email.strip()
             if name and email:
-                cleaned.append({"name": name, "email": email})
+                entry = {"name": name, "email": email}
+                tier_id = _clean_optional_text(item.get("tier_id"))
+                tier_name = _clean_optional_text(item.get("tier_name"))
+                if tier_id:
+                    entry["tier_id"] = tier_id
+                if tier_name:
+                    entry["tier_name"] = tier_name
+                if keep_quota:
+                    quota = _normalize_quota_snapshot(item.get("quota"))
+                    if quota is not None:
+                        entry["quota"] = quota
+                cleaned.append(entry)
     cleaned.sort(key=lambda item: (item["name"], item["email"]))
     accounts = []
-    seen = set()
+    by_email = {}
     for item in cleaned:
         key = item["email"].casefold()
-        if key not in seen:
-            seen.add(key)
+        if key not in by_email:
+            by_email[key] = item
             accounts.append(item)
+        else:
+            existing = by_email[key]
+            for opt_key in ("tier_id", "tier_name", "quota"):
+                if opt_key not in existing and opt_key in item:
+                    existing[opt_key] = item[opt_key]
     return accounts
 
 
@@ -1594,8 +1868,8 @@ def build_remote_sync_payload(
     now = now or datetime.now(timezone)
     device_info = device_info or collect_device_info()
 
-    normalized_live = _normalize_cached_accounts(live_accounts)
-    normalized_cached = _normalize_cached_accounts(config.get("cached_accounts"))
+    normalized_live = _normalize_cached_accounts(live_accounts, keep_quota=True)
+    normalized_cached = _normalize_cached_accounts(config.get("cached_accounts"), keep_quota=False)
 
     if normalized_live:
         resolved_accounts = normalized_live

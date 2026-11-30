@@ -1654,3 +1654,144 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertEqual(bad_imp.returncode, 1)
         still_good = usage.load_remote_sync_config(cfg_path, create_if_missing=False)
         self.assertEqual(still_good["endpoint_url"], "https://panel2.example.com/api/v1/usage/push")
+
+    def test_get_user_status_parses_dual_shape_quota_and_strips_quota_from_cache(self):
+        fixed_now = datetime(2026, 11, 30, 10, 0, 0, tzinfo=usage.dt_timezone.utc)
+
+        # Shape A: quotaInfo buckets + userTier
+        shape_a = json.dumps({
+            "userStatus": {
+                "name": "Ultra Owner",
+                "email": "owner@example.com",
+                "userTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+                "quotaInfo": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.72,
+                                "resetTime": "2026-11-30T14:00:00Z",
+                            },
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "resetTime": "2026-12-06T00:00:00Z",
+                            },
+                        ],
+                    }
+                ],
+            }
+        }).encode("utf-8")
+        acc_a = usage._parse_user_status_account(shape_a, now=fixed_now)
+        self.assertEqual(acc_a["email"], "owner@example.com")
+        self.assertEqual(acc_a["tier_id"], "g1-ultra-tier")
+        self.assertEqual(acc_a["tier_name"], "Google AI Ultra")
+        self.assertEqual(len(acc_a["quota"]["buckets"]), 2)
+        self.assertEqual(acc_a["quota"]["buckets"][0]["remaining_fraction"], 0.72)
+        # Missing remainingFraction with resetTime is proto3 0.0 (exhausted)
+        self.assertEqual(acc_a["quota"]["buckets"][1]["remaining_fraction"], 0.0)
+
+        # Shape B: cascadeModelConfigData + proto3 0.0 omission + family dedup
+        shape_b = json.dumps({
+            "userStatus": {
+                "name": "Sub Member",
+                "email": "sub@example.com",
+                "planStatus": {"planInfo": {"planName": "Ultra"}},
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 3.1 Pro (High)",
+                            "modelOrAlias": {"model": "MODEL_GOOGLE_GEMINI_3_1_PRO_HIGH"},
+                            "quotaInfo": {"remainingFraction": 0.45, "resetTime": "2026-11-30T13:00:00Z"},
+                        },
+                        {
+                            "label": "Gemini 3.1 Pro (Low)",
+                            "modelOrAlias": {"model": "MODEL_GOOGLE_GEMINI_3_1_PRO_LOW"},
+                            "quotaInfo": {"remainingFraction": 0.45, "resetTime": "2026-11-30T13:00:00Z"},
+                        },
+                        {
+                            "label": "Claude Opus 4.5",
+                            "modelOrAlias": {"model": "MODEL_ANTHROPIC_CLAUDE_OPUS_4_5"},
+                            "quotaInfo": {"resetTime": "2026-12-05T00:00:00Z"},
+                        },
+                    ]
+                },
+            }
+        }).encode("utf-8")
+        acc_b = usage._parse_user_status_account(shape_b, now=fixed_now)
+        self.assertEqual(acc_b["tier_name"], "Ultra")
+        self.assertEqual(len(acc_b["quota"]["buckets"]), 2)
+        by_label = {b["label"]: b for b in acc_b["quota"]["buckets"]}
+        self.assertEqual(by_label["Gemini Pro"]["window"], "5h")
+        self.assertEqual(by_label["Gemini Pro"]["remaining_fraction"], 0.45)
+        self.assertEqual(by_label["Claude"]["window"], "weekly")
+        self.assertEqual(by_label["Claude"]["remaining_fraction"], 0.0)
+
+        # Malformed quota must never break name/email parsing
+        malformed = json.dumps({
+            "userStatus": {
+                "name": "Safe User",
+                "email": "safe@example.com",
+                "quotaInfo": "unexpected-string",
+                "cascadeModelConfigData": 123,
+            }
+        }).encode("utf-8")
+        acc_m = usage._parse_user_status_account(malformed, now=fixed_now)
+        self.assertEqual(acc_m, {"name": "Safe User", "email": "safe@example.com"})
+
+        # Cache strips time-sensitive quota while live payload keeps it
+        cached = usage._normalize_cached_accounts([acc_a], keep_quota=False)
+        self.assertNotIn("quota", cached[0])
+        self.assertEqual(cached[0]["tier_name"], "Google AI Ultra")
+        live = usage._normalize_cached_accounts([acc_a], keep_quota=True)
+        self.assertIn("quota", live[0])
+
+        # Regression: Shape B same-family different remainingFraction merges cleanly (min fraction + earliest reset),
+        # invalid resetTime is stripped instead of breaking ingest, and "24_hour" maps to "daily".
+        edge_b = json.dumps({
+            "userStatus": {
+                "name": "Edge User",
+                "email": "edge@example.com",
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 3.1 Pro",
+                            "modelOrAlias": {"model": "MODEL_GOOGLE_GEMINI_3_1_PRO"},
+                            "quotaInfo": {"remainingFraction": 0.80, "resetTime": "2026-11-30T14:00:00Z"},
+                        },
+                        {
+                            "label": "Gemini 2.5 Pro",
+                            "modelOrAlias": {"model": "MODEL_GOOGLE_GEMINI_2_5_PRO"},
+                            "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-11-30T12:30:00Z"},
+                        },
+                        {
+                            "label": "GPT Bad Reset",
+                            "modelOrAlias": {"model": "MODEL_OPENAI_GPT_5"},
+                            "quotaInfo": {"remainingFraction": 0.5, "resetTime": "not-an-iso"},
+                        },
+                    ]
+                },
+            }
+        }).encode("utf-8")
+        acc_edge = usage._parse_user_status_account(edge_b, now=fixed_now)
+        self.assertEqual(len(acc_edge["quota"]["buckets"]), 2)
+        edge_by_label = {b["label"]: b for b in acc_edge["quota"]["buckets"]}
+        self.assertEqual(edge_by_label["Gemini Pro"]["remaining_fraction"], 0.25)
+        self.assertEqual(edge_by_label["Gemini Pro"]["reset_time"], "2026-11-30T12:30:00Z")
+        self.assertIsNone(edge_by_label["GPT"]["reset_time"])
+
+        daily_a = json.dumps({
+            "userStatus": {
+                "name": "Daily",
+                "email": "daily@example.com",
+                "quotaInfo": [{
+                    "displayName": "Pool",
+                    "buckets": [{"bucketId": "b1", "window": "24_hour", "remainingFraction": 0.9, "resetTime": "bad"}],
+                }],
+            }
+        }).encode("utf-8")
+        acc_daily = usage._parse_user_status_account(daily_a, now=fixed_now)
+        self.assertEqual(acc_daily["quota"]["buckets"][0]["window"], "daily")
+        self.assertIsNone(acc_daily["quota"]["buckets"][0]["reset_time"])

@@ -361,13 +361,14 @@ final class RemoteSyncManager {
         // Never overwrite a corrupted or unreadable config file during background account cache updates.
         guard !hasConfigLoadError else { return }
 
-        let accountsChanged = accounts != config.cachedAccounts
+        let cacheable = RemoteSyncAccount.normalized(accounts, keepQuota: false)
+        let accountsChanged = cacheable != config.cachedAccounts
         let shouldRefreshTimestamp = lastPersistedAccountTimestamp.map {
             observedAt.timeIntervalSince($0) >= 3600
         } ?? true
 
         guard accountsChanged || shouldRefreshTimestamp else { return }
-        config.cachedAccounts = accounts
+        config.cachedAccounts = cacheable
         config.accountObservedAt = observedAt
         lastPersistedAccountTimestamp = observedAt
         try? configStore.save(config)

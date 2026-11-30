@@ -104,30 +104,109 @@ enum RemoteSyncDateFormatting {
 struct RemoteSyncAccount: Codable, Equatable, Hashable, Sendable {
     let name: String
     let email: String
+    let tierID: String?
+    let tierName: String?
+    let quota: AppAccountQuotaSnapshot?
 
-    init(name: String, email: String) {
+    init(
+        name: String,
+        email: String,
+        tierID: String? = nil,
+        tierName: String? = nil,
+        quota: AppAccountQuotaSnapshot? = nil
+    ) {
         self.name = name
         self.email = email
+        self.tierID = tierID
+        self.tierName = tierName
+        self.quota = quota
     }
 
     init(_ identity: AppAccountIdentity) {
         self.name = identity.name
         self.email = identity.email
+        self.tierID = identity.tierID
+        self.tierName = identity.tierName
+        self.quota = identity.quota
+    }
+
+    /// Returns a copy suitable for persistent disk caching (keeps tier hints, omits time-sensitive quota).
+    var withoutQuota: RemoteSyncAccount {
+        RemoteSyncAccount(name: name, email: email, tierID: tierID, tierName: tierName, quota: nil)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case email
+        case tierID = "tier_id"
+        case tierName = "tier_name"
+        case quota
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.email = try container.decode(String.self, forKey: .email)
+        self.tierID = try container.decodeIfPresent(String.self, forKey: .tierID)
+        self.tierName = try container.decodeIfPresent(String.self, forKey: .tierName)
+        self.quota = try container.decodeIfPresent(AppAccountQuotaSnapshot.self, forKey: .quota)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(email, forKey: .email)
+        if let tierID, !tierID.isEmpty {
+            try container.encode(tierID, forKey: .tierID)
+        }
+        if let tierName, !tierName.isEmpty {
+            try container.encode(tierName, forKey: .tierName)
+        }
+        if let quota, !quota.buckets.isEmpty {
+            try container.encode(quota, forKey: .quota)
+        }
     }
 
     /// Trims, drops incomplete entries, sorts by `(name, email)`, and deduplicates by case-insensitive email.
-    static func normalized(_ accounts: [RemoteSyncAccount]) -> [RemoteSyncAccount] {
+    static func normalized(_ accounts: [RemoteSyncAccount], keepQuota: Bool = true) -> [RemoteSyncAccount] {
         var cleaned: [RemoteSyncAccount] = []
         cleaned.reserveCapacity(accounts.count)
         for account in accounts {
             let name = account.name.trimmingCharacters(in: .whitespacesAndNewlines)
             let email = account.email.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, !email.isEmpty else { continue }
-            cleaned.append(RemoteSyncAccount(name: name, email: email))
+            let tierID = account.tierID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tierName = account.tierName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleaned.append(
+                RemoteSyncAccount(
+                    name: name,
+                    email: email,
+                    tierID: tierID.flatMap { $0.isEmpty ? nil : String($0.prefix(128)) },
+                    tierName: tierName.flatMap { $0.isEmpty ? nil : String($0.prefix(128)) },
+                    quota: keepQuota ? account.quota : nil
+                )
+            )
         }
         cleaned.sort { ($0.name, $0.email) < ($1.name, $1.email) }
-        var seen: Set<String> = []
-        return cleaned.filter { seen.insert($0.email.lowercased()).inserted }
+        var deduped: [RemoteSyncAccount] = []
+        var indexByEmail: [String: Int] = [:]
+        for item in cleaned {
+            let key = item.email.lowercased()
+            if let existingIndex = indexByEmail[key] {
+                let prev = deduped[existingIndex]
+                deduped[existingIndex] = RemoteSyncAccount(
+                    name: prev.name,
+                    email: prev.email,
+                    tierID: prev.tierID ?? item.tierID,
+                    tierName: prev.tierName ?? item.tierName,
+                    quota: prev.quota ?? item.quota
+                )
+            } else {
+                indexByEmail[key] = deduped.count
+                deduped.append(item)
+            }
+        }
+        return deduped
     }
 }
 
@@ -582,7 +661,7 @@ extension RemoteSyncConfig: Codable {
         let validDeviceID = !rawDeviceID.isEmpty && rawDeviceID.utf8.allSatisfy { (0x21...0x7E).contains($0) }
         deviceID = validDeviceID ? rawDeviceID : UUID().uuidString.lowercased()
         let rawCachedAccounts = try container.decodeIfPresent([RemoteSyncAccount].self, forKey: .cachedAccounts) ?? []
-        cachedAccounts = RemoteSyncAccount.normalized(rawCachedAccounts)
+        cachedAccounts = RemoteSyncAccount.normalized(rawCachedAccounts, keepQuota: false)
         if let rawObserved = try container.decodeIfPresent(String.self, forKey: .accountObservedAt) {
             accountObservedAt = RemoteSyncDateFormatting.parseISO8601(rawObserved)
         } else {
@@ -599,7 +678,7 @@ extension RemoteSyncConfig: Codable {
         try container.encode(memberDisplayName, forKey: .memberDisplayName)
         try container.encode(deviceLabel, forKey: .deviceLabel)
         try container.encode(deviceID, forKey: .deviceID)
-        try container.encode(cachedAccounts, forKey: .cachedAccounts)
+        try container.encode(RemoteSyncAccount.normalized(cachedAccounts, keepQuota: false), forKey: .cachedAccounts)
         if let accountObservedAt {
             try container.encode(RemoteSyncDateFormatting.iso8601Shanghai(accountObservedAt), forKey: .accountObservedAt)
         } else {
@@ -1584,8 +1663,8 @@ struct RemoteSyncPayload: Equatable, Sendable, Encodable {
         let accountSource: RemoteAccountSource
         let observedAt: Date?
 
-        let normalizedLive = liveAccounts.map(RemoteSyncAccount.normalized) ?? []
-        let normalizedCached = RemoteSyncAccount.normalized(config.cachedAccounts)
+        let normalizedLive = liveAccounts.map { RemoteSyncAccount.normalized($0, keepQuota: true) } ?? []
+        let normalizedCached = RemoteSyncAccount.normalized(config.cachedAccounts, keepQuota: false)
 
         if !normalizedLive.isEmpty {
             resolvedAccounts = normalizedLive
