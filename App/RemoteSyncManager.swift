@@ -35,6 +35,8 @@ final class RemoteSyncManager {
     private(set) var consecutiveFailures = 0
     private(set) var lastLoadError: String?
     private(set) var lastSaveError: String?
+    private(set) var pendingExternalImport: RemoteSyncImportConfig?
+    private(set) var pendingExternalImportError: String?
 
     init(
         configStore: RemoteSyncConfigStore = RemoteSyncConfigStore(),
@@ -146,6 +148,45 @@ final class RemoteSyncManager {
 
     func pushNow(trigger: RemoteSyncTrigger = .manual) {
         launchPushTask(trigger: trigger, refreshLocal: true)
+    }
+
+    /// Stages an incoming `agy-sync://` URL for explicit user confirmation in the Settings UI.
+    func receiveExternalImportURL(_ url: URL) {
+        do {
+            pendingExternalImport = try RemoteSyncImportParser.parse(url.absoluteString)
+            pendingExternalImportError = nil
+        } catch {
+            pendingExternalImport = nil
+            pendingExternalImportError = error.localizedDescription
+        }
+    }
+
+    func clearPendingExternalImport() {
+        pendingExternalImport = nil
+        pendingExternalImportError = nil
+    }
+
+    /// Applies an imported sync configuration while preserving this machine's unique `device_id` and cached accounts.
+    func applyImport(_ imported: RemoteSyncImportConfig, triggerPush: Bool = true) {
+        pendingExternalImport = nil
+        pendingExternalImportError = nil
+        updateConfig { next in
+            next.endpointURL = imported.endpointURL
+            next.token = imported.token
+            next.enabled = imported.enabled
+            if let interval = imported.intervalMinutes {
+                next.intervalMinutes = interval
+            }
+            if let member = imported.memberDisplayName {
+                next.memberDisplayName = member
+            }
+            if let device = imported.deviceLabel {
+                next.deviceLabel = device
+            }
+        }
+        if triggerPush, config.enabled, canPush, !isPushInFlight {
+            pushNow(trigger: .manual)
+        }
     }
 
     @discardableResult

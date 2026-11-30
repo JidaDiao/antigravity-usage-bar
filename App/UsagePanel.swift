@@ -16,6 +16,7 @@ final class PanelState {
     var showAccount = false
     var maxCardHeight: CGFloat = 640
     var refreshSpin = 0
+    var remoteSyncFocusTick = 0
     var cardFrame: CGRect = .zero
 
     func selectRange(_ next: UsageRange) {

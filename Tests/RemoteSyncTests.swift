@@ -696,6 +696,85 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertEqual(manager.phase, phaseBeforeCancel)
     }
 
+    // MARK: - One-Click Config Import & Export
+
+    func testImportParserSupportsSyncURIEmbeddedTextJSONAndCLICommand() throws {
+        // 1. Standard agy-sync:// URI embedded inside a chat message
+        let chatText = """
+        大家用这个链接导入拼车面板：
+        agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&token=agy_secret123&interval=15&enable=1&name=Antigravity%20%E6%8B%BC%E8%BD%A6
+        """
+        let fromURI = try RemoteSyncImportParser.parse(chatText)
+        XCTAssertEqual(fromURI.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertEqual(fromURI.token, "agy_secret123")
+        XCTAssertEqual(fromURI.intervalMinutes, 15)
+        XCTAssertTrue(fromURI.enabled)
+        XCTAssertEqual(fromURI.panelName, "Antigravity 拼车")
+        XCTAssertEqual(fromURI.endpointHostSummary, "panel.example.com")
+
+        // 2. JSON object (both remote-sync.json keys and short keys)
+        let jsonText = """
+        {"endpoint_url":"https://panel.example.com/api/v1/usage/push","token":"tok_json","interval_minutes":30,"enabled":false,"member_display_name":"小明","device_label":"家里 Mac"}
+        """
+        let fromJSON = try RemoteSyncImportParser.parse(jsonText)
+        XCTAssertEqual(fromJSON.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertEqual(fromJSON.token, "tok_json")
+        XCTAssertEqual(fromJSON.intervalMinutes, 30)
+        XCTAssertFalse(fromJSON.enabled)
+        XCTAssertEqual(fromJSON.memberDisplayName, "小明")
+        XCTAssertEqual(fromJSON.deviceLabel, "家里 Mac")
+
+        // 3. Linux CLI command paste
+        let cliText = "agy-usage sync config --enable --url https://panel.example.com/api/v1/usage/push --token 'tok_cli' --interval 5 --device 'DevBox'"
+        let fromCLI = try RemoteSyncImportParser.parse(cliText)
+        XCTAssertEqual(fromCLI.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertEqual(fromCLI.token, "tok_cli")
+        XCTAssertEqual(fromCLI.intervalMinutes, 5)
+        XCTAssertTrue(fromCLI.enabled)
+        XCTAssertEqual(fromCLI.deviceLabel, "DevBox")
+
+        // 4. Reject invalid inputs
+        XCTAssertThrowsError(try RemoteSyncImportParser.parse("   "))
+        XCTAssertThrowsError(try RemoteSyncImportParser.parse("not a valid config"))
+        XCTAssertThrowsError(try RemoteSyncImportParser.parse("agy-sync://v1?url=ftp://bad.example.com/push"))
+    }
+
+    func testConfigExportImportRoundTripAndManagerApplyPreservesDeviceID() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-import-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+
+        var initial = RemoteSyncConfig.defaultConfig(deviceID: "local-stable-device-id")
+        initial.deviceLabel = "我的 MacBook"
+        initial.cachedAccounts = [RemoteSyncAccount(name: "Alice", email: "alice@example.com")]
+        try store.save(initial)
+
+        var source = RemoteSyncConfig.defaultConfig(deviceID: "other-machine-id")
+        source.enabled = true
+        source.endpointURL = "https://panel.example.com/api/v1/usage/push"
+        source.token = "agy_roundtrip_token"
+        source.intervalMinutes = 15
+        let exportedURI = try XCTUnwrap(source.exportImportURI(panelName: "测试面板"))
+        XCTAssertFalse(exportedURI.contains("other-machine-id"))
+
+        let manager = RemoteSyncManager(configStore: store, client: RemoteSyncClient(session: makeMockSession()))
+        manager.receiveExternalImportURL(try XCTUnwrap(URL(string: exportedURI)))
+        let pending = try XCTUnwrap(manager.pendingExternalImport)
+        XCTAssertEqual(pending.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertEqual(pending.token, "agy_roundtrip_token")
+        XCTAssertEqual(pending.intervalMinutes, 15)
+
+        manager.applyImport(pending, triggerPush: false)
+        XCTAssertNil(manager.pendingExternalImport)
+        XCTAssertEqual(manager.config.deviceID, "local-stable-device-id")
+        XCTAssertEqual(manager.config.deviceLabel, "我的 MacBook")
+        XCTAssertEqual(manager.config.cachedAccounts.first?.email, "alice@example.com")
+        XCTAssertEqual(manager.config.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertEqual(manager.config.token, "agy_roundtrip_token")
+        XCTAssertEqual(manager.config.intervalMinutes, 15)
+        XCTAssertTrue(manager.config.enabled)
+    }
+
     private func makeMockSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockRemoteSyncURLProtocol.self]

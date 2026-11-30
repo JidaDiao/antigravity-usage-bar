@@ -188,6 +188,370 @@ struct RemoteSyncConfig: Equatable, Sendable {
         }
         return url.scheme?.lowercased() == "http"
     }
+
+    /// Generates a shareable `agy-sync://v1?...` URI for one-click import on macOS or Linux CLI.
+    /// Deliberately excludes `device_id` and cached accounts so each machine keeps its own identity.
+    func exportImportURI(panelName: String? = nil) -> String? {
+        guard case .valid(let url) = RemoteSyncURLValidator.validate(trimmedEndpointURL),
+              RemoteSyncTokenValidator.validate(trimmedToken) == nil else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = RemoteSyncImportParser.uriScheme
+        components.host = "v1"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "url", value: url.absoluteString),
+        ]
+        if !trimmedToken.isEmpty {
+            items.append(URLQueryItem(name: "token", value: trimmedToken))
+        }
+        items.append(URLQueryItem(name: "interval", value: String(effectiveIntervalMinutes)))
+        items.append(URLQueryItem(name: "enable", value: enabled ? "1" : "0"))
+        if let member = normalizedMemberDisplayName {
+            items.append(URLQueryItem(name: "member", value: member))
+        }
+        if let panelName {
+            let trimmedName = panelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty {
+                items.append(URLQueryItem(name: "name", value: trimmedName))
+            }
+        }
+        components.queryItems = items
+        return components.url?.absoluteString
+    }
+}
+
+// MARK: - One-Click Config Import
+
+struct RemoteSyncImportConfig: Equatable, Sendable {
+    let endpointURL: String
+    let token: String
+    let intervalMinutes: Int?
+    let enabled: Bool
+    let memberDisplayName: String?
+    let deviceLabel: String?
+    let panelName: String?
+
+    var endpointHostSummary: String {
+        if let components = URLComponents(string: endpointURL), let host = components.host, !host.isEmpty {
+            if let port = components.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+        return endpointURL
+    }
+}
+
+enum RemoteSyncImportError: Error, Equatable, Sendable, LocalizedError {
+    case emptyInput
+    case unrecognizedFormat
+    case invalidURL(String)
+    case invalidToken(String)
+    case invalidInterval(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyInput:
+            return "导入内容为空，请先复制 agy-sync:// 链接、JSON 或 CLI 配置命令"
+        case .unrecognizedFormat:
+            return "无法识别导入格式，支持 agy-sync:// 链接、JSON 配置或 agy-usage sync 命令"
+        case .invalidURL(let message):
+            return message
+        case .invalidToken(let message):
+            return message
+        case .invalidInterval(let message):
+            return message
+        }
+    }
+}
+
+enum RemoteSyncImportParser {
+    static let uriScheme = "agy-sync"
+
+    static func parse(_ rawInput: String) throws -> RemoteSyncImportConfig {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw RemoteSyncImportError.emptyInput
+        }
+
+        if let embeddedURI = extractEmbeddedSyncURI(from: trimmed) {
+            return try parseSyncURI(embeddedURI)
+        }
+
+        if trimmed.hasPrefix("{") {
+            return try parseJSON(trimmed)
+        }
+
+        if let cliConfig = try parseCLICommandIfPresent(trimmed) {
+            return cliConfig
+        }
+
+        if case .valid(let directURL) = RemoteSyncURLValidator.validate(trimmed) {
+            return RemoteSyncImportConfig(
+                endpointURL: directURL.absoluteString,
+                token: "",
+                intervalMinutes: nil,
+                enabled: true,
+                memberDisplayName: nil,
+                deviceLabel: nil,
+                panelName: nil
+            )
+        }
+
+        throw RemoteSyncImportError.unrecognizedFormat
+    }
+
+    private static func extractEmbeddedSyncURI(from text: String) -> String? {
+        guard let range = text.range(of: "\(uriScheme)://", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let tail = text[range.lowerBound...]
+        var end = tail.endIndex
+        for index in tail.indices {
+            let ch = tail[index]
+            if ch.isWhitespace || ch == "'" || ch == "\"" || ch == "`" || ch == ")" || ch == ">" {
+                end = index
+                break
+            }
+        }
+        let candidate = String(tail[..<end]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;"))
+        return candidate.isEmpty ? nil : candidate
+    }
+
+    private static func parseSyncURI(_ uriText: String) throws -> RemoteSyncImportConfig {
+        guard let components = URLComponents(string: uriText),
+              components.scheme?.lowercased() == uriScheme else {
+            throw RemoteSyncImportError.unrecognizedFormat
+        }
+        var params: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            let key = item.name.lowercased()
+            if params[key] == nil, let value = item.value {
+                params[key] = value
+            }
+        }
+
+        let rawURL = params["url"] ?? params["endpoint_url"] ?? ""
+        let rawToken = params["token"] ?? ""
+        let rawInterval = params["interval"] ?? params["interval_minutes"]
+        let rawEnable = params["enable"] ?? params["enabled"]
+        let rawMember = params["member"] ?? params["member_display_name"]
+        let rawDevice = params["device"] ?? params["device_label"]
+        let rawName = params["name"] ?? params["group_name"]
+
+        return try buildValidatedConfig(
+            rawURL: rawURL,
+            rawToken: rawToken,
+            rawIntervalString: rawInterval,
+            rawIntervalInt: nil,
+            rawEnableString: rawEnable,
+            rawEnableBool: nil,
+            rawMember: rawMember,
+            rawDevice: rawDevice,
+            rawPanelName: rawName
+        )
+    }
+
+    private static func parseJSON(_ jsonText: String) throws -> RemoteSyncImportConfig {
+        guard let data = jsonText.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RemoteSyncImportError.unrecognizedFormat
+        }
+
+        let rawURL = (object["url"] as? String) ?? (object["endpoint_url"] as? String) ?? ""
+        let rawToken = (object["token"] as? String) ?? ""
+        let intervalInt = (object["interval"] as? Int) ?? (object["interval_minutes"] as? Int)
+        let intervalStr = (object["interval"] as? String) ?? (object["interval_minutes"] as? String)
+        let enableBool = (object["enabled"] as? Bool) ?? (object["enable"] as? Bool)
+        let enableStr = (object["enabled"] as? String) ?? (object["enable"] as? String)
+        let rawMember = (object["member"] as? String) ?? (object["member_display_name"] as? String)
+        let rawDevice = (object["device"] as? String) ?? (object["device_label"] as? String)
+        let rawName = (object["name"] as? String) ?? (object["group_name"] as? String)
+
+        return try buildValidatedConfig(
+            rawURL: rawURL,
+            rawToken: rawToken,
+            rawIntervalString: intervalStr,
+            rawIntervalInt: intervalInt,
+            rawEnableString: enableStr,
+            rawEnableBool: enableBool,
+            rawMember: rawMember,
+            rawDevice: rawDevice,
+            rawPanelName: rawName
+        )
+    }
+
+    private static func parseCLICommandIfPresent(_ text: String) throws -> RemoteSyncImportConfig? {
+        guard text.contains("--url") else { return nil }
+        let tokens = tokenizeShellWords(text)
+        guard !tokens.isEmpty else { return nil }
+
+        var rawURL = ""
+        var rawToken = ""
+        var rawInterval: String?
+        var rawEnable: Bool?
+        var rawMember: String?
+        var rawDevice: String?
+
+        var index = 0
+        while index < tokens.count {
+            let arg = tokens[index]
+            func nextValue() -> String? {
+                guard index + 1 < tokens.count else { return nil }
+                index += 1
+                return tokens[index]
+            }
+            if arg == "--url" {
+                rawURL = nextValue() ?? ""
+            } else if arg.hasPrefix("--url=") {
+                rawURL = String(arg.dropFirst("--url=".count))
+            } else if arg == "--token" {
+                rawToken = nextValue() ?? ""
+            } else if arg.hasPrefix("--token=") {
+                rawToken = String(arg.dropFirst("--token=".count))
+            } else if arg == "--interval" {
+                rawInterval = nextValue()
+            } else if arg.hasPrefix("--interval=") {
+                rawInterval = String(arg.dropFirst("--interval=".count))
+            } else if arg == "--member" {
+                rawMember = nextValue()
+            } else if arg.hasPrefix("--member=") {
+                rawMember = String(arg.dropFirst("--member=".count))
+            } else if arg == "--device" {
+                rawDevice = nextValue()
+            } else if arg.hasPrefix("--device=") {
+                rawDevice = String(arg.dropFirst("--device=".count))
+            } else if arg == "--enable" {
+                rawEnable = true
+            } else if arg == "--disable" {
+                rawEnable = false
+            }
+            index += 1
+        }
+
+        return try buildValidatedConfig(
+            rawURL: rawURL,
+            rawToken: rawToken,
+            rawIntervalString: rawInterval,
+            rawIntervalInt: nil,
+            rawEnableString: nil,
+            rawEnableBool: rawEnable,
+            rawMember: rawMember,
+            rawDevice: rawDevice,
+            rawPanelName: nil
+        )
+    }
+
+    private static func tokenizeShellWords(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaping = false
+
+        for ch in text {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                escaping = true
+                continue
+            }
+            if let activeQuote = quote {
+                if ch == activeQuote {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    private static func buildValidatedConfig(
+        rawURL: String,
+        rawToken: String,
+        rawIntervalString: String?,
+        rawIntervalInt: Int?,
+        rawEnableString: String?,
+        rawEnableBool: Bool?,
+        rawMember: String?,
+        rawDevice: String?,
+        rawPanelName: String?
+    ) throws -> RemoteSyncImportConfig {
+        let validURL: URL
+        switch RemoteSyncURLValidator.validate(rawURL) {
+        case .empty:
+            throw RemoteSyncImportError.invalidURL("导入配置缺少服务器地址（url）")
+        case .invalid(let reason):
+            throw RemoteSyncImportError.invalidURL(reason)
+        case .valid(let url):
+            validURL = url
+        }
+
+        let trimmedToken = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let tokenError = RemoteSyncTokenValidator.validate(trimmedToken) {
+            throw RemoteSyncImportError.invalidToken(tokenError)
+        }
+
+        var resolvedInterval: Int?
+        if let rawIntervalInt {
+            guard (1...1440).contains(rawIntervalInt) else {
+                throw RemoteSyncImportError.invalidInterval("推送周期需在 1 到 1440 分钟之间")
+            }
+            resolvedInterval = rawIntervalInt
+        } else if let rawIntervalString {
+            let cleaned = rawIntervalString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                guard let parsed = Int(cleaned), (1...1440).contains(parsed) else {
+                    throw RemoteSyncImportError.invalidInterval("推送周期需在 1 到 1440 分钟之间")
+                }
+                resolvedInterval = parsed
+            }
+        }
+
+        var resolvedEnable = true
+        if let rawEnableBool {
+            resolvedEnable = rawEnableBool
+        } else if let rawEnableString {
+            let lowered = rawEnableString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["0", "false", "no", "off"].contains(lowered) {
+                resolvedEnable = false
+            } else if ["1", "true", "yes", "on"].contains(lowered) {
+                resolvedEnable = true
+            }
+        }
+
+        func cleanedOptional(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        return RemoteSyncImportConfig(
+            endpointURL: validURL.absoluteString,
+            token: trimmedToken,
+            intervalMinutes: resolvedInterval,
+            enabled: resolvedEnable,
+            memberDisplayName: cleanedOptional(rawMember),
+            deviceLabel: cleanedOptional(rawDevice),
+            panelName: cleanedOptional(rawPanelName)
+        )
+    }
 }
 
 extension RemoteSyncConfig: Codable {

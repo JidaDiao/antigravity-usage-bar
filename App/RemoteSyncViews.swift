@@ -7,6 +7,7 @@ struct RemoteSyncSettingsSection: View {
         case token
         case member
         case device
+        case importInput
     }
 
     let remoteSync: RemoteSyncManager
@@ -18,9 +19,15 @@ struct RemoteSyncSettingsSection: View {
     @State private var draftMemberName: String
     @State private var draftDeviceLabel: String
     @State private var revealToken = false
+    @State private var showImportBox = false
+    @State private var importInputText = ""
+    @State private var importFeedback: (isError: Bool, message: String)?
+    @State private var importFeedbackTask: Task<Void, Never>?
     @State private var copiedJSON = false
+    @State private var copiedImportURI = false
     @State private var copiedDeviceID = false
     @State private var copiedJSONTask: Task<Void, Never>?
+    @State private var copiedImportURITask: Task<Void, Never>?
     @State private var copiedDeviceIDTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
     @Environment(\.palette) private var palette
@@ -89,7 +96,7 @@ struct RemoteSyncSettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("远程推送")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.muted)
@@ -101,10 +108,55 @@ struct RemoteSyncSettingsSection: View {
                     }
                     .buttonStyle(PanelLinkButtonStyle())
                 }
+                Button("一键导入") {
+                    importFromClipboardOrPrompt()
+                }
+                .buttonStyle(PanelLinkButtonStyle())
+                .help("自动识别剪贴板中的 agy-sync:// 链接、JSON 或 CLI 命令；若无有效内容则展开粘贴框")
             }
             .padding(.top, 14)
             .padding(.bottom, 6)
             .padding(.horizontal, 4)
+
+            if let pending = remoteSync.pendingExternalImport {
+                externalImportConfirmationCard(pending)
+                    .padding(.bottom, 8)
+            } else if let extError = remoteSync.pendingExternalImportError {
+                HStack(spacing: 8) {
+                    Text("导入链接无效：\(extError)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("知道了") {
+                        remoteSync.clearPendingExternalImport()
+                    }
+                    .buttonStyle(PanelTextButtonStyle())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .panelCard(palette)
+                .padding(.bottom, 8)
+            }
+
+            if showImportBox {
+                inlineImportBox
+                    .padding(.bottom, 8)
+            }
+
+            if let feedback = importFeedback {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(feedback.isError ? palette.red : palette.green)
+                        .frame(width: 6, height: 6)
+                    Text(feedback.message)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(feedback.isError ? palette.red : palette.green)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 6)
+            }
 
             VStack(spacing: 0) {
                 row {
@@ -259,11 +311,15 @@ struct RemoteSyncSettingsSection: View {
                 commitDrafts()
             }
         }
+        .onChange(of: remoteSync.config) { _, _ in
+            syncDraftsFromConfig()
+        }
         .onChange(of: isSettingsVisible) { _, visible in
             if visible {
                 syncDraftsFromConfig()
             } else {
                 revealToken = false
+                showImportBox = false
                 focusedField = nil
                 commitDrafts()
             }
@@ -356,10 +412,18 @@ struct RemoteSyncSettingsSection: View {
             }
 
             HStack(spacing: 10) {
-                Button(copiedJSON ? "已复制 Payload" : "复制 Payload 示例") {
-                    copyPayloadExample()
+                Button(copiedImportURI ? "已复制链接" : "复制导入链接") {
+                    copyImportURI()
                 }
                 .buttonStyle(PanelLinkButtonStyle())
+                .disabled(!draftCanPush)
+                .opacity(draftCanPush ? 1 : 0.45)
+                .help("复制 agy-sync:// 一键导入链接，可分享给同组其他设备（不含本机 device_id）")
+
+                Button(copiedJSON ? "已复制 Payload" : "Payload 示例") {
+                    copyPayloadExample()
+                }
+                .buttonStyle(PanelTextButtonStyle())
                 .help("将当前本机生成的完整 JSON 请求体复制到剪贴板，方便调试服务端")
 
                 Spacer()
@@ -460,6 +524,147 @@ struct RemoteSyncSettingsSection: View {
             $0.token = token
             $0.memberDisplayName = member
             $0.deviceLabel = device
+        }
+    }
+
+    private func externalImportConfirmationCard(_ pending: RemoteSyncImportConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(pending.panelName.map { "收到「\($0)」导入请求" } ?? "收到远程推送导入请求")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(importSummaryText(pending))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button("确认导入并推送") {
+                    focusedField = nil
+                    remoteSync.applyImport(pending, triggerPush: true)
+                    syncDraftsFromConfig()
+                    showTransientFeedback(isError: false, message: "已导入 \(pending.endpointHostSummary) 并开始推送")
+                }
+                .buttonStyle(PanelAccentButtonStyle())
+
+                Button("取消") {
+                    remoteSync.clearPendingExternalImport()
+                }
+                .buttonStyle(PanelTextButtonStyle())
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .panelCard(palette)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    private var inlineImportBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("粘贴导入配置")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+                Spacer()
+                Button("关闭") {
+                    showImportBox = false
+                    focusedField = nil
+                }
+                .buttonStyle(PanelTextButtonStyle())
+            }
+            TextField("agy-sync://v1?... 或 JSON / CLI 命令", text: $importInputText)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .focused($focusedField, equals: .importInput)
+                .onSubmit { applyManualImportText() }
+                .font(.system(size: 11.5, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(palette.segmentTrack, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(palette.line, lineWidth: 0.75)
+                )
+            HStack(spacing: 8) {
+                Text("支持面板导出的 agy-sync:// 链接、JSON 或 agy-usage sync 命令")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("导入并推送") {
+                    applyManualImportText()
+                }
+                .buttonStyle(PanelAccentButtonStyle())
+                .disabled(importInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .panelCard(palette)
+    }
+
+    private func importSummaryText(_ imported: RemoteSyncImportConfig) -> String {
+        let intervalText = imported.intervalMinutes.map { "每 \($0) 分钟" } ?? "保持原周期"
+        let tokenText = imported.token.isEmpty ? "无 Token" : "含鉴权 Token"
+        return "\(imported.endpointHostSummary) · \(intervalText) · \(tokenText)"
+    }
+
+    private func importFromClipboardOrPrompt() {
+        focusedField = nil
+        if let raw = NSPasteboard.general.string(forType: .string),
+           let parsed = try? RemoteSyncImportParser.parse(raw) {
+            remoteSync.applyImport(parsed, triggerPush: true)
+            syncDraftsFromConfig()
+            showImportBox = false
+            importInputText = ""
+            showTransientFeedback(isError: false, message: "已从剪贴板导入 \(parsed.endpointHostSummary)，正在推送验证…")
+            return
+        }
+        withAnimation(Motion.ease(0.22)) {
+            showImportBox = true
+        }
+        focusedField = .importInput
+        showTransientFeedback(isError: false, message: "剪贴板未检测到导入链接，请在下方粘贴后点击「导入并推送」")
+    }
+
+    private func applyManualImportText() {
+        do {
+            let parsed = try RemoteSyncImportParser.parse(importInputText)
+            focusedField = nil
+            remoteSync.applyImport(parsed, triggerPush: true)
+            syncDraftsFromConfig()
+            showImportBox = false
+            importInputText = ""
+            showTransientFeedback(isError: false, message: "已导入 \(parsed.endpointHostSummary)，正在推送验证…")
+        } catch {
+            showTransientFeedback(isError: true, message: error.localizedDescription)
+        }
+    }
+
+    private func showTransientFeedback(isError: Bool, message: String) {
+        importFeedbackTask?.cancel()
+        importFeedback = (isError: isError, message: message)
+        importFeedbackTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            importFeedback = nil
+        }
+    }
+
+    private func copyImportURI() {
+        commitDrafts()
+        guard let uri = remoteSync.config.exportImportURI() else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(uri, forType: .string)
+        copiedImportURI = true
+        copiedImportURITask?.cancel()
+        copiedImportURITask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedImportURI = false
         }
     }
 

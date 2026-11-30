@@ -55,6 +55,7 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     let updater = AppUpdater()
     let remoteSync = RemoteSyncManager()
     private var statusController: StatusItemController?
+    private var pendingLaunchImportURL: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditMenu()
@@ -71,6 +72,27 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         remoteSync.start()
         store.start()
         updater.start()
+
+        if let pendingLaunchImportURL {
+            self.pendingLaunchImportURL = nil
+            handleIncomingURL(pendingLaunchImportURL)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.scheme?.lowercased() == RemoteSyncImportParser.uriScheme }) else {
+            return
+        }
+        if statusController == nil {
+            pendingLaunchImportURL = url
+            return
+        }
+        handleIncomingURL(url)
+    }
+
+    private func handleIncomingURL(_ url: URL) {
+        remoteSync.receiveExternalImportURL(url)
+        statusController?.openRemoteSyncSettings()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

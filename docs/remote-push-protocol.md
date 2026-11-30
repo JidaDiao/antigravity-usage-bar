@@ -502,5 +502,28 @@ Authorization: Bearer <optional-token>
 
 ## 6. 调试技巧
 
-- **macOS**：在菜单栏面板点击「设置 → 远程推送」，点击「复制 Payload 示例」即可把当前本机真实生成的完整 JSON 复制到剪贴板，用于模拟 `curl -X POST` 调试服务端。
+- **macOS**：在菜单栏面板点击「设置 → 远程推送」，点击「Payload 示例」即可把当前本机真实生成的完整 JSON 复制到剪贴板，用于模拟 `curl -X POST` 调试服务端。
 - **Linux**：运行 `agy-usage sync push --dry-run` 可在不发起网络请求的情况下直接输出完整 JSON Payload。
+
+---
+
+## 7. 一键导入链接格式（`agy-sync://v1`）
+
+为了方便拼车面板或队友快速把推送配置分发给 macOS 与 Linux 客户端，双端统一支持 `agy-sync://v1` 导入链接、JSON 对象或 `agy-usage sync config ...` 命令粘贴导入（导入时严格保留本机已有 `device_id` 与账号缓存，不发生设备主键冲突）：
+
+```text
+agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&token=agy_xxx&interval=5&enable=1&name=Antigravity%20%E6%8B%BC%E8%BD%A6%E7%9C%8B%E6%9D%BF
+```
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `url`（或 `endpoint_url`） | 是 | 完整接收 URL（`https://` 或 `http://`） |
+| `token` | 否 | 可选 Bearer Token；留空或不传表示无 Token（不会继承旧服务的 Token） |
+| `interval`（或 `interval_minutes`） | 否 | 推送周期（`1`–`1440` 分钟，省略则保留本机当前周期） |
+| `enable`（或 `enabled`） | 否 | `1/true` 或 `0/false`，省略默认 `1`（导入即开启） |
+| `member`（或 `member_display_name`） | 否 | 可选成员显示名；省略时保留本机已有备注 |
+| `device`（或 `device_label`） | 否 | 可选设备备注；省略时保留本机已有设备备注 |
+| `name` | 否 | 面板名称，仅用于客户端确认提示展示 |
+
+- **macOS**：支持在「设置 → 远程推送」点 **「一键导入」**（自动识别剪贴板或展开粘贴框），也支持通过浏览器点击 `agy-sync://v1?...` 直接唤起面板并在用户确认后导入推送。
+- **Linux CLI**：支持 `agy-usage sync import '<agy-sync://v1?...>' --push`（同样支持 `--file <path>` 或标准输入管道）以及 `agy-usage sync export` 导出当前配置链接。

@@ -193,6 +193,18 @@ final class StatusItemController: NSObject {
         installMonitors()
     }
 
+    func openRemoteSyncSettings() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if !state.isPresented {
+            showPanel()
+        } else {
+            panel.orderFrontRegardless()
+            panel.makeKey()
+        }
+        state.setSettings(true)
+        state.remoteSyncFocusTick += 1
+    }
+
     private func hidePanel() {
         guard state.isPresented else { return }
         state.isPresented = false

@@ -60,7 +60,7 @@
 - **任务与子 Agent 调用过程可查**：只读结合 `conversation_summaries.db` 获取真实会话标题与父子关系，自动将子 Agent 归入所属主任务汇总（无重复计数）；点击/回车可展开逐轮调用明细（时间、`#step`、模型、入/出/缓 Token 及去重工具列表）。
 - **原生双端体验**：macOS 采用 SwiftUI + AppKit 状态栏 + ServiceManagement，面板跟随系统深浅色；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
 - **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity 显示名与邮箱（App 与 CLI 共用同一登录账号，用量统计仍按 App / CLI 独立拆分）；默认全部用量日志与数据库仅在本地只读处理、不上传外部服务器。
-- **可选远程定期推送（家庭组/多机看板）**：默认关闭；可在 macOS 设置页或 Linux `agy-usage sync` 中填写自建服务器接收地址（支持 HTTPS / 内网 HTTP 与可选 Bearer Token），按周期推送聚合后的 Token 用量（窗口汇总 + 48 小时/90 天时间桶，不含任务标题与对话内容）、账号与机器信息。完整接口与 JSON 格式见 [远程用量推送协议规范](docs/remote-push-protocol.md)。
+- **可选远程定期推送（家庭组/多机看板）**：默认关闭；可在 macOS 设置页或 Linux `agy-usage sync` 中填写自建服务器接收地址（支持 HTTPS / 内网 HTTP 与可选 Bearer Token），按周期推送聚合后的 Token 用量（窗口汇总 + 48 小时/90 天时间桶，不含任务标题与对话内容）、账号与机器信息。完整接口与 JSON 格式见 [远程用量推送协议规范](docs/remote-push-protocol.md)，仓库内同时提供开箱即用的自托管拼车看板服务，详见 [Antigravity 拼车面板](Panel/README.md)。
 
 ---
 
@@ -77,7 +77,7 @@
 - **自动刷新与登录启动**：每 5 秒增量检查日志与 SQLite WAL 变化，账号每 30 秒检查一次，点击右上角刷新按钮或按 `⌘R` 可立即更新；点头像查看当前登录账号（App 与 CLI 共用同一账号）。「登录时启动」在设置页（`⌘,`）中，由 macOS `SMAppService` 管理。
 - **菜单栏今日用量**：默认在仪表图标旁显示今日 Token，有新用量时指针摆动一次；可在设置中关闭。
 - **应用内一键更新**：支持从 GitHub Releases 自动或手动检查新版本；发现新版本后可直接点击面板提示或「设置 → 更新 → 立即更新」，自动完成下载、SHA-256 与签名校验、替换应用包及重启，无需重新下载 DMG（可在设置中关闭自动检查）。
-- **远程推送到自定义面板**：在「设置 → 远程推送」中开启并填写完整接收 URL（支持可选 Bearer Token、成员备注、设备备注与 `1 / 5 / 15 / 30 / 60 分钟` 推送周期），支持「立即推送」测试与一键复制完整 JSON Payload 示例；配置与密钥保存在用户私有 `0600` 文件中。
+- **远程推送到自定义面板**：在「设置 → 远程推送」中开启并填写完整接收 URL（支持可选 Bearer Token、成员备注、设备备注与 `1 / 5 / 15 / 30 / 60 分钟` 推送周期），支持 **「一键导入」**（识别剪贴板中的 `agy-sync://` 链接 / JSON / CLI 命令，并支持浏览器点击 `agy-sync://` 协议链接确认导入）、**「复制导入链接」**、「立即推送」测试与复制 JSON Payload 示例；配置与密钥保存在用户私有 `0600` 文件中。
 
 ### 直接下载 DMG 安装（推荐，无需 Xcode）
 
@@ -169,6 +169,8 @@ agy-usage --plain --exact          # 一次性精确个位文本报告
 agy-usage --range all --json       # 输出 JSON（含 overall、models、sources、tasks）
 agy-usage account                  # 查看当前本机 Antigravity 登录账号（App 与 CLI 共用）
 agy-usage account --json
+agy-usage sync import 'agy-sync://v1?...' --push  # 一键导入推送配置（支持链接/JSON/--file/stdin）并立即测试推送
+agy-usage sync export                             # 导出当前推送配置为 agy-sync:// 链接（不含本机 device_id）
 agy-usage sync config --enable --url https://panel.example.com/api/v1/usage/push --interval 5
 agy-usage sync status              # 查看远程推送配置与最近同步结果
 agy-usage sync push --dry-run      # 仅打印完整推送 JSON Payload（不发网络请求）

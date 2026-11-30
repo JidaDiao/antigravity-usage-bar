@@ -276,8 +276,9 @@ struct SettingsPane: View {
             .padding(.horizontal, 10)
             .frame(height: UsagePanel.headerHeight)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
                     groupTitle("通用", first: true)
                     VStack(spacing: 0) {
                         row {
@@ -394,6 +395,7 @@ struct SettingsPane: View {
                         accounts: accounts,
                         isSettingsVisible: state.showSettings
                     )
+                    .id("remote-sync")
 
                     UpdateSettingsSection(updater: updater)
 
@@ -416,11 +418,17 @@ struct SettingsPane: View {
                         .foregroundStyle(palette.faint)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 12)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+                .scrollIndicators(.automatic)
+                .onChange(of: state.remoteSyncFocusTick) { _, _ in
+                    withAnimation(Motion.ease(0.28)) {
+                        proxy.scrollTo("remote-sync", anchor: .top)
+                    }
+                }
             }
-            .scrollIndicators(.automatic)
         }
         .onAppear(perform: updateLoginStatus)
         .onChange(of: state.showSettings) { _, visible in

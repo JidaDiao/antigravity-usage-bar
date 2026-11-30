@@ -1572,3 +1572,85 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertTrue(env_cfg_path.exists())
         saved = usage.load_remote_sync_config(env_cfg_path, create_if_missing=False)
         self.assertEqual(saved["device_id"], pushed[0]["device"]["device_id"])
+
+    def test_sync_import_and_export_cli_uri_json_file_stdin_preserves_device_id(self):
+        script = Path(__file__).resolve().parent / "agy_usage.py"
+        cfg_path = self.root / "import-cfg" / "remote-sync.json"
+        env = {**os.environ, "HOME": str(self.root)}
+        for key in ("AGY_SYNC_ENABLED", "AGY_SYNC_URL", "AGY_SYNC_TOKEN", "AGY_SYNC_INTERVAL"):
+            env.pop(key, None)
+
+        # Pre-create config with existing device_id and device_label.
+        init_cmd = subprocess.run(
+            [sys.executable, str(script), "sync", "config", "--config", str(cfg_path), "--device", "GPU-01"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(init_cmd.returncode, 0, init_cmd.stderr)
+        initial_device_id = usage.load_remote_sync_config(cfg_path, create_if_missing=False)["device_id"]
+
+        # 1. Import from agy-sync:// URI (even embedded in text)
+        uri = "agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&token=agy_tok_1&interval=15&enable=1&name=%E6%8B%BC%E8%BD%A6"
+        imp_uri = subprocess.run(
+            [sys.executable, str(script), "sync", "import", f"请导入：{uri}", "--config", str(cfg_path), "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(imp_uri.returncode, 0, imp_uri.stderr)
+        res_uri = json.loads(imp_uri.stdout)
+        self.assertTrue(res_uri["ok"])
+        self.assertEqual(res_uri["device_id"], initial_device_id)
+        self.assertEqual(res_uri["device_label"], "GPU-01")
+        self.assertEqual(res_uri["endpoint_url"], "https://panel.example.com/api/v1/usage/push")
+        self.assertEqual(res_uri["interval_minutes"], 15)
+        self.assertTrue(res_uri["enabled"])
+
+        # 2. Export URI does not leak device_id and round-trips via stdin!
+        exp_cmd = subprocess.run(
+            [sys.executable, str(script), "sync", "export", "--config", str(cfg_path)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(exp_cmd.returncode, 0, exp_cmd.stderr)
+        exported = exp_cmd.stdout.strip()
+        self.assertTrue(exported.startswith("agy-sync://v1?"))
+        self.assertNotIn(initial_device_id, exported)
+
+        cfg_path2 = self.root / "import-cfg2" / "remote-sync.json"
+        imp_stdin = subprocess.run(
+            [sys.executable, str(script), "sync", "import", "--config", str(cfg_path2), "--device", "DevBox-2", "--json"],
+            input=exported,
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(imp_stdin.returncode, 0, imp_stdin.stderr)
+        res_stdin = json.loads(imp_stdin.stdout)
+        self.assertNotEqual(res_stdin["device_id"], initial_device_id)
+        self.assertEqual(res_stdin["endpoint_url"], "https://panel.example.com/api/v1/usage/push")
+        self.assertEqual(res_stdin["device_label"], "DevBox-2")
+
+        # 3. Import from JSON file
+        json_file = self.root / "import-sample.json"
+        json_file.write_text(json.dumps({
+            "endpoint_url": "https://panel2.example.com/api/v1/usage/push",
+            "token": "tok_from_file",
+            "interval_minutes": 30,
+            "enabled": False,
+            "member_display_name": "小华",
+        }), encoding="utf-8")
+        imp_file = subprocess.run(
+            [sys.executable, str(script), "sync", "import", "--file", str(json_file), "--config", str(cfg_path), "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(imp_file.returncode, 0, imp_file.stderr)
+        res_file = json.loads(imp_file.stdout)
+        self.assertEqual(res_file["device_id"], initial_device_id)
+        self.assertEqual(res_file["endpoint_url"], "https://panel2.example.com/api/v1/usage/push")
+        self.assertEqual(res_file["interval_minutes"], 30)
+        self.assertFalse(res_file["enabled"])
+        self.assertEqual(res_file["member_display_name"], "小华")
+
+        # 4. Invalid import fails cleanly without corrupting saved config
+        bad_imp = subprocess.run(
+            [sys.executable, str(script), "sync", "import", "invalid-garbage", "--config", str(cfg_path)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(bad_imp.returncode, 1)
+        still_good = usage.load_remote_sync_config(cfg_path, create_if_missing=False)
+        self.assertEqual(still_good["endpoint_url"], "https://panel2.example.com/api/v1/usage/push")

@@ -19,6 +19,7 @@ from pathlib import Path
 import platform
 from queue import Empty, SimpleQueue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -32,7 +33,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time as wall_time
 from unicodedata import category as unicode_category, combining, east_asian_width
 from urllib import error as urllib_error, request as urllib_request
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -42,7 +43,7 @@ except ImportError:
     curses = None
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
 UPDATE_CHECK_INTERVAL = 12 * 3600
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
@@ -1992,6 +1993,195 @@ class RemoteSyncWorker(Thread):
                 self.stopped.wait(2.0)
 
 
+REMOTE_SYNC_IMPORT_SCHEME = "agy-sync"
+_EMBEDDED_SYNC_URI_RE = re.compile(r"agy-sync://[^\s'\"`<>)]+", re.IGNORECASE)
+
+
+def _parse_bool_flag(raw):
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _build_validated_sync_import(
+    *,
+    raw_url,
+    raw_token="",
+    raw_interval=None,
+    raw_enable=None,
+    raw_member=None,
+    raw_device=None,
+    raw_panel_name=None,
+):
+    valid_url, url_error = validate_sync_url(raw_url or "")
+    if url_error is not None:
+        raise RemoteSyncError(url_error if (raw_url or "").strip() else "导入配置缺少服务器地址（url）")
+
+    valid_token, token_error = validate_sync_token(raw_token or "")
+    if token_error is not None:
+        raise RemoteSyncError(token_error)
+
+    interval = None
+    if raw_interval is not None and str(raw_interval).strip() != "":
+        if isinstance(raw_interval, bool):
+            raise RemoteSyncError("推送周期需在 1 到 1440 分钟之间")
+        try:
+            parsed_interval = int(str(raw_interval).strip())
+        except ValueError as error:
+            raise RemoteSyncError("推送周期需在 1 到 1440 分钟之间") from error
+        if not (1 <= parsed_interval <= 1440):
+            raise RemoteSyncError("推送周期需在 1 到 1440 分钟之间")
+        interval = parsed_interval
+
+    parsed_enable = _parse_bool_flag(raw_enable)
+    enabled = True if parsed_enable is None else parsed_enable
+
+    def clean_opt(value):
+        if not isinstance(value, str):
+            return None
+        trimmed = value.strip()
+        return trimmed or None
+
+    return {
+        "endpoint_url": valid_url,
+        "token": valid_token,
+        "interval_minutes": interval,
+        "enabled": enabled,
+        "member_display_name": clean_opt(raw_member),
+        "device_label": clean_opt(raw_device),
+        "panel_name": clean_opt(raw_panel_name),
+    }
+
+
+def parse_remote_sync_import(raw_text):
+    if not isinstance(raw_text, str):
+        raise RemoteSyncError("导入内容无效")
+    trimmed = raw_text.strip()
+    if not trimmed:
+        raise RemoteSyncError("导入内容为空，请提供 agy-sync:// 链接、JSON 或配置文件")
+
+    match = _EMBEDDED_SYNC_URI_RE.search(trimmed)
+    if match:
+        uri_text = match.group(0).rstrip(".,;")
+        parsed = urlparse(uri_text)
+        if parsed.scheme.lower() != REMOTE_SYNC_IMPORT_SCHEME:
+            raise RemoteSyncError("无法识别的 agy-sync:// 链接")
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        params = {k.lower(): v[0] for k, v in qs.items() if v}
+        return _build_validated_sync_import(
+            raw_url=params.get("url") or params.get("endpoint_url") or "",
+            raw_token=params.get("token", ""),
+            raw_interval=params.get("interval") if "interval" in params else params.get("interval_minutes"),
+            raw_enable=params.get("enable") if "enable" in params else params.get("enabled"),
+            raw_member=params.get("member") if "member" in params else params.get("member_display_name"),
+            raw_device=params.get("device") if "device" in params else params.get("device_label"),
+            raw_panel_name=params.get("name") if "name" in params else params.get("group_name"),
+        )
+
+    if trimmed.startswith("{"):
+        try:
+            obj = json.loads(trimmed)
+        except ValueError as error:
+            raise RemoteSyncError("无法解析 JSON 导入配置") from error
+        if not isinstance(obj, dict):
+            raise RemoteSyncError("JSON 导入配置必须是对象")
+        return _build_validated_sync_import(
+            raw_url=obj.get("url") if isinstance(obj.get("url"), str) else obj.get("endpoint_url"),
+            raw_token=obj.get("token") if isinstance(obj.get("token"), str) else "",
+            raw_interval=obj.get("interval") if "interval" in obj else obj.get("interval_minutes"),
+            raw_enable=obj.get("enabled") if "enabled" in obj else obj.get("enable"),
+            raw_member=obj.get("member") if "member" in obj else obj.get("member_display_name"),
+            raw_device=obj.get("device") if "device" in obj else obj.get("device_label"),
+            raw_panel_name=obj.get("name") if "name" in obj else obj.get("group_name"),
+        )
+
+    if "--url" in trimmed:
+        try:
+            tokens = shlex.split(trimmed)
+        except ValueError as error:
+            raise RemoteSyncError(f"无法解析导入命令：{error}") from error
+        raw_url = ""
+        raw_token = ""
+        raw_interval = None
+        raw_enable = None
+        raw_member = None
+        raw_device = None
+        idx = 0
+        while idx < len(tokens):
+            arg = tokens[idx]
+            if arg == "--url" and idx + 1 < len(tokens):
+                idx += 1
+                raw_url = tokens[idx]
+            elif arg.startswith("--url="):
+                raw_url = arg[len("--url="):]
+            elif arg == "--token" and idx + 1 < len(tokens):
+                idx += 1
+                raw_token = tokens[idx]
+            elif arg.startswith("--token="):
+                raw_token = arg[len("--token="):]
+            elif arg == "--interval" and idx + 1 < len(tokens):
+                idx += 1
+                raw_interval = tokens[idx]
+            elif arg.startswith("--interval="):
+                raw_interval = arg[len("--interval="):]
+            elif arg == "--member" and idx + 1 < len(tokens):
+                idx += 1
+                raw_member = tokens[idx]
+            elif arg.startswith("--member="):
+                raw_member = arg[len("--member="):]
+            elif arg == "--device" and idx + 1 < len(tokens):
+                idx += 1
+                raw_device = tokens[idx]
+            elif arg.startswith("--device="):
+                raw_device = arg[len("--device="):]
+            elif arg == "--enable":
+                raw_enable = True
+            elif arg == "--disable":
+                raw_enable = False
+            idx += 1
+        return _build_validated_sync_import(
+            raw_url=raw_url,
+            raw_token=raw_token,
+            raw_interval=raw_interval,
+            raw_enable=raw_enable,
+            raw_member=raw_member,
+            raw_device=raw_device,
+        )
+
+    direct_url, direct_error = validate_sync_url(trimmed)
+    if direct_error is None and direct_url:
+        return _build_validated_sync_import(raw_url=direct_url)
+
+    raise RemoteSyncError("无法识别导入格式，支持 agy-sync:// 链接、JSON 配置或 agy-usage sync 命令")
+
+
+def export_remote_sync_import_uri(config, panel_name=None):
+    valid_url, url_error = validate_sync_url(config.get("endpoint_url", ""))
+    if url_error is not None or not valid_url:
+        raise RemoteSyncError(url_error or "尚未配置有效的服务器地址")
+    valid_token, token_error = validate_sync_token(config.get("token", ""))
+    if token_error is not None:
+        raise RemoteSyncError(token_error)
+    params = [("url", valid_url)]
+    if valid_token:
+        params.append(("token", valid_token))
+    interval = config.get("interval_minutes", REMOTE_SYNC_DEFAULT_INTERVAL)
+    params.append(("interval", str(interval)))
+    params.append(("enable", "1" if config.get("enabled", True) else "0"))
+    member = (config.get("member_display_name") or "").strip()
+    if member:
+        params.append(("member", member))
+    if panel_name and panel_name.strip():
+        params.append(("name", panel_name.strip()))
+    return f"{REMOTE_SYNC_IMPORT_SCHEME}://v1?{urlencode(params, quote_via=quote)}"
+
+
 def run_sync_command(argv):
     parser = argparse.ArgumentParser(
         prog="agy-usage sync",
@@ -2031,6 +2221,24 @@ def run_sync_command(argv):
     add_common(push_parser)
     push_parser.add_argument("--dry-run", action="store_true", help="仅输出完整 JSON Payload，不发起网络请求")
     push_parser.add_argument("--test", action="store_true", help="将 trigger 标记为 test 进行连接测试")
+
+    import_parser = subparsers.add_parser("import", help="一键导入远程推送配置（支持 agy-sync:// 链接、JSON、文件或标准输入）")
+    add_common(import_parser)
+    import_parser.add_argument("source", nargs="?", default=None,
+                               help="agy-sync:// 链接、JSON 字符串、CLI 命令或 '-'（从标准输入读取）")
+    import_parser.add_argument("--file", "-f", type=Path, default=None,
+                               help="从指定文件读取 agy-sync:// 链接或 JSON 配置")
+    import_toggle = import_parser.add_mutually_exclusive_group()
+    import_toggle.add_argument("--enable", action="store_true", help="导入后强制开启定时推送")
+    import_toggle.add_argument("--disable", action="store_true", help="导入后暂不开启定时推送")
+    import_parser.add_argument("--interval", type=int, default=None, help="覆盖导入配置中的推送周期（分钟）")
+    import_parser.add_argument("--member", type=str, default=None, help="导入时顺便设置本机成员备注名")
+    import_parser.add_argument("--device", type=str, default=None, help="导入时顺便设置本机设备备注名")
+    import_parser.add_argument("--push", action="store_true", help="导入完成后立即推送一次验证连通")
+    import_parser.add_argument("--test", action="store_true", help="配合 --push 将 trigger 标记为 test")
+
+    export_parser = subparsers.add_parser("export", help="导出当前推送配置为 agy-sync:// 一键导入链接（不含本机 device_id）")
+    add_common(export_parser)
 
     args = parser.parse_args(argv)
     if not args.action:
@@ -2173,6 +2381,202 @@ def run_sync_command(argv):
             else:
                 print("最近同步  尚未推送")
         return 1 if load_error else 0
+
+    if args.action == "export":
+        stored, load_error = load_remote_sync_config_checked(config_path, create_if_missing=False)
+        if load_error is not None:
+            print(f"agy-usage sync: {load_error}", file=sys.stderr)
+            return 1
+        effective = resolve_effective_sync_config(stored)
+        try:
+            uri = export_remote_sync_import_uri(effective)
+        except RemoteSyncError as error:
+            print(f"agy-usage sync: {error.message}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"import_uri": uri, "endpoint_url": effective["endpoint_url"]}, ensure_ascii=False, indent=2))
+        else:
+            print(uri)
+        return 0
+
+    if args.action == "import":
+        if args.source is not None and args.file is not None:
+            print("agy-usage sync import: 不能同时指定位置参数与 --file", file=sys.stderr)
+            return 1
+        if args.interval is not None and not (1 <= args.interval <= 1440):
+            print("agy-usage sync import: 推送周期需在 1 到 1440 分钟之间", file=sys.stderr)
+            return 1
+
+        try:
+            if args.file is not None:
+                raw_input = args.file.expanduser().read_text(encoding="utf-8")
+            elif args.source == "-" or (args.source is None and not sys.stdin.isatty()):
+                raw_input = sys.stdin.read()
+            elif args.source is not None:
+                raw_input = args.source
+            else:
+                print(
+                    "用法：agy-usage sync import '<agy-sync://v1?...>' [--push]\n"
+                    "  或：agy-usage sync import --file <path> [--push]\n"
+                    "  或：echo '<agy-sync://...>' | agy-usage sync import --push",
+                    file=sys.stderr,
+                )
+                return 1
+        except OSError as error:
+            print(f"agy-usage sync import: 读取导入内容失败：{error}", file=sys.stderr)
+            return 1
+
+        try:
+            imported = parse_remote_sync_import(raw_input)
+        except RemoteSyncError as error:
+            if args.json:
+                print(json.dumps({"ok": False, "error": error.message}, ensure_ascii=False, indent=2))
+            else:
+                print(f"agy-usage sync import: {error.message}", file=sys.stderr)
+            return 1
+
+        try:
+            with _remote_sync_lock(config_path):
+                config, load_error = load_remote_sync_config_checked(config_path, create_if_missing=False)
+                if load_error is not None:
+                    if args.json:
+                        print(json.dumps({"ok": False, "error": load_error}, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"agy-usage sync import: {load_error}", file=sys.stderr)
+                    return 1
+                config["endpoint_url"] = imported["endpoint_url"]
+                config["token"] = imported["token"]
+                if args.enable:
+                    config["enabled"] = True
+                elif args.disable:
+                    config["enabled"] = False
+                else:
+                    config["enabled"] = imported["enabled"]
+                if args.interval is not None:
+                    config["interval_minutes"] = args.interval
+                elif imported["interval_minutes"] is not None:
+                    config["interval_minutes"] = imported["interval_minutes"]
+                if args.member is not None:
+                    config["member_display_name"] = args.member.strip()
+                elif imported["member_display_name"] is not None:
+                    config["member_display_name"] = imported["member_display_name"]
+                if args.device is not None:
+                    config["device_label"] = args.device.strip()
+                elif imported["device_label"] is not None:
+                    config["device_label"] = imported["device_label"]
+                saved = save_remote_sync_config(config, config_path)
+        except OSError as error:
+            if args.json:
+                print(json.dumps({"ok": False, "error": f"保存配置失败：{error}"}, ensure_ascii=False, indent=2))
+            else:
+                print(f"agy-usage sync import: 保存配置失败：{error}", file=sys.stderr)
+            return 1
+
+        push_report = None
+        push_failed = False
+        if args.push:
+            try:
+                timezone = ZoneInfo(REMOTE_SYNC_TIMEZONE)
+            except ZoneInfoNotFoundError:
+                print("无法读取 Asia/Shanghai 时区，请安装系统 tzdata。", file=sys.stderr)
+                return 1
+            effective = resolve_effective_sync_config(saved)
+            root = args.gemini_root.expanduser().absolute()
+            now = datetime.now(timezone)
+            scanner = Scanner(root)
+            scanner.scan(now)
+            usage_data = build_remote_usage(scanner.cache, sum(scanner.last_failures.values()), now, timezone)
+            live_accounts = current_accounts(root)
+            if live_accounts:
+                observed_iso = format_iso_shanghai(now, timezone)
+                _persist_account_cache_if_needed(
+                    config_path,
+                    live_accounts,
+                    observed_iso,
+                    create_if_missing=True,
+                    fallback_device_id=effective["device_id"],
+                )
+                effective["cached_accounts"] = _normalize_cached_accounts(live_accounts)
+                effective["account_observed_at"] = observed_iso
+            trigger = "test" if args.test else "manual"
+            payload = build_remote_sync_payload(
+                effective,
+                usage_data,
+                timezone,
+                live_accounts=live_accounts,
+                live_observed_at=now if live_accounts else None,
+                trigger=trigger,
+                now=now,
+            )
+            try:
+                result = push_remote_sync_payload(payload, effective["endpoint_url"], effective["token"])
+                save_remote_sync_state({
+                    "status": "ok",
+                    "last_attempt_at": payload["sent_at"],
+                    "last_success_at": payload["sent_at"],
+                    "last_status_code": result["status_code"],
+                    "last_error": None,
+                    "consecutive_failures": 0,
+                    "trigger": trigger,
+                }, config_path)
+                push_report = {
+                    "ok": True,
+                    "status_code": result["status_code"],
+                    "event_id": result["event_id"],
+                    "sent_at": payload["sent_at"],
+                }
+            except RemoteSyncError as error:
+                push_failed = True
+                previous = load_remote_sync_state(config_path)
+                save_remote_sync_state({
+                    "status": "error",
+                    "last_attempt_at": payload["sent_at"],
+                    "last_success_at": previous.get("last_success_at"),
+                    "last_status_code": error.status_code,
+                    "last_error": error.message,
+                    "consecutive_failures": int(previous.get("consecutive_failures") or 0) + 1,
+                    "trigger": trigger,
+                }, config_path)
+                push_report = {
+                    "ok": False,
+                    "status_code": error.status_code,
+                    "error": error.message,
+                    "event_id": payload["event_id"],
+                    "sent_at": payload["sent_at"],
+                }
+
+        summary = {
+            "ok": not push_failed,
+            "config_path": str(config_path),
+            "enabled": saved["enabled"],
+            "endpoint_url": saved["endpoint_url"],
+            "token_configured": bool(saved["token"]),
+            "token_masked": mask_secret(saved["token"]),
+            "interval_minutes": saved["interval_minutes"],
+            "member_display_name": saved["member_display_name"] or None,
+            "device_label": saved["device_label"] or None,
+            "device_id": saved["device_id"],
+            "panel_name": imported["panel_name"],
+        }
+        if push_report is not None:
+            summary["push"] = push_report
+
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            title_suffix = f'（{imported["panel_name"]}）' if imported["panel_name"] else ""
+            print(f"已导入远程推送配置{title_suffix}：{config_path}")
+            print(f'状态：{"已开启" if saved["enabled"] else "未开启"} · 周期：{saved["interval_minutes"]} 分钟')
+            print(f'地址：{saved["endpoint_url"]}')
+            if saved["token"]:
+                print(f'Token：{mask_secret(saved["token"])}')
+            print(f'设备 ID：{saved["device_id"]}')
+            if push_report is not None:
+                if push_report["ok"]:
+                    print(f'首次推送成功（HTTP {push_report["status_code"]}）· event_id={push_report["event_id"]}')
+                else:
+                    print(f'首次推送失败：{push_report["error"]}', file=sys.stderr)
+        return 1 if push_failed else 0
 
     if args.action == "push":
         try:
