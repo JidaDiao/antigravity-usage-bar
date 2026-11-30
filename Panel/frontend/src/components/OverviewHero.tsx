@@ -1,22 +1,27 @@
-import { useState } from 'react';
-import { AlertTriangle, Cpu, MonitorCheck, Users, Wallet } from 'lucide-react';
-import type { OverviewResponse, SeriesBucket } from '../types/api';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Cpu, Layers, MonitorCheck, Users, Wallet } from 'lucide-react';
+import type { OverviewResponse, SeriesBucket, ViewMode } from '../types/api';
 import {
   formatCurrency,
   formatExact,
   formatPercent,
   formatTokens,
 } from '../lib/format';
-import { TrendChart } from './TrendChart';
+import { TrendChart, type StackEntityMeta } from './TrendChart';
 
 interface OverviewHeroProps {
   data: OverviewResponse;
+  viewMode: ViewMode;
   compact: boolean;
   onToggleCompact: () => void;
 }
 
-export function OverviewHero({ data, compact, onToggleCompact }: OverviewHeroProps) {
+export function OverviewHero({ data, viewMode, compact, onToggleCompact }: OverviewHeroProps) {
   const [scrubBucket, setScrubBucket] = useState<SeriesBucket | null>(null);
+
+  useEffect(() => {
+    setScrubBucket(null);
+  }, [data.range.key, data.range.from, data.range.to, data.source]);
 
   const activeTotals = scrubBucket ?? data.overall;
   const total = activeTotals.total_tokens;
@@ -26,6 +31,30 @@ export function OverviewHero({ data, compact, onToggleCompact }: OverviewHeroPro
 
   const groupQuota = data.group.group_monthly_quota;
   const hasPlanCost = data.group.monthly_plan_cost !== null && data.group.monthly_plan_cost > 0;
+  const isMixedCurrencyPools = data.group.cost_source === 'mixed_currency';
+
+  const stackEntities = useMemo<StackEntityMeta[]>(() => {
+    if (viewMode === 'pools') {
+      const items: StackEntityMeta[] = data.pools.map((p) => ({
+        key: String(p.id),
+        name: p.name,
+        color: p.color,
+      }));
+      if (data.unassigned_pool && data.unassigned_pool.usage.total_tokens > 0) {
+        items.push({ key: 'unassigned', name: '待归池账号', color: 'amber' });
+      }
+      return items;
+    }
+    const items: StackEntityMeta[] = data.users.map((u) => ({
+      key: String(u.id),
+      name: u.name,
+      color: u.color,
+    }));
+    if (data.unassigned_devices && data.unassigned_devices.usage.total_tokens > 0) {
+      items.push({ key: 'unassigned', name: '待分配设备', color: 'amber' });
+    }
+    return items;
+  }, [viewMode, data.users, data.pools, data.unassigned_devices, data.unassigned_pool]);
 
   return (
     <section className="panel-card p-5 sm:p-6 space-y-5">
@@ -126,9 +155,9 @@ export function OverviewHero({ data, compact, onToggleCompact }: OverviewHeroPro
           </div>
         </div>
 
-        {/* Right Fleet + Carpool Budget Strip */}
-        <div className="flex flex-wrap sm:flex-nowrap lg:flex-col gap-2.5 lg:w-[270px] shrink-0">
-          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2.5 flex items-center justify-between gap-3">
+        {/* Right Fleet + Pool + Budget Strip */}
+        <div className="flex flex-wrap sm:flex-nowrap lg:flex-col gap-2 lg:w-[270px] shrink-0">
+          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
               <MonitorCheck className="w-4 h-4 text-[var(--green)]" />
               <span>在线设备</span>
@@ -141,39 +170,65 @@ export function OverviewHero({ data, compact, onToggleCompact }: OverviewHeroPro
             </div>
           </div>
 
-          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
               <Users className="w-4 h-4 text-[var(--accent)]" />
-              <span>活跃车友</span>
+              <span>活跃使用人</span>
             </div>
             <div className="text-right tabular-nums">
               <span className="text-[15px] font-semibold text-[var(--fg)]">
-                {data.fleet.active_member_count}
+                {data.fleet.active_user_count}
               </span>
-              <span className="text-[12px] text-[var(--faint)]"> / {data.fleet.member_count} 人</span>
+              <span className="text-[12px] text-[var(--faint)]"> / {data.fleet.user_count} 人</span>
             </div>
           </div>
 
-          {hasPlanCost && (
-            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
+              <Layers className="w-4 h-4 text-[var(--fam-gemini)]" />
+              <span>主账号池 / 账号</span>
+            </div>
+            <div className="text-right tabular-nums">
+              <span className="text-[15px] font-semibold text-[var(--fg)]">
+                {data.fleet.pool_count}
+              </span>
+              <span className="text-[12px] text-[var(--faint)]"> 池 · {data.fleet.account_count} 号</span>
+            </div>
+          </div>
+
+          {(hasPlanCost || isMixedCurrencyPools) && (
+            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
                 <Wallet className="w-4 h-4 text-[var(--amber)]" />
                 <span>月费 AA</span>
               </div>
               <div className="text-right tabular-nums">
-                <span className="text-[14px] font-semibold text-[var(--fg)]">
-                  {formatCurrency(data.group.monthly_plan_cost, data.group.cost_currency)}
-                </span>
-                <span className="block text-[10.5px] text-[var(--faint)]">
-                  {data.group.cost_split_mode === 'weighted_usage' ? '按加权消耗分摊' : '按总 Token 分摊'}
-                </span>
+                {isMixedCurrencyPools ? (
+                  <>
+                    <span className="text-[12.5px] font-medium text-[var(--secondary)]">多币种订阅池</span>
+                    <span className="block text-[10.5px] text-[var(--faint)]">请点各主账号池查看 AA</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[14px] font-semibold text-[var(--fg)]">
+                      {formatCurrency(data.group.monthly_plan_cost, data.group.cost_currency)}
+                    </span>
+                    <span className="block text-[10.5px] text-[var(--faint)]">
+                      {data.group.cost_source === 'pools'
+                        ? '按各主账号池分别核算'
+                        : data.group.cost_split_mode === 'weighted_usage'
+                        ? '按加权消耗分摊'
+                        : '按总 Token 分摊'}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           )}
         </div>
       </div>
 
-      {/* Group Monthly Quota Banner (when configured) */}
+      {/* Group Monthly Quota Banner */}
       {groupQuota && (
         <div
           className={`rounded-xl border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
@@ -218,9 +273,11 @@ export function OverviewHero({ data, compact, onToggleCompact }: OverviewHeroPro
       <div className="border-t border-[var(--separator)] pt-4">
         <TrendChart
           series={data.series}
-          members={data.members}
+          entities={stackEntities}
+          entityField={viewMode === 'pools' ? 'by_pool' : 'by_user'}
+          entityStackLabel={viewMode === 'pools' ? '按主账号池堆叠' : '按使用人堆叠'}
           compact={compact}
-          allowMemberStack
+          allowEntityStack
           onHoverBucket={setScrubBucket}
         />
       </div>

@@ -1,6 +1,7 @@
-import { Laptop, Terminal } from 'lucide-react';
+import { Laptop, Lock, Terminal } from 'lucide-react';
 import type { DeviceItem, ModelBreakdownItem, SourceBreakdownItem } from '../types/api';
 import {
+  accountRoleLabel,
   detectModelFamily,
   familyColorVar,
   formatExact,
@@ -16,7 +17,8 @@ interface BreakdownSectionProps {
   devices: DeviceItem[];
   compact: boolean;
   nowMs: number;
-  onSelectMember: (memberId: number) => void;
+  onSelectUser: (userId: number) => void;
+  onOpenAdminDevices: () => void;
 }
 
 export function BreakdownSection({
@@ -25,7 +27,8 @@ export function BreakdownSection({
   devices,
   compact,
   nowMs,
-  onSelectMember,
+  onSelectUser,
+  onOpenAdminDevices,
 }: BreakdownSectionProps) {
   return (
     <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -99,9 +102,8 @@ export function BreakdownSection({
         )}
       </div>
 
-      {/* Right Column: Source Split + Device Fleet */}
+      {/* Right Column: Source Split + Decoupled Device Fleet */}
       <div className="flex flex-col gap-4">
-        {/* Source Breakdown */}
         <div className="panel-card overflow-hidden">
           <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between">
             <div>
@@ -157,49 +159,81 @@ export function BreakdownSection({
           )}
         </div>
 
-        {/* Device Fleet Health */}
+        {/* Device Fleet Health (Decoupled Triplet: User + Account + Pool) */}
         <div className="panel-card overflow-hidden flex-1">
           <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between">
             <div>
-              <h2 className="text-[14px] font-semibold tracking-tight">全组设备心跳状态</h2>
-              <p className="text-[12px] text-[var(--muted)]">实时反映各台 Mac 与 Linux 开发机上报情况</p>
+              <h2 className="text-[14px] font-semibold tracking-tight">设备归属与登录状态</h2>
+              <p className="text-[12px] text-[var(--muted)]">每台设备的「使用人 · 登录账号 · 所属主账号池」一览</p>
             </div>
             <span className="text-[11.5px] text-[var(--faint)] tabular-nums">{devices.length} 台设备</span>
           </div>
           {devices.length === 0 ? (
             <div className="p-6 text-center text-[12.5px] text-[var(--faint)]">暂无在线设备</div>
           ) : (
-            <div className="divide-y divide-[var(--separator)] max-h-[340px] overflow-y-auto">
+            <div className="divide-y divide-[var(--separator)] max-h-[380px] overflow-y-auto">
               {devices.map((dev) => (
                 <button
                   key={dev.device_id}
                   type="button"
-                  onClick={() => onSelectMember(dev.member_id)}
+                  onClick={() => (dev.user_id !== null ? onSelectUser(dev.user_id) : onOpenAdminDevices())}
                   className="w-full text-left px-5 py-3 hover:bg-[var(--hover)] transition-colors flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-start gap-2.5 min-w-0">
                     <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${
+                      className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${
                         dev.is_online ? 'bg-[var(--green)]' : 'bg-[var(--faint)]/60'
                       }`}
                     />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[12.5px] font-medium text-[var(--fg)] truncate">
                           {dev.display_name}
                         </span>
-                        <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[var(--muted)] uppercase shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[var(--muted)] uppercase shrink-0">
                           {dev.platform}
                         </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--faint)] truncate">
                         <span
-                          className="w-1.5 h-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: memberColorVar(dev.member_color) }}
-                        />
-                        <span className="truncate">{dev.member_name}</span>
-                        <span>·</span>
-                        <span className="truncate">v{dev.client_version}</span>
+                          className={`inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.2 rounded shrink-0 ${
+                            dev.user_id !== null
+                              ? 'bg-[var(--segment-track)] text-[var(--secondary)]'
+                              : 'bg-[var(--amber-soft)] text-[var(--amber)] font-medium'
+                          }`}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{ backgroundColor: memberColorVar(dev.user_color) }}
+                          />
+                          {dev.user_name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--faint)] flex-wrap">
+                        {dev.is_manual_account && (
+                          <span title="管理员人工锁定账号">
+                            <Lock className="w-2.5 h-2.5 text-[var(--accent)]" />
+                          </span>
+                        )}
+                        <span className="truncate max-w-[190px]">
+                          {dev.account_email ?? '未识别账号'}
+                        </span>
+                        {dev.account_email && dev.account_role !== 'unknown' && (
+                          <span className="text-[10px] px-1 rounded bg-[var(--segment-track)] text-[var(--muted)]">
+                            {accountRoleLabel(dev.account_role)}
+                          </span>
+                        )}
+                        {dev.pool_name ? (
+                          <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--secondary)]">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: memberColorVar(dev.pool_color) }}
+                            />
+                            {dev.pool_name}
+                          </span>
+                        ) : dev.account_role === 'standalone' ? (
+                          <span className="text-[var(--muted)]">独立账号</span>
+                        ) : (
+                          <span className="text-[var(--amber)]/90">未归池</span>
+                        )}
                       </div>
                     </div>
                   </div>

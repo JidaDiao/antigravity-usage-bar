@@ -16,7 +16,9 @@ import { relativeTime } from '../lib/format';
 import { GaugeLogo } from './GaugeLogo';
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
+  { key: '5h', label: '近 5h' },
   { key: 'today', label: '今天' },
+  { key: 'week', label: '本周' },
   { key: '7d', label: '7 天' },
   { key: '30d', label: '30 天' },
   { key: 'month', label: '本月' },

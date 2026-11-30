@@ -52,6 +52,9 @@ def make_payload(
     email: str | None = "xiaoming@example.com",
     account_name: str | None = "Xiao Ming",
     account_source: str | None = None,
+    tier_id: str | None = None,
+    tier_name: str | None = None,
+    quota: dict | None = None,
     event_id: str | None = None,
     trigger: str = "scheduled",
     now: datetime | None = None,
@@ -123,7 +126,15 @@ def make_payload(
     }
     range_summary = {"overall": overall, "models": [], "sources": []}
 
-    primary = {"name": account_name or "User", "email": email} if email else None
+    primary: dict | None = None
+    if email:
+        primary = {"name": account_name or "User", "email": email}
+        if tier_id:
+            primary["tier_id"] = tier_id
+        if tier_name:
+            primary["tier_name"] = tier_name
+        if quota is not None:
+            primary["quota"] = quota
     resolved_source = account_source or ("live" if primary else "none")
     observed_at = current.isoformat(timespec="seconds") if primary else None
 

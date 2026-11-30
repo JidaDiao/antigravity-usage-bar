@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Info, Laptop, Server, X } from 'lucide-react';
+import { AlertTriangle, Info, Laptop, Layers, Lock, Server, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import type { MemberDetailResponse, RangeKey, SourceFilter } from '../types/api';
+import type { RangeKey, SourceFilter, UserDetailResponse } from '../types/api';
 import {
+  accountRoleLabel,
   detectModelFamily,
   familyColorVar,
   formatExact,
@@ -23,6 +24,7 @@ interface MemberDrawerProps {
   compact: boolean;
   nowMs: number;
   onClose: () => void;
+  onSelectPool?: (poolId: number) => void;
 }
 
 export function MemberDrawer({
@@ -34,8 +36,9 @@ export function MemberDrawer({
   compact,
   nowMs,
   onClose,
+  onSelectPool,
 }: MemberDrawerProps) {
-  const [detail, setDetail] = useState<MemberDetailResponse | null>(null);
+  const [detail, setDetail] = useState<UserDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,12 +51,12 @@ export function MemberDrawer({
     setLoading(true);
     setError(null);
     api
-      .getMemberDetail(memberId, { range, source, from: customFrom, to: customTo })
+      .getUserDetail(memberId, { range, source, from: customFrom, to: customTo })
       .then((res) => {
         if (!cancelled) setDetail(res);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof ApiError ? err.message : '加载成员明细失败');
+        if (!cancelled) setError(err instanceof ApiError ? err.message : '加载使用人明细失败');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -82,7 +85,7 @@ export function MemberDrawer({
         aria-hidden="true"
       />
       <aside
-        className="relative z-10 w-full max-w-[560px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
+        className="relative z-10 w-full max-w-[580px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
         style={{ boxShadow: 'var(--shadow-drawer)' }}
       >
         {/* Header */}
@@ -91,19 +94,19 @@ export function MemberDrawer({
             <div className="flex items-center gap-3 min-w-0">
               <div
                 className="h-9 w-9 rounded-full flex items-center justify-center text-[13.5px] font-semibold text-white/95 dark:text-[#16161b] shrink-0"
-                style={{ backgroundColor: memberColorVar(detail.member.color) }}
+                style={{ backgroundColor: memberColorVar(detail.user.color) }}
               >
-                {memberInitial(detail.member.name)}
+                {memberInitial(detail.user.name)}
               </div>
               <div className="min-w-0">
-                <h3 className="text-[15px] font-semibold truncate">{detail.member.name}</h3>
+                <h3 className="text-[15px] font-semibold truncate">{detail.user.name}</h3>
                 <p className="text-[12px] text-[var(--muted)] truncate">
-                  {detail.member.email ?? '未绑定邮箱'} · {detail.range.from} ~ {detail.range.to}
+                  {detail.devices.length} 台设备 · {detail.user.account_count} 个账号 · {detail.range.from} ~ {detail.range.to}
                 </p>
               </div>
             </div>
           ) : (
-            <h3 className="text-[15px] font-semibold">成员用量详情</h3>
+            <h3 className="text-[15px] font-semibold">使用人用量详情</h3>
           )}
           <button
             type="button"
@@ -118,7 +121,7 @@ export function MemberDrawer({
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {loading && !detail ? (
-            <div className="py-12 text-center text-[13px] text-[var(--muted)]">加载成员明细中…</div>
+            <div className="py-12 text-center text-[13px] text-[var(--muted)]">加载使用人明细中…</div>
           ) : error ? (
             <div className="p-4 rounded-xl bg-[var(--red-soft)] text-[var(--red)] text-[13px]">{error}</div>
           ) : detail ? (
@@ -146,34 +149,34 @@ export function MemberDrawer({
                   <span>{formatExact(detail.overall.user_prompts)} 提问</span>
                 </div>
 
-                {(detail.member.daily_quota || detail.member.monthly_quota) && (
+                {(detail.user.daily_quota || detail.user.monthly_quota) && (
                   <div className="pt-2 border-t border-[var(--separator)] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {detail.member.daily_quota && (
+                    {detail.user.daily_quota && (
                       <div className="text-[11.5px] space-y-1">
                         <div className="flex justify-between tabular-nums">
                           <span className="text-[var(--muted)]">今日警戒</span>
                           <span
                             className={
-                              detail.member.daily_quota.level === 'exceeded'
+                              detail.user.daily_quota.level === 'exceeded'
                                 ? 'text-[var(--red)] font-medium'
-                                : detail.member.daily_quota.level === 'warning'
+                                : detail.user.daily_quota.level === 'warning'
                                 ? 'text-[var(--amber)] font-medium'
                                 : 'text-[var(--secondary)]'
                             }
                           >
-                            {formatTokens(detail.member.daily_quota.used, compact)} /{' '}
-                            {formatTokens(detail.member.daily_quota.limit, compact)}
+                            {formatTokens(detail.user.daily_quota.used, compact)} /{' '}
+                            {formatTokens(detail.user.daily_quota.limit, compact)}
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
                           <div
                             className="h-full rounded-full"
                             style={{
-                              width: `${Math.min(detail.member.daily_quota.ratio * 100, 100)}%`,
+                              width: `${Math.min(detail.user.daily_quota.ratio * 100, 100)}%`,
                               backgroundColor:
-                                detail.member.daily_quota.level === 'exceeded'
+                                detail.user.daily_quota.level === 'exceeded'
                                   ? 'var(--red)'
-                                  : detail.member.daily_quota.level === 'warning'
+                                  : detail.user.daily_quota.level === 'warning'
                                   ? 'var(--amber)'
                                   : 'var(--accent)',
                             }}
@@ -181,32 +184,32 @@ export function MemberDrawer({
                         </div>
                       </div>
                     )}
-                    {detail.member.monthly_quota && (
+                    {detail.user.monthly_quota && (
                       <div className="text-[11.5px] space-y-1">
                         <div className="flex justify-between tabular-nums">
                           <span className="text-[var(--muted)]">本月警戒</span>
                           <span
                             className={
-                              detail.member.monthly_quota.level === 'exceeded'
+                              detail.user.monthly_quota.level === 'exceeded'
                                 ? 'text-[var(--red)] font-medium'
-                                : detail.member.monthly_quota.level === 'warning'
+                                : detail.user.monthly_quota.level === 'warning'
                                 ? 'text-[var(--amber)] font-medium'
                                 : 'text-[var(--secondary)]'
                             }
                           >
-                            {formatTokens(detail.member.monthly_quota.used, compact)} /{' '}
-                            {formatTokens(detail.member.monthly_quota.limit, compact)}
+                            {formatTokens(detail.user.monthly_quota.used, compact)} /{' '}
+                            {formatTokens(detail.user.monthly_quota.limit, compact)}
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
                           <div
                             className="h-full rounded-full"
                             style={{
-                              width: `${Math.min(detail.member.monthly_quota.ratio * 100, 100)}%`,
+                              width: `${Math.min(detail.user.monthly_quota.ratio * 100, 100)}%`,
                               backgroundColor:
-                                detail.member.monthly_quota.level === 'exceeded'
+                                detail.user.monthly_quota.level === 'exceeded'
                                   ? 'var(--red)'
-                                  : detail.member.monthly_quota.level === 'warning'
+                                  : detail.user.monthly_quota.level === 'warning'
                                   ? 'var(--amber)'
                                   : 'var(--accent)',
                             }}
@@ -218,17 +221,97 @@ export function MemberDrawer({
                 )}
               </div>
 
-              {/* Member Trend */}
-              <div className="space-y-2">
-                <TrendChart
-                  series={detail.series}
-                  compact={compact}
-                  allowMemberStack={false}
-                  height={136}
-                />
-              </div>
+              {/* Trend Chart */}
+              <TrendChart
+                series={detail.series}
+                entities={detail.pools.map((p) => ({
+                  key: p.pool_id !== null ? String(p.pool_id) : 'unassigned',
+                  name: p.pool_name,
+                  color: p.pool_color,
+                }))}
+                entityField="by_pool"
+                entityStackLabel="按消耗池堆叠"
+                compact={compact}
+                allowEntityStack={detail.pools.length > 1}
+                height={136}
+              />
 
-              {/* Member Devices */}
+              {/* Pools Consumed by this User */}
+              {detail.pools.length > 0 && (
+                <div className="space-y-2.5">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    消耗的主账号订阅池分布
+                  </h4>
+                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                    {detail.pools.map((p) => (
+                      <div
+                        key={p.pool_id ?? 'unassigned'}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12.5px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: memberColorVar(p.pool_color) }}
+                          />
+                          {p.pool_id !== null && onSelectPool ? (
+                            <button
+                              type="button"
+                              onClick={() => onSelectPool(p.pool_id!)}
+                              className="font-medium text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
+                            >
+                              {p.pool_name}
+                            </button>
+                          ) : (
+                            <span className="font-medium text-[var(--fg)] truncate">{p.pool_name}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 tabular-nums shrink-0">
+                          <span className="font-semibold">{formatTokens(p.usage.total_tokens, compact)}</span>
+                          <span className="text-[11px] text-[var(--muted)] w-11 text-right">
+                            {formatPercent(p.share)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Accounts Used by this User */}
+              {detail.accounts.length > 0 && (
+                <div className="space-y-2.5">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
+                    使用过的账号（{detail.accounts.length} 个）
+                  </h4>
+                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                    {detail.accounts.map((acc) => (
+                      <div
+                        key={acc.account_id}
+                        className="px-3.5 py-2 flex items-center justify-between gap-2 text-[12px]"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--muted)] shrink-0">
+                            {accountRoleLabel(acc.role)}
+                          </span>
+                          <span className="font-medium text-[var(--fg)] truncate">{acc.display_name}</span>
+                          {acc.pool_name && (
+                            <span className="text-[11px] text-[var(--faint)] truncate">· {acc.pool_name}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 tabular-nums shrink-0">
+                          <span className="font-medium">{formatTokens(acc.usage.total_tokens, compact)}</span>
+                          <span className="text-[11px] text-[var(--muted)] w-11 text-right">
+                            {formatPercent(acc.share)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* User Devices */}
               <div className="space-y-2.5">
                 <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
                   名下设备（{detail.devices.length} 台）
@@ -249,7 +332,7 @@ export function MemberDrawer({
                             )}
                           </div>
                           <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-[13px] font-medium text-[var(--fg)] truncate">
                                 {dev.display_name}
                               </span>
@@ -263,7 +346,14 @@ export function MemberDrawer({
                                 {dev.is_online ? '在线' : '离线'}
                               </span>
                             </div>
-                            <p className="text-[11px] text-[var(--faint)] truncate">
+                            <p className="text-[11px] text-[var(--muted)] truncate flex items-center gap-1 mt-0.5">
+                              {dev.is_manual_account && <Lock className="w-2.5 h-2.5 shrink-0 text-[var(--accent)]" />}
+                              <span>{dev.account_email ?? '未识别账号'}</span>
+                              {dev.pool_name && (
+                                <span className="text-[var(--faint)]">· {dev.pool_name}</span>
+                              )}
+                            </p>
+                            <p className="text-[10.5px] text-[var(--faint)] truncate">
                               {dev.hostname} · {dev.os_version} ({dev.arch}) · v{dev.client_version}
                             </p>
                           </div>
@@ -306,7 +396,7 @@ export function MemberDrawer({
                 </div>
               </div>
 
-              {/* Member Models */}
+              {/* Models */}
               {detail.models.length > 0 && (
                 <div className="space-y-2.5">
                   <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">模型偏好</h4>

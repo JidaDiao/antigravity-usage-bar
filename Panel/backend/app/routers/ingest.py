@@ -61,14 +61,14 @@ def push_usage(payload: RemoteUsagePushPayload, request: Request) -> dict[str, o
         group_token = str(settings_row["group_ingest_token"])
 
         token_label = "group"
-        bound_member_id: int | None = None
+        bound_user_id: int | None = None
         authorized = constant_time_equals(bearer, group_token)
 
         if not authorized:
             digest = hash_token(bearer)
             token_row = conn.execute(
                 """
-                SELECT id, name, token_hash, bound_member_id
+                SELECT id, name, token_hash, bound_user_id
                 FROM push_tokens
                 WHERE token_hash = ? AND revoked_at IS NULL
                 """,
@@ -77,7 +77,7 @@ def push_usage(payload: RemoteUsagePushPayload, request: Request) -> dict[str, o
             if token_row is not None and constant_time_equals(digest, str(token_row["token_hash"])):
                 authorized = True
                 token_label = f"token:{token_row['name']}"
-                bound_member_id = int(token_row["bound_member_id"]) if token_row["bound_member_id"] is not None else None
+                bound_user_id = int(token_row["bound_user_id"]) if token_row["bound_user_id"] is not None else None
                 conn.execute(
                     "UPDATE push_tokens SET last_used_at = ? WHERE id = ?",
                     (now_iso, int(token_row["id"])),
@@ -94,7 +94,7 @@ def push_usage(payload: RemoteUsagePushPayload, request: Request) -> dict[str, o
             payload=payload,
             tz=tz,
             token_label=token_label,
-            bound_member_id=bound_member_id,
+            bound_user_id=bound_user_id,
             now=now,
         )
 
@@ -102,7 +102,9 @@ def push_usage(payload: RemoteUsagePushPayload, request: Request) -> dict[str, o
         "ok": True,
         "event_id": result.event_id,
         "device_id": result.device_id,
-        "member_id": result.member_id,
+        "user_id": result.user_id,
+        "member_id": result.user_id,
+        "account_id": result.account_id,
         "duplicate": result.duplicate,
         "hourly_upserted": result.hourly_upserted,
         "daily_upserted": result.daily_upserted,

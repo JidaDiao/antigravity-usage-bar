@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import type { MemberOverviewItem, SeriesBucket, UsageSeries } from '../types/api';
+import { useEffect, useMemo, useState } from 'react';
+import type { SeriesBucket, UsageSeries } from '../types/api';
 import {
   formatCompactAxis,
   formatExact,
@@ -8,40 +8,54 @@ import {
   memberColorVar,
 } from '../lib/format';
 
-export type ChartMode = 'members' | 'composition';
+export type ChartStackMode = 'entity' | 'composition';
+
+export interface StackEntityMeta {
+  key: string;
+  name: string;
+  color: string;
+}
 
 interface TrendChartProps {
   series: UsageSeries;
-  members?: MemberOverviewItem[];
+  entities?: StackEntityMeta[];
+  entityField?: 'by_user' | 'by_pool' | 'by_account';
+  entityStackLabel?: string;
   compact: boolean;
-  allowMemberStack?: boolean;
+  allowEntityStack?: boolean;
   height?: number;
   onHoverBucket?: (bucket: SeriesBucket | null) => void;
 }
 
 export function TrendChart({
   series,
-  members = [],
+  entities = [],
+  entityField = 'by_user',
+  entityStackLabel = '按使用人堆叠',
   compact,
-  allowMemberStack = true,
+  allowEntityStack = true,
   height = 176,
   onHoverBucket,
 }: TrendChartProps) {
-  const [mode, setMode] = useState<ChartMode>(allowMemberStack ? 'members' : 'composition');
+  const [mode, setMode] = useState<ChartStackMode>(allowEntityStack ? 'entity' : 'composition');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const effectiveMode: ChartMode = allowMemberStack && members.length > 0 ? mode : 'composition';
+  useEffect(() => {
+    setHoveredIdx(null);
+    onHoverBucket?.(null);
+  }, [series, onHoverBucket]);
 
-  const memberMap = useMemo(() => {
-    const map = new Map<string, MemberOverviewItem>();
-    for (const m of members) {
-      map.set(String(m.id), m);
+  const effectiveMode: ChartStackMode = allowEntityStack && entities.length > 0 ? mode : 'composition';
+
+  const entityMap = useMemo(() => {
+    const map = new Map<string, StackEntityMeta>();
+    for (const e of entities) {
+      map.set(e.key, e);
     }
     return map;
-  }, [members]);
+  }, [entities]);
 
-  // Stable stacking order: biggest overall member at bottom for clean visual anchoring.
-  const memberOrder = useMemo(() => members.map((m) => String(m.id)), [members]);
+  const entityOrder = useMemo(() => entities.map((e) => e.key), [entities]);
 
   const maxTotal = useMemo(() => {
     let peak = 0;
@@ -70,19 +84,24 @@ export function TrendChart({
   const unitLabel =
     series.unit === 'hour' ? '按小时走势' : series.unit === 'week' ? '按周走势' : '按日走势';
 
-  const hoveredMembers = useMemo(() => {
+  const hoveredEntities = useMemo(() => {
     if (!hovered) return [];
-    return Object.entries(hovered.by_member)
+    const mapObj = hovered[entityField] ?? {};
+    return Object.entries(mapObj)
       .filter(([, val]) => val > 0)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 4)
-      .map(([id, tokens]) => ({
-        id,
-        name: memberMap.get(id)?.name ?? `#${id}`,
-        color: memberMap.get(id)?.color ?? 'indigo',
+      .map(([key, tokens]) => ({
+        key,
+        name:
+          entityMap.get(key)?.name ??
+          (key === 'unassigned' ? '待分配' : `#${key}`),
+        color:
+          entityMap.get(key)?.color ??
+          (key === 'unassigned' ? 'amber' : 'indigo'),
         tokens,
       }));
-  }, [hovered, memberMap]);
+  }, [hovered, entityField, entityMap]);
 
   return (
     <div className="space-y-3">
@@ -96,10 +115,10 @@ export function TrendChart({
               <span className="font-semibold text-[var(--fg)] tabular-nums" title={formatExact(hovered.total_tokens)}>
                 {formatTokens(hovered.total_tokens, compact)} Token
               </span>
-              {effectiveMode === 'members' && hoveredMembers.length > 0 ? (
+              {effectiveMode === 'entity' && hoveredEntities.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--muted)]">
-                  {hoveredMembers.map((item) => (
-                    <span key={item.id} className="inline-flex items-center gap-1 tabular-nums">
+                  {hoveredEntities.map((item) => (
+                    <span key={item.key} className="inline-flex items-center gap-1 tabular-nums">
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{ backgroundColor: memberColorVar(item.color) }}
@@ -122,18 +141,18 @@ export function TrendChart({
           )}
         </div>
 
-        {allowMemberStack && members.length > 0 && (
+        {allowEntityStack && entities.length > 0 && (
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--segment-track)] border border-[var(--line)]">
             <button
               type="button"
-              onClick={() => setMode('members')}
+              onClick={() => setMode('entity')}
               className={`px-2 py-0.5 rounded-[5px] text-[11.5px] transition-colors cursor-pointer ${
-                effectiveMode === 'members'
+                effectiveMode === 'entity'
                   ? 'bg-[var(--segment-thumb)] text-[var(--fg)] font-medium'
                   : 'text-[var(--muted)] hover:text-[var(--fg)]'
               }`}
             >
-              按成员堆叠
+              {entityStackLabel}
             </button>
             <button
               type="button"
@@ -188,16 +207,19 @@ export function TrendChart({
 
               let segments: { key: string; value: number; color: string }[] = [];
               if (bucket.total_tokens > 0) {
-                if (effectiveMode === 'members') {
-                  const orderedIds = [...memberOrder];
-                  for (const key of Object.keys(bucket.by_member)) {
-                    if (!orderedIds.includes(key)) orderedIds.push(key);
+                if (effectiveMode === 'entity') {
+                  const mapObj = bucket[entityField] ?? {};
+                  const orderedKeys = [...entityOrder];
+                  for (const key of Object.keys(mapObj)) {
+                    if (!orderedKeys.includes(key)) orderedKeys.push(key);
                   }
-                  segments = orderedIds
-                    .map((id) => ({
-                      key: id,
-                      value: bucket.by_member[id] ?? 0,
-                      color: memberColorVar(memberMap.get(id)?.color),
+                  segments = orderedKeys
+                    .map((key) => ({
+                      key,
+                      value: mapObj[key] ?? 0,
+                      color: memberColorVar(
+                        entityMap.get(key)?.color ?? (key === 'unassigned' ? 'amber' : 'indigo')
+                      ),
                     }))
                     .filter((s) => s.value > 0);
                 } else {
@@ -219,14 +241,11 @@ export function TrendChart({
                   aria-label={`${bucket.detail_label}: ${formatExact(bucket.total_tokens)} tokens`}
                   className="group relative flex-1 h-full flex flex-col justify-end items-center focus:outline-none cursor-pointer"
                 >
-                  {/* Hover column track highlight */}
                   <div
                     className={`absolute inset-x-[-1px] inset-y-0 rounded-md transition-colors ${
                       isHovered ? 'bg-[var(--hover)]' : ''
                     }`}
                   />
-
-                  {/* Stacked bar */}
                   {bucket.total_tokens > 0 ? (
                     <div
                       className={`relative w-full max-w-[26px] rounded-t-[4px] overflow-hidden flex flex-col-reverse transition-all duration-300 ${

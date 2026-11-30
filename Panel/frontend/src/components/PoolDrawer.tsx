@@ -1,0 +1,538 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Clock,
+  Laptop,
+  Layers,
+  Lock,
+  Server,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import { api, ApiError } from '../lib/api';
+import type { PoolDetailResponse, QuotaStatus, RangeKey, SourceFilter } from '../types/api';
+import {
+  accountRoleLabel,
+  detectModelFamily,
+  familyColorVar,
+  formatCountdown,
+  formatCurrency,
+  formatExact,
+  formatPercent,
+  formatTokens,
+  memberColorVar,
+  planTypeLabel,
+  quotaWindowLabel,
+  relativeTime,
+} from '../lib/format';
+import { TrendChart, type StackEntityMeta } from './TrendChart';
+
+interface PoolDrawerProps {
+  poolId: number | null;
+  range: RangeKey;
+  customFrom: string;
+  customTo: string;
+  source: SourceFilter;
+  compact: boolean;
+  nowMs: number;
+  onClose: () => void;
+}
+
+function QuotaProgressCard({
+  title,
+  tokens,
+  quota,
+  compact,
+}: {
+  title: string;
+  tokens: number;
+  quota: QuotaStatus | null;
+  compact: boolean;
+}) {
+  return (
+    <div className="rounded-lg border border-[var(--separator)] bg-[var(--card)] p-2.5 space-y-1.5">
+      <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
+        <span>{title}</span>
+        {quota && (
+          <span
+            className={`tabular-nums font-medium ${
+              quota.level === 'exceeded'
+                ? 'text-[var(--red)]'
+                : quota.level === 'warning'
+                ? 'text-[var(--amber)]'
+                : 'text-[var(--secondary)]'
+            }`}
+          >
+            {Math.round(quota.ratio * 100)}%
+          </span>
+        )}
+      </div>
+      <div className="text-[14px] font-semibold tabular-nums text-[var(--fg)]" title={formatExact(tokens)}>
+        {formatTokens(tokens, compact)}
+        {quota && (
+          <span className="text-[11px] font-normal text-[var(--faint)]">
+            {' '}
+            / {formatTokens(quota.limit, compact)}
+          </span>
+        )}
+      </div>
+      {quota && (
+        <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+          <div
+            className="h-full rounded-full"
+            style={{
+              width: `${Math.min(quota.ratio * 100, 100)}%`,
+              backgroundColor:
+                quota.level === 'exceeded'
+                  ? 'var(--red)'
+                  : quota.level === 'warning'
+                  ? 'var(--amber)'
+                  : 'var(--accent)',
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PoolDrawer({
+  poolId,
+  range,
+  customFrom,
+  customTo,
+  source,
+  compact,
+  nowMs,
+  onClose,
+}: PoolDrawerProps) {
+  const [detail, setDetail] = useState<PoolDetailResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [stackBy, setStackBy] = useState<'by_user' | 'by_account'>('by_user');
+
+  useEffect(() => {
+    if (poolId === null) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api
+      .getPoolDetail(poolId, { range, source, from: customFrom, to: customTo })
+      .then((res) => {
+        if (!cancelled) setDetail(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof ApiError ? err.message : '加载订阅池明细失败');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [poolId, range, source, customFrom, customTo]);
+
+  useEffect(() => {
+    if (poolId === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [poolId, onClose]);
+
+  const chartEntities = useMemo<StackEntityMeta[]>(() => {
+    if (!detail) return [];
+    if (stackBy === 'by_user') {
+      return detail.user_breakdown.map((u) => ({
+        key: u.user_id !== null ? String(u.user_id) : 'unassigned',
+        name: u.user_name,
+        color: u.user_color,
+      }));
+    }
+    const palette = ['indigo', 'sky', 'emerald', 'coral', 'amber', 'violet', 'rose', 'teal'];
+    return detail.accounts.map((a, idx) => ({
+      key: String(a.id),
+      name: a.display_name,
+      color: palette[idx % palette.length],
+    }));
+  }, [detail, stackBy]);
+
+  if (poolId === null) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside
+        className="relative z-10 w-full max-w-[600px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
+        style={{ boxShadow: 'var(--shadow-drawer)' }}
+      >
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between gap-3 shrink-0">
+          {detail ? (
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className="h-9 w-9 rounded-xl flex items-center justify-center text-white/95 dark:text-[#16161b] shrink-0"
+                style={{ backgroundColor: memberColorVar(detail.pool.color) }}
+              >
+                <Layers className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <h3 className="text-[15px] font-semibold truncate">{detail.pool.name}</h3>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium uppercase">
+                    {planTypeLabel(detail.pool.plan_type)}
+                  </span>
+                </div>
+                <p className="text-[12px] text-[var(--muted)] truncate">
+                  {detail.pool.primary_account_email ? `主号 ${detail.pool.primary_account_email}` : '未指定主账号'}
+                  {' · '}
+                  {detail.range.from} ~ {detail.range.to}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <h3 className="text-[15px] font-semibold">主账号订阅池详情</h3>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-8 w-8 rounded-lg hover:bg-[var(--hover)] text-[var(--muted)] hover:text-[var(--fg)] flex items-center justify-center cursor-pointer"
+            aria-label="关闭"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {loading && !detail ? (
+            <div className="py-12 text-center text-[13px] text-[var(--muted)]">加载订阅池明细中…</div>
+          ) : error ? (
+            <div className="p-4 rounded-xl bg-[var(--red-soft)] text-[var(--red)] text-[13px]">{error}</div>
+          ) : detail ? (
+            <>
+              {/* Hero Totals + 5h / Week / Month Cards */}
+              <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/60 p-4 space-y-3.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span
+                    className="text-[28px] font-semibold tracking-tight tabular-nums"
+                    title={formatExact(detail.overall.total_tokens)}
+                  >
+                    {formatTokens(detail.overall.total_tokens, compact)}
+                  </span>
+                  <span className="text-[12px] text-[var(--muted)] tabular-nums">
+                    缓存命中 {formatPercent(detail.overall.cache_share)}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
+                  <span>输入 {formatTokens(detail.overall.input_tokens, compact)}</span>
+                  <span>输出 {formatTokens(detail.overall.output_tokens, compact)}</span>
+                  <span>缓存 {formatTokens(detail.overall.cache_read_tokens, compact)}</span>
+                  <span>·</span>
+                  <span>{formatExact(detail.overall.responses)} 调用</span>
+                  <span>{formatExact(detail.overall.user_prompts)} 提问</span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  <QuotaProgressCard
+                    title="近 5h 消耗"
+                    tokens={detail.pool.tokens_5h}
+                    quota={detail.pool.quota_5h}
+                    compact={compact}
+                  />
+                  <QuotaProgressCard
+                    title="本周消耗"
+                    tokens={detail.pool.tokens_week}
+                    quota={detail.pool.quota_weekly}
+                    compact={compact}
+                  />
+                  <QuotaProgressCard
+                    title="本月消耗"
+                    tokens={detail.pool.tokens_month}
+                    quota={detail.pool.quota_monthly}
+                    compact={compact}
+                  />
+                </div>
+              </div>
+
+              {/* Live Local Quota Snapshot */}
+              {detail.pool.live_quota && (
+                <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      本机实时余量快照（参考）
+                    </h4>
+                    <span className="text-[11px] text-[var(--faint)] tabular-nums">
+                      来自 {detail.pool.live_quota.observed_from_email ?? '未知账号'} ·{' '}
+                      {relativeTime(detail.pool.live_quota.observed_at, nowMs)}
+                    </span>
+                  </div>
+
+                  {detail.pool.live_quota.mismatch_warning && (
+                    <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)] rounded-lg px-3 py-2">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      池内不同账号上报的剩余比例差异较大，请核对是否有非同家庭组账号被归入了本池。
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    {detail.pool.live_quota.buckets.map((b, idx) => {
+                      const pct = Math.round(b.remaining_fraction * 100);
+                      const barColor = b.is_expired
+                        ? 'var(--faint)'
+                        : pct <= 20
+                        ? 'var(--red)'
+                        : pct <= 50
+                        ? 'var(--amber)'
+                        : 'var(--green)';
+                      return (
+                        <div key={`${b.bucket_id}-${b.window}-${idx}`} className="space-y-1 text-[12px]">
+                          <div className="flex items-center justify-between gap-2 tabular-nums">
+                            <span className="font-medium text-[var(--fg)]">
+                              {b.label}{' '}
+                              <span className="text-[11px] font-normal text-[var(--muted)]">
+                                ({quotaWindowLabel(b.window)})
+                              </span>
+                            </span>
+                            <span className="text-[11.5px] text-[var(--secondary)]">
+                              {b.is_expired ? '窗口已重置（待下次上报）' : `剩余 ${pct}%`}
+                              {!b.is_expired && b.reset_in_seconds !== null && (
+                                <span className="text-[var(--faint)]"> · {formatCountdown(b.reset_in_seconds)}</span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full"
+                              style={{ width: `${b.is_expired ? 100 : pct}%`, backgroundColor: barColor }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Pool Trend Chart */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-end">
+                  <div className="inline-flex p-0.5 rounded-lg bg-[var(--segment-track)] border border-[var(--line)] text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setStackBy('by_user')}
+                      className={`px-2 py-0.5 rounded cursor-pointer ${
+                        stackBy === 'by_user' ? 'bg-[var(--segment-thumb)] text-[var(--fg)] font-medium' : 'text-[var(--muted)]'
+                      }`}
+                    >
+                      按使用人
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStackBy('by_account')}
+                      className={`px-2 py-0.5 rounded cursor-pointer ${
+                        stackBy === 'by_account' ? 'bg-[var(--segment-thumb)] text-[var(--fg)] font-medium' : 'text-[var(--muted)]'
+                      }`}
+                    >
+                      按主/子账号
+                    </button>
+                  </div>
+                </div>
+                <TrendChart
+                  series={detail.series}
+                  entities={chartEntities}
+                  entityField={stackBy}
+                  entityStackLabel={stackBy === 'by_user' ? '按使用人堆叠' : '按账号堆叠'}
+                  compact={compact}
+                  allowEntityStack
+                  height={136}
+                />
+              </div>
+
+              {/* Per-User Consumption & Pool AA Split */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
+                    池内使用人消耗{detail.pool.monthly_cost ? '与本池 AA 分摊' : ''}
+                  </h4>
+                  {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
+                    <span className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                      本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
+                    </span>
+                  )}
+                </div>
+                {detail.user_breakdown.length === 0 ? (
+                  <div className="text-[12px] text-[var(--faint)] py-3">当前范围内无使用记录</div>
+                ) : (
+                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                    {detail.user_breakdown.map((u) => (
+                      <div
+                        key={u.user_id ?? 'unassigned'}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12.5px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: memberColorVar(u.user_color) }}
+                          />
+                          <span className="font-medium text-[var(--fg)] truncate">{u.user_name}</span>
+                        </div>
+                        <div className="flex items-center gap-3 tabular-nums shrink-0">
+                          <span className="font-semibold">{formatTokens(u.usage.total_tokens, compact)}</span>
+                          <span className="text-[11.5px] text-[var(--muted)] w-11 text-right">
+                            {formatPercent(u.share)}
+                          </span>
+                          {u.estimated_cost !== null && (
+                            <span className="text-[12px] font-medium text-[var(--accent)] w-16 text-right">
+                              {formatCurrency(u.estimated_cost, detail.pool.cost_currency)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Primary + Family Sub-Accounts */}
+              <div className="space-y-2.5">
+                <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
+                  池内主/子账号（{detail.accounts.length} 个）
+                </h4>
+                <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                  {detail.accounts.map((acc) => (
+                    <div key={acc.id} className="px-3.5 py-2.5 space-y-1 text-[12px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium shrink-0 ${
+                              acc.role === 'primary'
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'bg-[var(--segment-track)] text-[var(--muted)]'
+                            }`}
+                          >
+                            {accountRoleLabel(acc.role)}
+                          </span>
+                          <span className="font-medium text-[var(--fg)] truncate">{acc.display_name}</span>
+                          {acc.email && acc.email !== acc.display_name && (
+                            <span className="text-[11px] text-[var(--faint)] truncate">{acc.email}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 tabular-nums shrink-0">
+                          <span className="font-semibold">{formatTokens(acc.usage.total_tokens, compact)}</span>
+                          <span className="text-[11px] text-[var(--muted)] w-11 text-right">
+                            {formatPercent(acc.share)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[var(--faint)] tabular-nums">
+                        <span>
+                          5h {formatTokens(acc.tokens_5h, compact)} · 本周 {formatTokens(acc.tokens_week, compact)}
+                        </span>
+                        <span>
+                          {acc.online_device_count}/{acc.device_count} 台设备在线
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Related Devices */}
+              {detail.devices.length > 0 && (
+                <div className="space-y-2.5">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
+                    关联设备（{detail.devices.length} 台）
+                  </h4>
+                  <div className="space-y-2">
+                    {detail.devices.map((dev) => (
+                      <div
+                        key={dev.device_id}
+                        className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/45 p-3 flex items-center justify-between gap-2 text-[12px]"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="h-7 w-7 rounded-lg bg-[var(--segment-track)] text-[var(--secondary)] flex items-center justify-center shrink-0">
+                            {dev.platform === 'macos' ? (
+                              <Laptop className="w-3.5 h-3.5" />
+                            ) : (
+                              <Server className="w-3.5 h-3.5" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
+                              <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--secondary)]">
+                                {dev.user_name}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--faint)] truncate flex items-center gap-1">
+                              {dev.is_manual_account && <Lock className="w-2.5 h-2.5 shrink-0" />}
+                              <span>{dev.account_email ?? '未识别账号'}</span>
+                            </p>
+                          </div>
+                        </div>
+                        <div className="text-right tabular-nums shrink-0">
+                          <div className="font-semibold">{formatTokens(dev.usage.total_tokens, compact)}</div>
+                          <div className="text-[10.5px] text-[var(--faint)]">
+                            {relativeTime(dev.last_received_at, nowMs)}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Pool Models */}
+              {detail.models.length > 0 && (
+                <div className="space-y-2.5">
+                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">本池模型消耗</h4>
+                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                    {detail.models.map((m) => (
+                      <div
+                        key={`${m.model ?? '__null__'}-${m.display_name}`}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12.5px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: familyColorVar(detectModelFamily(m.model, m.display_name)),
+                            }}
+                          />
+                          <span className="truncate">{m.display_name}</span>
+                        </div>
+                        <div className="flex items-center gap-2 tabular-nums shrink-0">
+                          <span className="font-medium">{formatTokens(m.total_tokens, compact)}</span>
+                          <span className="text-[11px] text-[var(--muted)] w-11 text-right">
+                            {formatPercent(m.share)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {detail.pool.note && (
+                <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--muted)] pt-1">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--faint)]" />
+                  <span>备注：{detail.pool.note}</span>
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      </aside>
+    </div>
+  );
+}

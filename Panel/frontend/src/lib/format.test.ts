@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { detectModelFamily, formatCompact, formatCompactAxis, formatCurrency, formatExact, formatPercent } from './format';
+import {
+  accountRoleLabel,
+  detectModelFamily,
+  formatCompact,
+  formatCompactAxis,
+  formatCountdown,
+  formatCurrency,
+  formatExact,
+  formatPercent,
+  planTypeLabel,
+  quotaWindowLabel,
+} from './format';
 
 describe('TokenFormatter parity with Usage/TokenFormatter.swift', () => {
   it('formats values below 1000 and promotes 999.6 cleanly to 1K', () => {
@@ -28,5 +39,21 @@ describe('TokenFormatter parity with Usage/TokenFormatter.swift', () => {
     expect(detectModelFamily('claude-opus-4-5-thinking')).toBe('claude');
     expect(detectModelFamily('gpt-5-codex')).toBe('gpt');
     expect(detectModelFamily(null, '未知模型')).toBe('other');
+  });
+
+  it('formats quota reset countdowns and decoupled account/pool labels', () => {
+    expect(formatCountdown(0)).toBe('已重置');
+    expect(formatCountdown(900)).toBe('15m 后重置');
+    expect(formatCountdown(7_500)).toBe('2h5m 后重置');
+    expect(formatCountdown(90_000)).toBe('1天1h 后重置');
+    expect(accountRoleLabel('primary')).toBe('主账号');
+    expect(accountRoleLabel('family_member')).toBe('家庭子账号');
+    expect(accountRoleLabel('standalone')).toBe('独立账号');
+    expect(planTypeLabel('ultra')).toBe('Ultra');
+    expect(planTypeLabel('pro')).toBe('Pro');
+    expect(quotaWindowLabel('5h')).toBe('5h');
+    expect(quotaWindowLabel('weekly')).toBe('周');
+    expect(quotaWindowLabel('daily')).toBe('日');
+    expect(quotaWindowLabel('model')).toBe('模型');
   });
 });

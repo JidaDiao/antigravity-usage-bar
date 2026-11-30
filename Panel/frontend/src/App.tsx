@@ -1,13 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle } from 'lucide-react';
 import { api, ApiError } from './lib/api';
 import { useTheme } from './lib/theme';
-import type { AuthMeResponse, OverviewResponse, RangeKey, Role, SourceFilter } from './types/api';
+import type {
+  AdminTab,
+  AuthMeResponse,
+  OverviewResponse,
+  RangeKey,
+  Role,
+  SourceFilter,
+  ViewMode,
+} from './types/api';
 import { LoginGate } from './components/LoginGate';
 import { HeaderBar } from './components/HeaderBar';
 import { OverviewHero } from './components/OverviewHero';
 import { MemberLeaderboard } from './components/MemberLeaderboard';
+import { PoolLeaderboard } from './components/PoolLeaderboard';
 import { BreakdownSection } from './components/BreakdownSection';
 import { MemberDrawer } from './components/MemberDrawer';
+import { PoolDrawer } from './components/PoolDrawer';
 import { SetupGuideModal } from './components/SetupGuideModal';
 import { AdminDrawer } from './components/AdminDrawer';
 
@@ -43,6 +54,7 @@ export default function App() {
   const [customFrom, setCustomFrom] = useState<string>(weekAgoDateShanghai);
   const [customTo, setCustomTo] = useState<string>(todayDateShanghai);
   const [source, setSource] = useState<SourceFilter>('all');
+  const [viewMode, setViewMode] = useState<ViewMode>('users');
   const [compact, setCompact] = useState<boolean>(true);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -50,9 +62,16 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const [selectedMemberId, setSelectedMemberId] = useState<number | null>(null);
+  const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
+  const [selectedPoolId, setSelectedPoolId] = useState<number | null>(null);
   const [setupOpen, setSetupOpen] = useState<boolean>(false);
   const [adminOpen, setAdminOpen] = useState<boolean>(false);
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('devices');
+
+  const openAdminTab = (tab: AdminTab) => {
+    setAdminInitialTab(tab);
+    setAdminOpen(true);
+  };
 
   const checkAuth = useCallback(async () => {
     try {
@@ -98,7 +117,6 @@ export default function App() {
     }
   }, [auth?.authenticated, fetchOverview]);
 
-  // Auto-refresh every 30s & tick relative timestamps every 15s.
   useEffect(() => {
     if (!auth?.authenticated) return;
     const refreshId = window.setInterval(() => {
@@ -113,7 +131,6 @@ export default function App() {
     };
   }, [auth?.authenticated, fetchOverview]);
 
-  // Keyboard shortcut: 'U' toggles K/M compact vs exact (matching Usage Bar).
   useEffect(() => {
     if (!auth?.authenticated) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -135,7 +152,7 @@ export default function App() {
       authenticated: true,
       role,
       group_name: groupName,
-      version: prev?.version ?? '1.0.0',
+      version: prev?.version ?? '1.3.0',
     }));
   };
 
@@ -143,7 +160,8 @@ export default function App() {
     try {
       await api.logout();
     } finally {
-      setSelectedMemberId(null);
+      setSelectedUserId(null);
+      setSelectedPoolId(null);
       setSetupOpen(false);
       setAdminOpen(false);
       setOverview(null);
@@ -193,6 +211,9 @@ export default function App() {
     overview.group.monthly_plan_cost !== null &&
     overview.group.monthly_plan_cost > 0;
 
+  const unassignedDevicesCount = overview?.fleet.unassigned_device_count ?? 0;
+  const unassignedAccountsCount = overview?.fleet.unassigned_account_count ?? 0;
+
   return (
     <div className="min-h-screen flex flex-col">
       <HeaderBar
@@ -217,7 +238,11 @@ export default function App() {
         onToggleCompact={() => setCompact((c) => !c)}
         onRefresh={() => fetchOverview(false)}
         onOpenSetup={() => setSetupOpen(true)}
-        onOpenAdmin={() => setAdminOpen(true)}
+        onOpenAdmin={() =>
+          openAdminTab(
+            unassignedDevicesCount > 0 ? 'devices' : unassignedAccountsCount > 0 ? 'accounts' : 'pools'
+          )
+        }
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
       />
@@ -236,23 +261,78 @@ export default function App() {
           </div>
         )}
 
+        {/* Unassigned Devices / Accounts Banner */}
+        {overview && (unassignedDevicesCount > 0 || unassignedAccountsCount > 0) && (
+          <div className="rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/50 px-4 py-2.5 text-[12.5px] text-[var(--amber)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>
+                待配置归属：
+                {unassignedDevicesCount > 0 && <strong> {unassignedDevicesCount} 台设备待认领使用人</strong>}
+                {unassignedDevicesCount > 0 && unassignedAccountsCount > 0 && '，'}
+                {unassignedAccountsCount > 0 && <strong> {unassignedAccountsCount} 个账号待归入主账号池</strong>}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {unassignedDevicesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openAdminTab('devices')}
+                  className="px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--amber)]/40 text-[11.5px] font-medium hover:bg-[var(--hover)] cursor-pointer"
+                >
+                  认领设备
+                </button>
+              )}
+              {unassignedAccountsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openAdminTab('accounts')}
+                  className="px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--amber)]/40 text-[11.5px] font-medium hover:bg-[var(--hover)] cursor-pointer"
+                >
+                  配置账号归池
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {overview ? (
           <>
             <OverviewHero
               data={overview}
+              viewMode={viewMode}
               compact={compact}
               onToggleCompact={() => setCompact((c) => !c)}
             />
 
-            <MemberLeaderboard
-              members={overview.members}
-              compact={compact}
-              showCost={showCost}
-              costCurrency={overview.group.cost_currency}
-              nowMs={nowMs}
-              onSelectMember={setSelectedMemberId}
-              onOpenSetup={() => setSetupOpen(true)}
-            />
+            {viewMode === 'users' ? (
+              <MemberLeaderboard
+                users={overview.users}
+                unassignedDevices={overview.unassigned_devices}
+                poolCount={overview.pools.length}
+                viewMode={viewMode}
+                compact={compact}
+                showCost={showCost}
+                costCurrency={overview.group.cost_currency}
+                nowMs={nowMs}
+                onViewModeChange={setViewMode}
+                onSelectUser={setSelectedUserId}
+                onOpenSetup={() => setSetupOpen(true)}
+                onOpenAdminDevices={() => openAdminTab('devices')}
+              />
+            ) : (
+              <PoolLeaderboard
+                pools={overview.pools}
+                unassignedPool={overview.unassigned_pool}
+                userCount={overview.users.length}
+                viewMode={viewMode}
+                compact={compact}
+                nowMs={nowMs}
+                onViewModeChange={setViewMode}
+                onSelectPool={setSelectedPoolId}
+                onOpenAdminTab={openAdminTab}
+              />
+            )}
 
             <BreakdownSection
               models={overview.models}
@@ -260,7 +340,8 @@ export default function App() {
               devices={overview.devices}
               compact={compact}
               nowMs={nowMs}
-              onSelectMember={setSelectedMemberId}
+              onSelectUser={setSelectedUserId}
+              onOpenAdminDevices={() => openAdminTab('devices')}
             />
           </>
         ) : (
@@ -271,25 +352,41 @@ export default function App() {
       </main>
 
       <footer className="max-w-[1220px] w-full mx-auto px-4 sm:px-6 py-5 text-[11.5px] text-[var(--faint)] flex flex-wrap items-center justify-between gap-2">
-        <span>Antigravity Usage Panel v{auth.version} · 仅统计聚合 Token，不含对话正文</span>
+        <span>Antigravity Usage Panel v{auth.version} · 账号 / 设备 / 使用人 / 主账号池解耦统计</span>
         <span>快捷键：U 切换 K/M 与精确值 · R 刷新</span>
       </footer>
 
       <MemberDrawer
-        memberId={selectedMemberId}
+        memberId={selectedUserId}
         range={range}
         customFrom={customFrom}
         customTo={customTo}
         source={source}
         compact={compact}
         nowMs={nowMs}
-        onClose={() => setSelectedMemberId(null)}
+        onClose={() => setSelectedUserId(null)}
+        onSelectPool={(pid) => {
+          setSelectedUserId(null);
+          setSelectedPoolId(pid);
+        }}
+      />
+
+      <PoolDrawer
+        poolId={selectedPoolId}
+        range={range}
+        customFrom={customFrom}
+        customTo={customTo}
+        source={source}
+        compact={compact}
+        nowMs={nowMs}
+        onClose={() => setSelectedPoolId(null)}
       />
 
       <SetupGuideModal open={setupOpen} onClose={() => setSetupOpen(false)} />
 
       <AdminDrawer
         open={adminOpen}
+        initialTab={adminInitialTab}
         role={auth.role}
         onClose={() => setAdminOpen(false)}
         onElevated={() => {

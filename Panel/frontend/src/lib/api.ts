@@ -1,16 +1,19 @@
 import type {
+  AdminAccountItem,
   AdminDeviceItem,
-  AdminMemberItem,
+  AdminPoolItem,
   AdminSettings,
   AdminTokensResponse,
+  AdminUserItem,
   AuthMeResponse,
   IngestEventItem,
-  MemberDetailResponse,
   OverviewResponse,
+  PoolDetailResponse,
   RangeKey,
   Role,
   SetupGuideResponse,
   SourceFilter,
+  UserDetailResponse,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -83,14 +86,19 @@ export const api = {
   getOverview: (params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }) =>
     request<OverviewResponse>(`/api/dashboard/overview?${buildRangeQuery(params)}`),
 
-  getMemberDetail: (
-    memberId: number,
+  getUserDetail: (
+    userId: number,
     params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }
-  ) => request<MemberDetailResponse>(`/api/dashboard/members/${memberId}?${buildRangeQuery(params)}`),
+  ) => request<UserDetailResponse>(`/api/dashboard/users/${userId}?${buildRangeQuery(params)}`),
+
+  getPoolDetail: (
+    poolId: number,
+    params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }
+  ) => request<PoolDetailResponse>(`/api/dashboard/pools/${poolId}?${buildRangeQuery(params)}`),
 
   getSetupGuide: () => request<SetupGuideResponse>('/api/dashboard/setup-guide'),
 
-  // Admin APIs
+  // Admin Settings
   getAdminSettings: () => request<AdminSettings>('/api/admin/settings'),
 
   updateAdminSettings: (payload: Record<string, unknown>) =>
@@ -99,27 +107,82 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getAdminMembers: () =>
-    request<{ members: AdminMemberItem[]; color_options: string[] }>('/api/admin/members'),
+  // Admin Users
+  getAdminUsers: () =>
+    request<{ users: AdminUserItem[]; color_options: string[] }>('/api/admin/users'),
 
-  updateAdminMember: (memberId: number, payload: Record<string, unknown>) =>
-    request<AdminMemberItem>(`/api/admin/members/${memberId}`, {
+  createAdminUser: (payload: Record<string, unknown>) =>
+    request<AdminUserItem>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminUser: (userId: number, payload: Record<string, unknown>) =>
+    request<AdminUserItem>(`/api/admin/users/${userId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
-  mergeAdminMembers: (sourceMemberId: number, targetMemberId: number) =>
-    request<{ ok: boolean; moved_devices: number; target_member_id: number }>('/api/admin/members/merge', {
-      method: 'POST',
-      body: JSON.stringify({ source_member_id: sourceMemberId, target_member_id: targetMemberId }),
+  deleteAdminUser: (userId: number) =>
+    request<{ ok: boolean; detached_devices: number }>(`/api/admin/users/${userId}`, {
+      method: 'DELETE',
     }),
 
+  mergeAdminUsers: (sourceUserId: number, targetUserId: number) =>
+    request<{ ok: boolean; moved_devices: number; target_user_id: number }>('/api/admin/users/merge', {
+      method: 'POST',
+      body: JSON.stringify({ source_user_id: sourceUserId, target_user_id: targetUserId }),
+    }),
+
+  // Admin Subscription Pools
+  getAdminPools: () =>
+    request<{ pools: AdminPoolItem[]; plan_types: string[]; color_options: string[] }>('/api/admin/pools'),
+
+  createAdminPool: (payload: Record<string, unknown>) =>
+    request<{ id: number; name: string }>('/api/admin/pools', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminPool: (poolId: number, payload: Record<string, unknown>) =>
+    request<{ ok: boolean }>(`/api/admin/pools/${poolId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAdminPool: (poolId: number) =>
+    request<{ ok: boolean; detached_accounts: number }>(`/api/admin/pools/${poolId}`, {
+      method: 'DELETE',
+    }),
+
+  // Admin Accounts
+  getAdminAccounts: () =>
+    request<{ accounts: AdminAccountItem[]; role_options: string[] }>('/api/admin/accounts'),
+
+  createAdminAccount: (payload: Record<string, unknown>) =>
+    request<{ id: number; email: string }>('/api/admin/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminAccount: (accountId: number, payload: Record<string, unknown>) =>
+    request<{ ok: boolean }>(`/api/admin/accounts/${accountId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAdminAccount: (accountId: number) =>
+    request<{ ok: boolean }>(`/api/admin/accounts/${accountId}`, {
+      method: 'DELETE',
+    }),
+
+  // Admin Devices
   getAdminDevices: () => request<{ devices: AdminDeviceItem[] }>('/api/admin/devices'),
 
-  rebindAdminDevice: (deviceId: string, memberId: number) =>
-    request<{ ok: boolean }>(`/api/admin/devices/${encodeURIComponent(deviceId)}`, {
+  updateAdminDevice: (deviceId: string, payload: Record<string, unknown>) =>
+    request<{ ok: boolean; reattributed_rows: number }>(`/api/admin/devices/${encodeURIComponent(deviceId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ member_id: memberId, manual_override: true }),
+      body: JSON.stringify(payload),
     }),
 
   deleteAdminDevice: (deviceId: string) =>
@@ -127,9 +190,10 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // Admin Tokens & Events
   getAdminTokens: () => request<AdminTokensResponse>('/api/admin/tokens'),
 
-  createAdminToken: (name: string, boundMemberId: number | null) =>
+  createAdminToken: (name: string, boundUserId: number | null) =>
     request<{
       id: number;
       name: string;
@@ -139,7 +203,7 @@ export const api = {
       linux_import_command: string;
     }>('/api/admin/tokens', {
       method: 'POST',
-      body: JSON.stringify({ name, bound_member_id: boundMemberId }),
+      body: JSON.stringify({ name, bound_user_id: boundUserId }),
     }),
 
   revokeAdminToken: (tokenId: number) =>

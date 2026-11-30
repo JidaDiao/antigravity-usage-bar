@@ -6,15 +6,15 @@ import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from app.db import pick_member_color
-from app.schemas import RemoteUsagePushPayload
+from app.schemas import AccountPayload, RemoteUsagePushPayload
 
 
 @dataclass(frozen=True)
 class IngestResult:
     event_id: str
     device_id: str
-    member_id: int
+    user_id: int | None
+    account_id: int | None
     duplicate: bool
     hourly_upserted: int
     daily_upserted: int
@@ -28,206 +28,553 @@ def _normalize_hour_bucket(raw_iso: str, tz: ZoneInfo) -> tuple[str, str]:
     return local.isoformat(timespec="seconds"), local.strftime("%Y-%m-%d")
 
 
-def _next_member_color(conn: sqlite3.Connection) -> str:
-    row = conn.execute("SELECT COUNT(*) AS cnt FROM members").fetchone()
-    count = int(row["cnt"]) if row else 0
-    return pick_member_color(count)
+def _normalize_iso_timestamp(raw_iso: str | None, tz: ZoneInfo) -> str | None:
+    if not raw_iso:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed.astimezone(tz).isoformat(timespec="seconds")
 
 
-def _create_member(
-    conn: sqlite3.Connection,
-    *,
-    canonical_email: str | None,
-    fallback_key: str | None,
-    display_name: str | None,
-    account_name: str | None,
-    now_iso: str,
-) -> int:
-    color = _next_member_color(conn)
-    cursor = conn.execute(
-        """
-        INSERT INTO members (
-            canonical_email, fallback_key, display_name, custom_name, account_name,
-            color, daily_token_limit, monthly_token_limit, is_hidden, created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, ?, ?, NULL, NULL, 0, ?, ?)
-        """,
-        (canonical_email, fallback_key, display_name, account_name, color, now_iso, now_iso),
-    )
-    return int(cursor.lastrowid)
-
-
-def _resolve_member(
+def _upsert_observed_accounts(
     conn: sqlite3.Connection,
     *,
     payload: RemoteUsagePushPayload,
-    bound_member_id: int | None,
+    tz: ZoneInfo,
     now_iso: str,
-) -> tuple[int, int | None, int]:
+) -> int | None:
     """
-    Resolve target member_id for this device.
-    Returns (member_id, previous_member_id_if_changed, manual_member_override).
+    Auto-discover accounts into the decoupled `accounts` table without creating or mutating `users`.
+    Returns the account_id for `payload.member.primary_account` if present.
     """
     device_id = payload.device.device_id
-    primary = payload.member.primary_account
-    canonical_email = primary.email.lower() if primary is not None else None
-    account_name = primary.name if primary is not None else None
-    display_name = payload.member.display_name
+    is_live = payload.member.account_source == "live"
+    observed_at = (
+        _normalize_iso_timestamp(payload.member.account_observed_at, tz)
+        or _normalize_iso_timestamp(payload.sent_at, tz)
+        or now_iso
+    )
 
-    existing_device = conn.execute(
-        "SELECT member_id, manual_member_override FROM devices WHERE device_id = ?",
-        (device_id,),
-    ).fetchone()
+    candidates: list[AccountPayload] = []
+    seen_emails: set[str] = set()
+    if payload.member.primary_account is not None:
+        primary_email = payload.member.primary_account.email.strip().lower()
+        candidates.append(payload.member.primary_account)
+        seen_emails.add(primary_email)
+    else:
+        primary_email = None
 
-    previous_member_id = int(existing_device["member_id"]) if existing_device else None
-    manual_override = int(existing_device["manual_member_override"]) if existing_device else 0
+    for acc in payload.member.accounts:
+        em = acc.email.strip().lower()
+        if em not in seen_emails:
+            candidates.append(acc)
+            seen_emails.add(em)
 
-    if existing_device and manual_override:
-        target_member_id = int(existing_device["member_id"])
-        # Keep display metadata fresh without altering manual attribution.
+    primary_account_id: int | None = None
+    for acc in candidates:
+        em = acc.email.strip().lower()
+        has_live_quota = is_live and acc.quota is not None and len(acc.quota.buckets) > 0
+        quota_observed_at = (
+            _normalize_iso_timestamp(acc.quota.observed_at, tz) or now_iso
+            if (has_live_quota and acc.quota is not None)
+            else None
+        )
+        if has_live_quota and acc.quota is not None and quota_observed_at is not None:
+            quota_dict = acc.quota.model_dump()
+            quota_dict["observed_at"] = quota_observed_at
+            quota_json = json.dumps(quota_dict, ensure_ascii=False, separators=(",", ":"))
+            quota_device_id: str | None = device_id
+        else:
+            quota_json = None
+            quota_observed_at = None
+            quota_device_id = None
+
         conn.execute(
             """
-            UPDATE members
-            SET display_name = COALESCE(?, display_name),
-                account_name = COALESCE(?, account_name),
-                updated_at = ?
-            WHERE id = ?
+            INSERT INTO accounts (
+                email, account_name, label, role, pool_id, default_user_id,
+                detected_tier_id, detected_tier_name, last_quota_json,
+                quota_observed_at, quota_observed_device_id,
+                first_seen_at, last_seen_at, created_at, updated_at
+            ) VALUES (?, ?, NULL, 'unknown', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                account_name = COALESCE(excluded.account_name, accounts.account_name),
+                detected_tier_id = COALESCE(excluded.detected_tier_id, accounts.detected_tier_id),
+                detected_tier_name = COALESCE(excluded.detected_tier_name, accounts.detected_tier_name),
+                last_quota_json = CASE
+                    WHEN excluded.quota_observed_at IS NOT NULL
+                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
+                    THEN excluded.last_quota_json
+                    ELSE accounts.last_quota_json
+                END,
+                quota_observed_at = CASE
+                    WHEN excluded.quota_observed_at IS NOT NULL
+                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
+                    THEN excluded.quota_observed_at
+                    ELSE accounts.quota_observed_at
+                END,
+                quota_observed_device_id = CASE
+                    WHEN excluded.quota_observed_at IS NOT NULL
+                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
+                    THEN excluded.quota_observed_device_id
+                    ELSE accounts.quota_observed_device_id
+                END,
+                last_seen_at = CASE
+                    WHEN excluded.last_seen_at > accounts.last_seen_at THEN excluded.last_seen_at
+                    ELSE accounts.last_seen_at
+                END,
+                updated_at = excluded.updated_at
             """,
-            (display_name, account_name, now_iso, target_member_id),
+            (
+                em,
+                acc.name,
+                acc.tier_id,
+                acc.tier_name,
+                quota_json,
+                quota_observed_at,
+                quota_device_id,
+                observed_at,
+                observed_at,
+                now_iso,
+                now_iso,
+            ),
         )
-        return target_member_id, None, 1
+        if primary_email is not None and em == primary_email:
+            row = conn.execute("SELECT id FROM accounts WHERE email = ?", (em,)).fetchone()
+            if row is not None:
+                primary_account_id = int(row["id"])
 
-    target_member_id: int | None = None
+    return primary_account_id
 
-    if canonical_email:
-        row = conn.execute(
-            "SELECT id FROM members WHERE canonical_email = ?",
-            (canonical_email,),
-        ).fetchone()
-        if row is not None:
-            target_member_id = int(row["id"])
+
+def _reconcile_integer_distribution(
+    existing: dict[int, int],
+    target_total: int,
+    preferred_account_id: int,
+) -> dict[int, int]:
+    """Adjust an integer split across accounts so sum(result.values()) == target_total and all values >= 0."""
+    clean = {k: max(0, int(v)) for k, v in existing.items() if int(v) > 0}
+    if target_total <= 0:
+        return {}
+    current_sum = sum(clean.values())
+    if current_sum == target_total:
+        return clean
+    if current_sum == 0:
+        return {preferred_account_id: target_total}
+    if target_total > current_sum:
+        clean[preferred_account_id] = clean.get(preferred_account_id, 0) + (target_total - current_sum)
+        return clean
+    if len(clean) == 1:
+        sole_key = next(iter(clean.keys()))
+        return {sole_key: target_total}
+
+    # Proportional largest-remainder downscale when local logs shrink on a multi-account bucket.
+    raw = {k: (v * target_total) / current_sum for k, v in clean.items()}
+    floored = {k: int(val) for k, val in raw.items()}
+    remainder = target_total - sum(floored.values())
+    order = sorted(
+        clean.keys(),
+        key=lambda k: (raw[k] - floored[k], clean[k], 1 if k == preferred_account_id else 0, -k),
+        reverse=True,
+    )
+    for idx in range(min(remainder, len(order))):
+        floored[order[idx]] += 1
+    return {k: v for k, v in floored.items() if v > 0}
+
+
+def _apply_usage_ledger_bucket(
+    conn: sqlite3.Connection,
+    *,
+    is_hourly: bool,
+    device_id: str,
+    time_key: str,
+    date_key: str | None,
+    source: str,
+    model_key: str,
+    model: str | None,
+    display_name: str,
+    prev: tuple[int, int, int, int, int],
+    new: tuple[int, int, int, int, int],
+    effective_account_id: int,
+) -> None:
+    """
+    Maintain strict conservation: SUM_over_accounts(account_usage_*) == usage_* for every field.
+    prev / new tuples are (input_tokens, output_tokens, cache_read_tokens, responses, tool_calls).
+    """
+    deltas = tuple(new[i] - prev[i] for i in range(5))
+    if all(d == 0 for d in deltas):
+        return
+
+    table = "account_usage_hourly" if is_hourly else "account_usage_daily"
+    time_col = "bucket_start" if is_hourly else "date"
+
+    if all(d >= 0 for d in deltas):
+        d_inp, d_out, d_cache, d_resp, d_tools = deltas
+        d_tot = d_inp + d_out + d_cache
+        if is_hourly:
             conn.execute(
                 """
-                UPDATE members
-                SET display_name = COALESCE(?, display_name),
-                    account_name = COALESCE(?, account_name),
-                    updated_at = ?
-                WHERE id = ?
+                INSERT INTO account_usage_hourly (
+                    device_id, account_id, bucket_start, date_key, source, model_key, model, display_name,
+                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, account_id, bucket_start, source, model_key) DO UPDATE SET
+                    date_key = excluded.date_key,
+                    model = excluded.model,
+                    display_name = excluded.display_name,
+                    input_tokens = account_usage_hourly.input_tokens + excluded.input_tokens,
+                    output_tokens = account_usage_hourly.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = account_usage_hourly.cache_read_tokens + excluded.cache_read_tokens,
+                    total_tokens = account_usage_hourly.total_tokens + excluded.total_tokens,
+                    responses = account_usage_hourly.responses + excluded.responses,
+                    tool_calls = account_usage_hourly.tool_calls + excluded.tool_calls
                 """,
-                (display_name, account_name, now_iso, target_member_id),
-            )
-        elif previous_member_id is not None:
-            # Promote the device's existing unlinked member if it has no email yet
-            # and no other devices conflict with a different email.
-            prev_row = conn.execute(
-                "SELECT id, canonical_email FROM members WHERE id = ?",
-                (previous_member_id,),
-            ).fetchone()
-            other_devices = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM devices WHERE member_id = ? AND device_id != ?",
-                (previous_member_id, device_id),
-            ).fetchone()
-            if prev_row is not None and prev_row["canonical_email"] is None and int(other_devices["cnt"]) == 0:
-                target_member_id = previous_member_id
-                conn.execute(
-                    """
-                    UPDATE members
-                    SET canonical_email = ?,
-                        fallback_key = NULL,
-                        display_name = COALESCE(?, display_name),
-                        account_name = COALESCE(?, account_name),
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (canonical_email, display_name, account_name, now_iso, target_member_id),
-                )
-        if target_member_id is None:
-            target_member_id = _create_member(
-                conn,
-                canonical_email=canonical_email,
-                fallback_key=None,
-                display_name=display_name,
-                account_name=account_name,
-                now_iso=now_iso,
-            )
-    elif bound_member_id is not None:
-        bound_row = conn.execute("SELECT id FROM members WHERE id = ?", (bound_member_id,)).fetchone()
-        if bound_row is not None:
-            target_member_id = int(bound_row["id"])
-            conn.execute(
-                """
-                UPDATE members
-                SET display_name = COALESCE(?, display_name),
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (display_name, now_iso, target_member_id),
-            )
-
-    if target_member_id is None:
-        if previous_member_id is not None:
-            # Keep existing member association while offline/cached-empty.
-            target_member_id = previous_member_id
-            conn.execute(
-                """
-                UPDATE members
-                SET display_name = COALESCE(?, display_name),
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (display_name, now_iso, target_member_id),
+                (
+                    device_id,
+                    effective_account_id,
+                    time_key,
+                    date_key,
+                    source,
+                    model_key,
+                    model,
+                    display_name,
+                    d_inp,
+                    d_out,
+                    d_cache,
+                    d_tot,
+                    d_resp,
+                    d_tools,
+                ),
             )
         else:
-            fallback_key = f"name:{display_name.lower()}" if display_name else f"device:{device_id}"
-            row = conn.execute(
-                "SELECT id FROM members WHERE fallback_key = ?",
-                (fallback_key,),
-            ).fetchone()
-            if row is not None:
-                target_member_id = int(row["id"])
-                conn.execute(
-                    """
-                    UPDATE members
-                    SET display_name = COALESCE(?, display_name),
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (display_name, now_iso, target_member_id),
-                )
-            else:
-                target_member_id = _create_member(
-                    conn,
-                    canonical_email=None,
-                    fallback_key=fallback_key,
-                    display_name=display_name,
-                    account_name=None,
-                    now_iso=now_iso,
-                )
-
-    changed_from = previous_member_id if (previous_member_id is not None and previous_member_id != target_member_id) else None
-    return target_member_id, changed_from, 0
-
-
-def _cleanup_orphaned_fallback_member(conn: sqlite3.Connection, member_id: int | None) -> None:
-    if member_id is None:
+            conn.execute(
+                """
+                INSERT INTO account_usage_daily (
+                    device_id, account_id, date, source, model_key, model, display_name,
+                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, account_id, date, source, model_key) DO UPDATE SET
+                    model = excluded.model,
+                    display_name = excluded.display_name,
+                    input_tokens = account_usage_daily.input_tokens + excluded.input_tokens,
+                    output_tokens = account_usage_daily.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = account_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
+                    total_tokens = account_usage_daily.total_tokens + excluded.total_tokens,
+                    responses = account_usage_daily.responses + excluded.responses,
+                    tool_calls = account_usage_daily.tool_calls + excluded.tool_calls
+                """,
+                (
+                    device_id,
+                    effective_account_id,
+                    time_key,
+                    source,
+                    model_key,
+                    model,
+                    display_name,
+                    d_inp,
+                    d_out,
+                    d_cache,
+                    d_tot,
+                    d_resp,
+                    d_tools,
+                ),
+            )
         return
-    row = conn.execute(
-        """
-        SELECT id, canonical_email, custom_name, daily_token_limit, monthly_token_limit
-        FROM members
-        WHERE id = ?
+
+    # Shrinkage / non-monotonic correction path: reconcile existing ledger rows to match authoritative `new`.
+    rows = conn.execute(
+        f"""
+        SELECT account_id, input_tokens, output_tokens, cache_read_tokens, responses, tool_calls
+        FROM {table}
+        WHERE device_id = ? AND {time_col} = ? AND source = ? AND model_key = ?
         """,
-        (member_id,),
-    ).fetchone()
-    if row is None:
+        (device_id, time_key, source, model_key),
+    ).fetchall()
+
+    existing_cols: list[dict[int, int]] = [{}, {}, {}, {}, {}]
+    for r in rows:
+        aid = int(r["account_id"])
+        existing_cols[0][aid] = int(r["input_tokens"])
+        existing_cols[1][aid] = int(r["output_tokens"])
+        existing_cols[2][aid] = int(r["cache_read_tokens"])
+        existing_cols[3][aid] = int(r["responses"])
+        existing_cols[4][aid] = int(r["tool_calls"])
+
+    reconciled = [
+        _reconcile_integer_distribution(existing_cols[idx], new[idx], effective_account_id)
+        for idx in range(5)
+    ]
+    all_account_ids = sorted({aid for col in reconciled for aid in col.keys()})
+
+    conn.execute(
+        f"DELETE FROM {table} WHERE device_id = ? AND {time_col} = ? AND source = ? AND model_key = ?",
+        (device_id, time_key, source, model_key),
+    )
+
+    for aid in all_account_ids:
+        inp = reconciled[0].get(aid, 0)
+        outp = reconciled[1].get(aid, 0)
+        cache = reconciled[2].get(aid, 0)
+        resp = reconciled[3].get(aid, 0)
+        tools = reconciled[4].get(aid, 0)
+        tot = inp + outp + cache
+        if tot == 0 and resp == 0 and tools == 0:
+            continue
+        if is_hourly:
+            conn.execute(
+                """
+                INSERT INTO account_usage_hourly (
+                    device_id, account_id, bucket_start, date_key, source, model_key, model, display_name,
+                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_id, aid, time_key, date_key, source, model_key, model, display_name,
+                    inp, outp, cache, tot, resp, tools,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO account_usage_daily (
+                    device_id, account_id, date, source, model_key, model, display_name,
+                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_id, aid, time_key, source, model_key, model, display_name,
+                    inp, outp, cache, tot, resp, tools,
+                ),
+            )
+
+
+def _apply_prompt_ledger_bucket(
+    conn: sqlite3.Connection,
+    *,
+    is_hourly: bool,
+    device_id: str,
+    time_key: str,
+    date_key: str | None,
+    source: str,
+    prev_prompts: int,
+    new_prompts: int,
+    effective_account_id: int,
+) -> None:
+    delta = new_prompts - prev_prompts
+    if delta == 0:
         return
-    if row["canonical_email"] is not None or row["custom_name"] is not None:
+
+    table = "account_prompts_hourly" if is_hourly else "account_prompts_daily"
+    time_col = "bucket_start" if is_hourly else "date"
+
+    if delta > 0:
+        if is_hourly:
+            conn.execute(
+                """
+                INSERT INTO account_prompts_hourly (device_id, account_id, bucket_start, date_key, source, user_prompts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, account_id, bucket_start, source) DO UPDATE SET
+                    date_key = excluded.date_key,
+                    user_prompts = account_prompts_hourly.user_prompts + excluded.user_prompts
+                """,
+                (device_id, effective_account_id, time_key, date_key, source, delta),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO account_prompts_daily (device_id, account_id, date, source, user_prompts)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, account_id, date, source) DO UPDATE SET
+                    user_prompts = account_prompts_daily.user_prompts + excluded.user_prompts
+                """,
+                (device_id, effective_account_id, time_key, source, delta),
+            )
         return
-    if row["daily_token_limit"] is not None or row["monthly_token_limit"] is not None:
-        return
-    dev_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM devices WHERE member_id = ?", (member_id,)).fetchone()
-    tok_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM push_tokens WHERE bound_member_id = ?", (member_id,)).fetchone()
-    if int(dev_cnt["cnt"]) == 0 and int(tok_cnt["cnt"]) == 0:
-        conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
+
+    rows = conn.execute(
+        f"SELECT account_id, user_prompts FROM {table} WHERE device_id = ? AND {time_col} = ? AND source = ?",
+        (device_id, time_key, source),
+    ).fetchall()
+    existing = {int(r["account_id"]): int(r["user_prompts"]) for r in rows}
+    reconciled = _reconcile_integer_distribution(existing, new_prompts, effective_account_id)
+    conn.execute(
+        f"DELETE FROM {table} WHERE device_id = ? AND {time_col} = ? AND source = ?",
+        (device_id, time_key, source),
+    )
+    for aid, val in reconciled.items():
+        if val <= 0:
+            continue
+        if is_hourly:
+            conn.execute(
+                """
+                INSERT INTO account_prompts_hourly (device_id, account_id, bucket_start, date_key, source, user_prompts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (device_id, aid, time_key, date_key, source, val),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO account_prompts_daily (device_id, account_id, date, source, user_prompts)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (device_id, aid, time_key, source, val),
+            )
+
+
+def reattribute_device_account_history(
+    conn: sqlite3.Connection,
+    *,
+    device_id: str,
+    target_account_id: int,
+    history_mode: str,
+) -> int:
+    """
+    Reattribute a device's historical account ledger entries:
+      - future_only: leave history untouched
+      - backfill_unassigned: merge account_id=0 rows into target_account_id
+      - reassign_all: rebuild all ledger rows for this device from usage_*/prompts_* under target_account_id
+    Returns approximate count of affected daily+hourly usage rows.
+    """
+    if history_mode == "future_only":
+        return 0
+
+    if history_mode == "backfill_unassigned":
+        if target_account_id <= 0:
+            return 0
+        c1 = conn.execute(
+            """
+            INSERT INTO account_usage_hourly (
+                device_id, account_id, bucket_start, date_key, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, ?, bucket_start, date_key, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM account_usage_hourly
+            WHERE device_id = ? AND account_id = 0
+            ON CONFLICT(device_id, account_id, bucket_start, source, model_key) DO UPDATE SET
+                date_key = excluded.date_key,
+                model = excluded.model,
+                display_name = excluded.display_name,
+                input_tokens = account_usage_hourly.input_tokens + excluded.input_tokens,
+                output_tokens = account_usage_hourly.output_tokens + excluded.output_tokens,
+                cache_read_tokens = account_usage_hourly.cache_read_tokens + excluded.cache_read_tokens,
+                total_tokens = account_usage_hourly.total_tokens + excluded.total_tokens,
+                responses = account_usage_hourly.responses + excluded.responses,
+                tool_calls = account_usage_hourly.tool_calls + excluded.tool_calls
+            """,
+            (target_account_id, device_id),
+        ).rowcount
+        conn.execute("DELETE FROM account_usage_hourly WHERE device_id = ? AND account_id = 0", (device_id,))
+
+        c2 = conn.execute(
+            """
+            INSERT INTO account_usage_daily (
+                device_id, account_id, date, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, ?, date, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM account_usage_daily
+            WHERE device_id = ? AND account_id = 0
+            ON CONFLICT(device_id, account_id, date, source, model_key) DO UPDATE SET
+                model = excluded.model,
+                display_name = excluded.display_name,
+                input_tokens = account_usage_daily.input_tokens + excluded.input_tokens,
+                output_tokens = account_usage_daily.output_tokens + excluded.output_tokens,
+                cache_read_tokens = account_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
+                total_tokens = account_usage_daily.total_tokens + excluded.total_tokens,
+                responses = account_usage_daily.responses + excluded.responses,
+                tool_calls = account_usage_daily.tool_calls + excluded.tool_calls
+            """,
+            (target_account_id, device_id),
+        ).rowcount
+        conn.execute("DELETE FROM account_usage_daily WHERE device_id = ? AND account_id = 0", (device_id,))
+
+        conn.execute(
+            """
+            INSERT INTO account_prompts_hourly (device_id, account_id, bucket_start, date_key, source, user_prompts)
+            SELECT device_id, ?, bucket_start, date_key, source, user_prompts
+            FROM account_prompts_hourly
+            WHERE device_id = ? AND account_id = 0
+            ON CONFLICT(device_id, account_id, bucket_start, source) DO UPDATE SET
+                user_prompts = account_prompts_hourly.user_prompts + excluded.user_prompts
+            """,
+            (target_account_id, device_id),
+        )
+        conn.execute("DELETE FROM account_prompts_hourly WHERE device_id = ? AND account_id = 0", (device_id,))
+
+        conn.execute(
+            """
+            INSERT INTO account_prompts_daily (device_id, account_id, date, source, user_prompts)
+            SELECT device_id, ?, date, source, user_prompts
+            FROM account_prompts_daily
+            WHERE device_id = ? AND account_id = 0
+            ON CONFLICT(device_id, account_id, date, source) DO UPDATE SET
+                user_prompts = account_prompts_daily.user_prompts + excluded.user_prompts
+            """,
+            (target_account_id, device_id),
+        )
+        conn.execute("DELETE FROM account_prompts_daily WHERE device_id = ? AND account_id = 0", (device_id,))
+        return max(0, c1) + max(0, c2)
+
+    if history_mode == "reassign_all":
+        conn.execute("DELETE FROM account_usage_hourly WHERE device_id = ?", (device_id,))
+        conn.execute("DELETE FROM account_usage_daily WHERE device_id = ?", (device_id,))
+        conn.execute("DELETE FROM account_prompts_hourly WHERE device_id = ?", (device_id,))
+        conn.execute("DELETE FROM account_prompts_daily WHERE device_id = ?", (device_id,))
+
+        c1 = conn.execute(
+            """
+            INSERT INTO account_usage_hourly (
+                device_id, account_id, bucket_start, date_key, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, ?, bucket_start, date_key, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM usage_hourly
+            WHERE device_id = ?
+            """,
+            (target_account_id, device_id),
+        ).rowcount
+        c2 = conn.execute(
+            """
+            INSERT INTO account_usage_daily (
+                device_id, account_id, date, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, ?, date, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM usage_daily
+            WHERE device_id = ?
+            """,
+            (target_account_id, device_id),
+        ).rowcount
+        conn.execute(
+            """
+            INSERT INTO account_prompts_hourly (device_id, account_id, bucket_start, date_key, source, user_prompts)
+            SELECT device_id, ?, bucket_start, date_key, source, user_prompts
+            FROM prompts_hourly
+            WHERE device_id = ?
+            """,
+            (target_account_id, device_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO account_prompts_daily (device_id, account_id, date, source, user_prompts)
+            SELECT device_id, ?, date, source, user_prompts
+            FROM prompts_daily
+            WHERE device_id = ?
+            """,
+            (target_account_id, device_id),
+        )
+        return max(0, c1) + max(0, c2)
+
+    raise ValueError(f"unsupported history_mode: {history_mode}")
 
 
 def ingest_usage_payload(
@@ -236,7 +583,7 @@ def ingest_usage_payload(
     payload: RemoteUsagePushPayload,
     tz: ZoneInfo,
     token_label: str = "group",
-    bound_member_id: int | None = None,
+    bound_user_id: int | None = None,
     now: datetime | None = None,
 ) -> IngestResult:
     current = (now or datetime.now(tz)).astimezone(tz)
@@ -244,30 +591,64 @@ def ingest_usage_payload(
     yesterday_str = (current.date() - timedelta(days=1)).isoformat()
 
     existing_event = conn.execute(
-        "SELECT device_id, member_id FROM ingest_events WHERE event_id = ?",
+        "SELECT device_id, user_id, account_id FROM ingest_events WHERE event_id = ?",
         (payload.event_id,),
     ).fetchone()
     if existing_event is not None:
         return IngestResult(
             event_id=payload.event_id,
             device_id=str(existing_event["device_id"]),
-            member_id=int(existing_event["member_id"] or 0),
+            user_id=int(existing_event["user_id"]) if existing_event["user_id"] is not None else None,
+            account_id=int(existing_event["account_id"]) if existing_event["account_id"] is not None else None,
             duplicate=True,
             hourly_upserted=0,
             daily_upserted=0,
         )
 
-    member_id, changed_from_member_id, manual_override = _resolve_member(
-        conn,
-        payload=payload,
-        bound_member_id=bound_member_id,
-        now_iso=now_iso,
-    )
-
     device = payload.device
     primary = payload.member.primary_account
-    account_email = primary.email.lower() if primary is not None else None
+    account_email = primary.email.strip().lower() if primary is not None else None
     account_name = primary.name if primary is not None else None
+
+    # 1. Auto-discover accounts (never auto-creates or mutates users).
+    observed_account_id = _upsert_observed_accounts(conn, payload=payload, tz=tz, now_iso=now_iso)
+
+    # 2. Resolve device ownership & effective account independently.
+    existing_device = conn.execute(
+        "SELECT user_id, observed_account_id, manual_account_id FROM devices WHERE device_id = ?",
+        (device.device_id,),
+    ).fetchone()
+
+    resolved_bound_user_id: int | None = None
+    if bound_user_id is not None:
+        u_row = conn.execute("SELECT id FROM users WHERE id = ?", (bound_user_id,)).fetchone()
+        if u_row is not None:
+            resolved_bound_user_id = int(u_row["id"])
+
+    if existing_device is not None:
+        user_id = int(existing_device["user_id"]) if existing_device["user_id"] is not None else None
+        # Only fill user_id if still unassigned AND a bound personal token was used.
+        if user_id is None and resolved_bound_user_id is not None:
+            user_id = resolved_bound_user_id
+        prev_obs_acc = (
+            int(existing_device["observed_account_id"])
+            if existing_device["observed_account_id"] is not None
+            else None
+        )
+        manual_acc = (
+            int(existing_device["manual_account_id"])
+            if existing_device["manual_account_id"] is not None
+            else None
+        )
+        # Keep previously observed account if current push has no account (e.g. daemon temporarily stopped).
+        stored_observed_acc = observed_account_id if observed_account_id is not None else prev_obs_acc
+    else:
+        user_id = resolved_bound_user_id
+        manual_acc = None
+        stored_observed_acc = observed_account_id
+
+    effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
+
     summary_json = json.dumps(
         payload.usage.summary.model_dump(by_alias=True),
         ensure_ascii=False,
@@ -277,15 +658,15 @@ def ingest_usage_payload(
     conn.execute(
         """
         INSERT INTO devices (
-            device_id, member_id, manual_member_override, label, hostname, platform,
-            os_version, arch, client_kind, client_version, member_display_name,
-            account_email, account_name, account_source, account_observed_at,
-            last_sent_at, last_received_at, last_trigger, file_count, read_failures,
-            last_summary_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            device_id, user_id, observed_account_id, manual_account_id, custom_label,
+            label, hostname, platform, os_version, arch, client_kind, client_version,
+            member_display_name, account_email, account_name, account_source,
+            account_observed_at, last_sent_at, last_received_at, last_trigger,
+            file_count, read_failures, last_summary_json
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id) DO UPDATE SET
-            member_id = excluded.member_id,
-            manual_member_override = excluded.manual_member_override,
+            user_id = excluded.user_id,
+            observed_account_id = excluded.observed_account_id,
             label = excluded.label,
             hostname = excluded.hostname,
             platform = excluded.platform,
@@ -307,8 +688,9 @@ def ingest_usage_payload(
         """,
         (
             device.device_id,
-            member_id,
-            manual_override,
+            user_id,
+            stored_observed_acc,
+            manual_acc,
             device.label,
             device.hostname,
             device.platform,
@@ -330,34 +712,41 @@ def ingest_usage_payload(
         ),
     )
 
-    if changed_from_member_id is not None:
-        _cleanup_orphaned_fallback_member(conn, changed_from_member_id)
-
-    hourly_rows = []
+    # 3. Hourly usage snapshots + delta ledger attribution.
+    hourly_count = 0
     for bucket in payload.usage.buckets.hourly:
         norm_start, date_key = _normalize_hour_bucket(bucket.bucket_start, tz)
         model_key = bucket.model or ""
-        total_tokens = bucket.input_tokens + bucket.output_tokens + bucket.cache_read_tokens
-        hourly_rows.append(
+        new_vals = (
+            bucket.input_tokens,
+            bucket.output_tokens,
+            bucket.cache_read_tokens,
+            bucket.responses,
+            bucket.tool_calls,
+        )
+        new_tot = new_vals[0] + new_vals[1] + new_vals[2]
+
+        prev_row = conn.execute(
+            """
+            SELECT input_tokens, output_tokens, cache_read_tokens, responses, tool_calls
+            FROM usage_hourly
+            WHERE device_id = ? AND bucket_start = ? AND source = ? AND model_key = ?
+            """,
+            (device.device_id, norm_start, bucket.source, model_key),
+        ).fetchone()
+        prev_vals = (
             (
-                device.device_id,
-                norm_start,
-                date_key,
-                bucket.source,
-                model_key,
-                bucket.model,
-                bucket.display_name,
-                bucket.input_tokens,
-                bucket.output_tokens,
-                bucket.cache_read_tokens,
-                total_tokens,
-                bucket.responses,
-                bucket.tool_calls,
+                int(prev_row["input_tokens"]),
+                int(prev_row["output_tokens"]),
+                int(prev_row["cache_read_tokens"]),
+                int(prev_row["responses"]),
+                int(prev_row["tool_calls"]),
             )
+            if prev_row is not None
+            else (0, 0, 0, 0, 0)
         )
 
-    if hourly_rows:
-        conn.executemany(
+        conn.execute(
             """
             INSERT INTO usage_hourly (
                 device_id, bucket_start, date_key, source, model_key, model, display_name,
@@ -374,18 +763,49 @@ def ingest_usage_payload(
                 responses = excluded.responses,
                 tool_calls = excluded.tool_calls
             """,
-            hourly_rows,
+            (
+                device.device_id,
+                norm_start,
+                date_key,
+                bucket.source,
+                model_key,
+                bucket.model,
+                bucket.display_name,
+                new_vals[0],
+                new_vals[1],
+                new_vals[2],
+                new_tot,
+                new_vals[3],
+                new_vals[4],
+            ),
         )
+        _apply_usage_ledger_bucket(
+            conn,
+            is_hourly=True,
+            device_id=device.device_id,
+            time_key=norm_start,
+            date_key=date_key,
+            source=bucket.source,
+            model_key=model_key,
+            model=bucket.model,
+            display_name=bucket.display_name,
+            prev=prev_vals,
+            new=new_vals,
+            effective_account_id=effective_account_id,
+        )
+        hourly_count += 1
 
-    hourly_prompt_rows = []
+    # 4. Hourly prompt snapshots + delta ledger attribution.
     for bucket in payload.usage.buckets.hourly_prompts:
         norm_start, date_key = _normalize_hour_bucket(bucket.bucket_start, tz)
-        hourly_prompt_rows.append(
-            (device.device_id, norm_start, date_key, bucket.source, bucket.user_prompts)
-        )
+        prev_row = conn.execute(
+            "SELECT user_prompts FROM prompts_hourly WHERE device_id = ? AND bucket_start = ? AND source = ?",
+            (device.device_id, norm_start, bucket.source),
+        ).fetchone()
+        prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
+        new_prompts = bucket.user_prompts
 
-    if hourly_prompt_rows:
-        conn.executemany(
+        conn.execute(
             """
             INSERT INTO prompts_hourly (device_id, bucket_start, date_key, source, user_prompts)
             VALUES (?, ?, ?, ?, ?)
@@ -393,35 +813,73 @@ def ingest_usage_payload(
                 date_key = excluded.date_key,
                 user_prompts = excluded.user_prompts
             """,
-            hourly_prompt_rows,
+            (device.device_id, norm_start, date_key, bucket.source, new_prompts),
+        )
+        _apply_prompt_ledger_bucket(
+            conn,
+            is_hourly=True,
+            device_id=device.device_id,
+            time_key=norm_start,
+            date_key=date_key,
+            source=bucket.source,
+            prev_prompts=prev_prompts,
+            new_prompts=new_prompts,
+            effective_account_id=effective_account_id,
         )
 
-    recent_daily_rows = []
-    historical_daily_rows = []
+    # 5. Daily usage snapshots (recent overwrite / historical peak-preservation) + delta ledger.
+    daily_count = 0
     for bucket in payload.usage.buckets.daily:
         model_key = bucket.model or ""
-        total_tokens = bucket.input_tokens + bucket.output_tokens + bucket.cache_read_tokens
-        row_tuple = (
-            device.device_id,
-            bucket.date,
-            bucket.source,
-            model_key,
-            bucket.model,
-            bucket.display_name,
+        inc_vals = (
             bucket.input_tokens,
             bucket.output_tokens,
             bucket.cache_read_tokens,
-            total_tokens,
             bucket.responses,
             bucket.tool_calls,
         )
-        if bucket.date >= yesterday_str:
-            recent_daily_rows.append(row_tuple)
-        else:
-            historical_daily_rows.append(row_tuple)
+        inc_tot = inc_vals[0] + inc_vals[1] + inc_vals[2]
 
-    if recent_daily_rows:
-        conn.executemany(
+        prev_row = conn.execute(
+            """
+            SELECT input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM usage_daily
+            WHERE device_id = ? AND date = ? AND source = ? AND model_key = ?
+            """,
+            (device.device_id, bucket.date, bucket.source, model_key),
+        ).fetchone()
+
+        if prev_row is None:
+            prev_vals = (0, 0, 0, 0, 0)
+            auth_vals = inc_vals
+        else:
+            prev_vals = (
+                int(prev_row["input_tokens"]),
+                int(prev_row["output_tokens"]),
+                int(prev_row["cache_read_tokens"]),
+                int(prev_row["responses"]),
+                int(prev_row["tool_calls"]),
+            )
+            prev_tot = int(prev_row["total_tokens"])
+            if bucket.date >= yesterday_str:
+                auth_vals = inc_vals
+            else:
+                # Preserve the higher-total atomic snapshot for dates strictly before yesterday.
+                if inc_tot > prev_tot:
+                    auth_vals = inc_vals
+                elif inc_tot == prev_tot:
+                    auth_vals = (
+                        inc_vals[0],
+                        inc_vals[1],
+                        inc_vals[2],
+                        max(prev_vals[3], inc_vals[3]),
+                        max(prev_vals[4], inc_vals[4]),
+                    )
+                else:
+                    auth_vals = prev_vals
+
+        auth_tot = auth_vals[0] + auth_vals[1] + auth_vals[2]
+        conn.execute(
             """
             INSERT INTO usage_daily (
                 device_id, date, source, model_key, model, display_name,
@@ -437,92 +895,82 @@ def ingest_usage_payload(
                 responses = excluded.responses,
                 tool_calls = excluded.tool_calls
             """,
-            recent_daily_rows,
+            (
+                device.device_id,
+                bucket.date,
+                bucket.source,
+                model_key,
+                bucket.model,
+                bucket.display_name,
+                auth_vals[0],
+                auth_vals[1],
+                auth_vals[2],
+                auth_tot,
+                auth_vals[3],
+                auth_vals[4],
+            ),
         )
-
-    if historical_daily_rows:
-        # Preserve the higher-total atomic snapshot for dates strictly before yesterday,
-        # so local log cleanup on a member's machine never shrinks historical carpool totals.
-        conn.executemany(
-            """
-            INSERT INTO usage_daily (
-                device_id, date, source, model_key, model, display_name,
-                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(device_id, date, source, model_key) DO UPDATE SET
-                model = excluded.model,
-                display_name = excluded.display_name,
-                input_tokens = CASE
-                    WHEN excluded.total_tokens >= usage_daily.total_tokens THEN excluded.input_tokens
-                    ELSE usage_daily.input_tokens
-                END,
-                output_tokens = CASE
-                    WHEN excluded.total_tokens >= usage_daily.total_tokens THEN excluded.output_tokens
-                    ELSE usage_daily.output_tokens
-                END,
-                cache_read_tokens = CASE
-                    WHEN excluded.total_tokens >= usage_daily.total_tokens THEN excluded.cache_read_tokens
-                    ELSE usage_daily.cache_read_tokens
-                END,
-                total_tokens = CASE
-                    WHEN excluded.total_tokens >= usage_daily.total_tokens THEN excluded.total_tokens
-                    ELSE usage_daily.total_tokens
-                END,
-                responses = CASE
-                    WHEN excluded.total_tokens > usage_daily.total_tokens THEN excluded.responses
-                    WHEN excluded.total_tokens = usage_daily.total_tokens THEN MAX(usage_daily.responses, excluded.responses)
-                    ELSE usage_daily.responses
-                END,
-                tool_calls = CASE
-                    WHEN excluded.total_tokens > usage_daily.total_tokens THEN excluded.tool_calls
-                    WHEN excluded.total_tokens = usage_daily.total_tokens THEN MAX(usage_daily.tool_calls, excluded.tool_calls)
-                    ELSE usage_daily.tool_calls
-                END
-            """,
-            historical_daily_rows,
+        _apply_usage_ledger_bucket(
+            conn,
+            is_hourly=False,
+            device_id=device.device_id,
+            time_key=bucket.date,
+            date_key=None,
+            source=bucket.source,
+            model_key=model_key,
+            model=bucket.model,
+            display_name=bucket.display_name,
+            prev=prev_vals,
+            new=auth_vals,
+            effective_account_id=effective_account_id,
         )
+        daily_count += 1
 
-    recent_prompt_rows = []
-    historical_prompt_rows = []
+    # 6. Daily prompt snapshots + delta ledger.
     for bucket in payload.usage.buckets.daily_prompts:
-        row_tuple = (device.device_id, bucket.date, bucket.source, bucket.user_prompts)
+        prev_row = conn.execute(
+            "SELECT user_prompts FROM prompts_daily WHERE device_id = ? AND date = ? AND source = ?",
+            (device.device_id, bucket.date, bucket.source),
+        ).fetchone()
+        prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
         if bucket.date >= yesterday_str:
-            recent_prompt_rows.append(row_tuple)
+            auth_prompts = bucket.user_prompts
         else:
-            historical_prompt_rows.append(row_tuple)
+            auth_prompts = max(prev_prompts, bucket.user_prompts)
 
-    if recent_prompt_rows:
-        conn.executemany(
+        conn.execute(
             """
             INSERT INTO prompts_daily (device_id, date, source, user_prompts)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(device_id, date, source) DO UPDATE SET
                 user_prompts = excluded.user_prompts
             """,
-            recent_prompt_rows,
+            (device.device_id, bucket.date, bucket.source, auth_prompts),
+        )
+        _apply_prompt_ledger_bucket(
+            conn,
+            is_hourly=False,
+            device_id=device.device_id,
+            time_key=bucket.date,
+            date_key=None,
+            source=bucket.source,
+            prev_prompts=prev_prompts,
+            new_prompts=auth_prompts,
+            effective_account_id=effective_account_id,
         )
 
-    if historical_prompt_rows:
-        conn.executemany(
-            """
-            INSERT INTO prompts_daily (device_id, date, source, user_prompts)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(device_id, date, source) DO UPDATE SET
-                user_prompts = MAX(prompts_daily.user_prompts, excluded.user_prompts)
-            """,
-            historical_prompt_rows,
-        )
-
+    # 7. Audit log.
     conn.execute(
         """
         INSERT INTO ingest_events (
-            event_id, device_id, member_id, trigger, sent_at, received_at, status, token_label
-        ) VALUES (?, ?, ?, ?, ?, ?, 'ok', ?)
+            event_id, device_id, user_id, account_id, trigger, sent_at, received_at, status, token_label
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)
         """,
         (
             payload.event_id,
             device.device_id,
-            member_id,
+            user_id,
+            effective_account_id if effective_account_id > 0 else None,
             payload.trigger,
             payload.sent_at,
             now_iso,
@@ -543,8 +991,9 @@ def ingest_usage_payload(
     return IngestResult(
         event_id=payload.event_id,
         device_id=device.device_id,
-        member_id=member_id,
+        user_id=user_id,
+        account_id=effective_account_id if effective_account_id > 0 else None,
         duplicate=False,
-        hourly_upserted=len(hourly_rows),
-        daily_upserted=len(recent_daily_rows) + len(historical_daily_rows),
+        hourly_upserted=hourly_count,
+        daily_upserted=daily_count,
     )

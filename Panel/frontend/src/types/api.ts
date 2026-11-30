@@ -1,9 +1,13 @@
 export type Role = 'viewer' | 'admin';
-export type RangeKey = 'today' | '7d' | '30d' | 'month' | 'all' | 'custom';
+export type RangeKey = '5h' | 'today' | 'week' | '7d' | '30d' | 'month' | 'all' | 'custom';
 export type SourceFilter = 'all' | 'App' | 'CLI';
 export type CostCurrency = 'USD' | 'CNY';
 export type CostSplitMode = 'total_tokens' | 'weighted_usage';
 export type QuotaLevel = 'ok' | 'warning' | 'exceeded';
+export type AccountRole = 'primary' | 'family_member' | 'standalone' | 'unknown';
+export type PoolPlanType = 'ultra' | 'pro' | 'free' | 'custom';
+export type ViewMode = 'users' | 'pools';
+export type HistoryReattribMode = 'future_only' | 'backfill_unassigned' | 'reassign_all';
 
 export interface AuthMeResponse {
   authenticated: boolean;
@@ -30,13 +34,36 @@ export interface QuotaStatus {
   level: QuotaLevel;
 }
 
+export interface LiveQuotaBucket {
+  bucket_id: string;
+  label: string;
+  window: string;
+  remaining_fraction: number;
+  reset_time: string | null;
+  is_expired: boolean;
+  reset_in_seconds: number | null;
+}
+
+export interface LiveQuotaSnapshot {
+  observed_at: string | null;
+  age_seconds: number | null;
+  observed_from_account_id: number;
+  observed_from_email: string | null;
+  observed_from_device_id: string | null;
+  buckets: LiveQuotaBucket[];
+  mismatch_warning: boolean;
+}
+
 export interface SeriesBucket extends UsageTotals {
   key: string;
   label: string;
   detail_label: string;
   is_current: boolean;
   is_future: boolean;
+  by_user: Record<string, number>;
   by_member: Record<string, number>;
+  by_pool: Record<string, number>;
+  by_account: Record<string, number>;
 }
 
 export interface UsageSeries {
@@ -50,23 +77,105 @@ export interface TopModelSummary {
   total_tokens: number;
 }
 
-export interface MemberOverviewItem {
+export interface UserPoolBadge {
+  pool_id: number | null;
+  pool_name: string;
+  pool_color: string;
+  total_tokens: number;
+  share: number;
+}
+
+export interface UserOverviewItem {
   id: number;
   name: string;
-  custom_name: string | null;
-  email: string | null;
-  has_email: boolean;
   color: string;
+  note: string | null;
   device_count: number;
   online_device_count: number;
+  account_count: number;
   is_online: boolean;
   last_seen_at: string | null;
   share: number;
   cost_share: number;
   estimated_cost: number | null;
+  pools: UserPoolBadge[];
   top_models: TopModelSummary[];
   daily_quota: QuotaStatus | null;
   monthly_quota: QuotaStatus | null;
+  usage: UsageTotals;
+}
+
+export interface UnassignedDevicesSummary {
+  device_count: number;
+  online_device_count: number;
+  is_online: boolean;
+  last_seen_at: string | null;
+  share: number;
+  estimated_cost: number | null;
+  usage: UsageTotals;
+}
+
+export interface PoolAccountItem {
+  id: number;
+  email: string | null;
+  label: string | null;
+  account_name: string | null;
+  display_name: string;
+  role: AccountRole;
+  detected_tier_name: string | null;
+  device_count: number;
+  online_device_count: number;
+  tokens_5h: number;
+  tokens_week: number;
+  share: number;
+  live_quota: LiveQuotaSnapshot | null;
+  usage: UsageTotals;
+}
+
+export interface PoolUserBreakdownItem {
+  user_id: number | null;
+  user_name: string;
+  user_color: string;
+  share: number;
+  estimated_cost: number | null;
+  usage: UsageTotals;
+}
+
+export interface PoolOverviewItem {
+  id: number;
+  name: string;
+  plan_type: PoolPlanType;
+  color: string;
+  note: string | null;
+  primary_account_id: number | null;
+  primary_account_email: string | null;
+  account_count: number;
+  active_account_count: number;
+  device_count: number;
+  online_device_count: number;
+  share: number;
+  monthly_cost: number | null;
+  cost_currency: CostCurrency;
+  cost_split_mode: CostSplitMode;
+  tokens_5h: number;
+  tokens_week: number;
+  tokens_month: number;
+  quota_5h: QuotaStatus | null;
+  quota_weekly: QuotaStatus | null;
+  quota_monthly: QuotaStatus | null;
+  live_quota: LiveQuotaSnapshot | null;
+  accounts: PoolAccountItem[];
+  user_breakdown: PoolUserBreakdownItem[];
+  usage: UsageTotals;
+}
+
+export interface UnassignedPoolSummary {
+  account_count: number;
+  share: number;
+  tokens_5h: number;
+  tokens_week: number;
+  tokens_month: number;
+  accounts: PoolAccountItem[];
   usage: UsageTotals;
 }
 
@@ -83,10 +192,13 @@ export interface SourceBreakdownItem extends UsageTotals {
 
 export interface DeviceItem {
   device_id: string;
-  member_id: number;
+  user_id: number | null;
+  user_name: string;
+  user_color: string;
+  member_id: number | null;
   member_name: string;
   member_color: string;
-  manual_member_override: boolean;
+  custom_label: string | null;
   label: string | null;
   display_name: string;
   hostname: string;
@@ -95,10 +207,21 @@ export interface DeviceItem {
   arch: string;
   client_kind: string;
   client_version: string;
+  member_display_name: string | null;
+  observed_account_id: number | null;
+  observed_account_email: string | null;
+  manual_account_id: number | null;
+  is_manual_account: boolean;
+  effective_account_id: number | null;
   account_email: string | null;
   account_name: string | null;
+  account_role: AccountRole;
   account_source: 'live' | 'cached' | 'none';
   account_observed_at: string | null;
+  pool_id: number | null;
+  pool_name: string | null;
+  pool_color: string | null;
+  pool_plan_type: PoolPlanType | null;
   last_sent_at: string;
   last_received_at: string;
   last_trigger: string;
@@ -123,8 +246,10 @@ export interface OverviewResponse {
   group: {
     name: string;
     monthly_plan_cost: number | null;
+    global_monthly_plan_cost: number | null;
     cost_currency: CostCurrency;
     cost_split_mode: CostSplitMode;
+    cost_source: 'pools' | 'mixed_currency' | 'global' | 'none';
     daily_member_token_limit: number | null;
     monthly_member_token_limit: number | null;
     group_monthly_token_limit: number | null;
@@ -132,30 +257,37 @@ export interface OverviewResponse {
     online_threshold_minutes: number;
   };
   fleet: {
+    user_count: number;
+    active_user_count: number;
     member_count: number;
     active_member_count: number;
+    pool_count: number;
+    account_count: number;
     device_count: number;
     online_device_count: number;
+    unassigned_device_count: number;
+    unassigned_account_count: number;
   };
   overall: UsageTotals;
   series: UsageSeries;
-  members: MemberOverviewItem[];
+  users: UserOverviewItem[];
+  members: UserOverviewItem[];
+  unassigned_devices: UnassignedDevicesSummary | null;
+  pools: PoolOverviewItem[];
+  unassigned_pool: UnassignedPoolSummary | null;
   models: ModelBreakdownItem[];
   sources: SourceBreakdownItem[];
   devices: DeviceItem[];
 }
 
-export interface MemberDetailResponse {
-  member: {
+export interface UserDetailResponse {
+  user: {
     id: number;
     name: string;
-    custom_name: string | null;
-    display_name: string | null;
-    account_name: string | null;
-    email: string | null;
-    has_email: boolean;
     color: string;
+    note: string | null;
     is_hidden: boolean;
+    account_count: number;
     daily_token_limit: number | null;
     monthly_token_limit: number | null;
     daily_quota: QuotaStatus | null;
@@ -170,6 +302,64 @@ export interface MemberDetailResponse {
   source: SourceFilter;
   overall: UsageTotals;
   series: UsageSeries;
+  pools: {
+    pool_id: number | null;
+    pool_name: string;
+    pool_color: string;
+    plan_type: PoolPlanType | null;
+    share: number;
+    usage: UsageTotals;
+  }[];
+  accounts: {
+    account_id: number;
+    email: string | null;
+    display_name: string;
+    role: AccountRole;
+    pool_id: number | null;
+    pool_name: string | null;
+    share: number;
+    usage: UsageTotals;
+  }[];
+  devices: DeviceItem[];
+  models: ModelBreakdownItem[];
+  sources: SourceBreakdownItem[];
+}
+
+export interface PoolDetailResponse {
+  pool: {
+    id: number;
+    name: string;
+    plan_type: PoolPlanType;
+    color: string;
+    note: string | null;
+    is_hidden: boolean;
+    primary_account_id: number | null;
+    primary_account_email: string | null;
+    monthly_cost: number | null;
+    cost_currency: CostCurrency;
+    cost_split_mode: CostSplitMode;
+    window_5h_token_limit: number | null;
+    weekly_token_limit: number | null;
+    monthly_token_limit: number | null;
+    tokens_5h: number;
+    tokens_week: number;
+    tokens_month: number;
+    quota_5h: QuotaStatus | null;
+    quota_weekly: QuotaStatus | null;
+    quota_monthly: QuotaStatus | null;
+    live_quota: LiveQuotaSnapshot | null;
+  };
+  range: {
+    key: RangeKey;
+    from: string;
+    to: string;
+    chart_unit: 'hour' | 'day' | 'week';
+  };
+  source: SourceFilter;
+  overall: UsageTotals;
+  series: UsageSeries;
+  accounts: PoolAccountItem[];
+  user_breakdown: PoolUserBreakdownItem[];
   devices: DeviceItem[];
   models: ModelBreakdownItem[];
   sources: SourceBreakdownItem[];
@@ -203,30 +393,66 @@ export interface AdminSettings {
   updated_at: string;
 }
 
-export interface AdminMemberItem {
+export interface AdminUserItem {
   id: number;
   name: string;
-  custom_name: string | null;
-  display_name: string | null;
-  account_name: string | null;
-  email: string | null;
-  fallback_key: string | null;
   color: string;
   daily_token_limit: number | null;
   monthly_token_limit: number | null;
   is_hidden: boolean;
+  note: string | null;
   device_count: number;
   online_device_count: number;
   created_at: string;
   updated_at: string;
 }
 
+export interface AdminPoolItem {
+  id: number;
+  name: string;
+  plan_type: PoolPlanType;
+  primary_account_id: number | null;
+  primary_account_email: string | null;
+  color: string;
+  monthly_cost: number | null;
+  cost_currency: CostCurrency;
+  cost_split_mode: CostSplitMode;
+  window_5h_token_limit: number | null;
+  weekly_token_limit: number | null;
+  monthly_token_limit: number | null;
+  is_hidden: boolean;
+  note: string | null;
+  account_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAccountItem {
+  id: number;
+  email: string;
+  account_name: string | null;
+  label: string | null;
+  display_name: string;
+  role: AccountRole;
+  pool_id: number | null;
+  pool_name: string | null;
+  pool_color: string | null;
+  default_user_id: number | null;
+  default_user_name: string | null;
+  detected_tier_id: string | null;
+  detected_tier_name: string | null;
+  live_quota: LiveQuotaSnapshot | null;
+  device_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
 export interface AdminDeviceItem {
   device_id: string;
-  member_id: number;
-  member_name: string;
-  member_color: string;
-  manual_member_override: boolean;
+  user_id: number | null;
+  user_name: string | null;
+  user_color: string | null;
+  custom_label: string | null;
   label: string | null;
   display_name: string;
   hostname: string;
@@ -235,8 +461,17 @@ export interface AdminDeviceItem {
   arch: string;
   client_kind: string;
   client_version: string;
+  member_display_name: string | null;
+  observed_account_id: number | null;
+  observed_account_email: string | null;
+  manual_account_id: number | null;
+  effective_account_id: number | null;
   account_email: string | null;
+  account_role: AccountRole;
   account_source: string;
+  pool_id: number | null;
+  pool_name: string | null;
+  unassigned_account_tokens: number;
   last_received_at: string;
   last_trigger: string;
   is_online: boolean;
@@ -246,8 +481,8 @@ export interface PushTokenItem {
   id: number;
   name: string;
   token_prefix: string;
-  bound_member_id: number | null;
-  bound_member_name: string | null;
+  bound_user_id: number | null;
+  bound_user_name: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
   created_at: string;
@@ -262,12 +497,16 @@ export interface AdminTokensResponse {
 export interface IngestEventItem {
   event_id: string;
   device_id: string;
-  member_id: number | null;
+  user_id: number | null;
+  account_id: number | null;
   trigger: string;
   sent_at: string;
   received_at: string;
   status: string;
   token_label: string;
   device_name: string;
-  member_name: string | null;
+  user_name: string | null;
+  account_email: string | null;
 }
+
+export type AdminTab = 'devices' | 'pools' | 'accounts' | 'users' | 'settings';

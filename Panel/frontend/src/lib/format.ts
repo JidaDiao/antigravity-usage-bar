@@ -166,3 +166,59 @@ export function memberInitial(name: string): string {
   if (!trimmed) return '?';
   return Array.from(trimmed)[0].toUpperCase();
 }
+
+export function formatCountdown(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '';
+  if (seconds <= 0) return '已重置';
+  const totalMins = Math.ceil(seconds / 60);
+  if (totalMins < 60) return `${totalMins}m 后重置`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 24) return mins > 0 ? `${hours}h${mins}m 后重置` : `${hours}h 后重置`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}天${remHours}h 后重置` : `${days}天 后重置`;
+}
+
+export function accountRoleLabel(role: string | null | undefined): string {
+  switch (role) {
+    case 'primary':
+      return '主账号';
+    case 'family_member':
+      return '家庭子账号';
+    case 'standalone':
+      return '独立账号';
+    default:
+      return '待标注';
+  }
+}
+
+export function planTypeLabel(planType: string | null | undefined): string {
+  switch (planType) {
+    case 'ultra':
+      return 'Ultra';
+    case 'pro':
+      return 'Pro';
+    case 'free':
+      return 'Free';
+    case 'custom':
+      return '自定义';
+    default:
+      return '订阅池';
+  }
+}
+
+export function quotaWindowLabel(window: string | null | undefined): string {
+  switch (window) {
+    case '5h':
+      return '5h';
+    case 'weekly':
+      return '周';
+    case 'daily':
+      return '日';
+    case 'model':
+      return '模型';
+    default:
+      return window || '窗口';
+  }
+}

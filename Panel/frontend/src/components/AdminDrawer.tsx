@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   Activity,
+  AtSign,
   Check,
   Copy,
   Eye,
   EyeOff,
   GitMerge,
-  KeyRound,
+  Layers,
   Lock,
   Plus,
   RefreshCw,
@@ -18,21 +19,32 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type {
+  AccountRole,
+  AdminAccountItem,
   AdminDeviceItem,
-  AdminMemberItem,
+  AdminPoolItem,
   AdminSettings,
+  AdminTab,
   AdminTokensResponse,
+  AdminUserItem,
   CostCurrency,
   CostSplitMode,
+  HistoryReattribMode,
   IngestEventItem,
+  PoolPlanType,
   Role,
 } from '../types/api';
-import { MEMBER_COLOR_TOKENS, memberColorVar, relativeTime } from '../lib/format';
-
-type AdminTab = 'settings' | 'members' | 'devices' | 'tokens';
+import {
+  MEMBER_COLOR_TOKENS,
+  formatTokens,
+  memberColorVar,
+  planTypeLabel,
+  relativeTime,
+} from '../lib/format';
 
 interface AdminDrawerProps {
   open: boolean;
+  initialTab?: AdminTab;
   role: Role;
   onClose: () => void;
   onElevated: () => void;
@@ -41,23 +53,68 @@ interface AdminDrawerProps {
 
 export function AdminDrawer({
   open,
+  initialTab = 'devices',
   role,
   onClose,
   onElevated,
   onDataChanged,
 }: AdminDrawerProps) {
-  const [tab, setTab] = useState<AdminTab>('settings');
+  const [tab, setTab] = useState<AdminTab>(initialTab);
   const [adminPassword, setAdminPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
   const [settings, setSettings] = useState<AdminSettings | null>(null);
-  const [members, setMembers] = useState<AdminMemberItem[]>([]);
+  const [users, setUsers] = useState<AdminUserItem[]>([]);
+  const [pools, setPools] = useState<AdminPoolItem[]>([]);
+  const [accounts, setAccounts] = useState<AdminAccountItem[]>([]);
   const [devices, setDevices] = useState<AdminDeviceItem[]>([]);
   const [tokensData, setTokensData] = useState<AdminTokensResponse | null>(null);
   const [events, setEvents] = useState<IngestEventItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Device filter & history mode
+  const [onlyUnassignedDevices, setOnlyUnassignedDevices] = useState(false);
+  const [deviceHistoryModes, setDeviceHistoryModes] = useState<Record<string, HistoryReattribMode>>({});
+
+  // Create User form
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserColor, setNewUserColor] = useState('indigo');
+  const [editingUserId, setEditingUserId] = useState<number | null>(null);
+  const [editUserName, setEditUserName] = useState('');
+  const [editUserColor, setEditUserColor] = useState('indigo');
+  const [editUserDaily, setEditUserDaily] = useState('');
+  const [editUserMonthly, setEditUserMonthly] = useState('');
+  const [mergeSourceId, setMergeSourceId] = useState('');
+  const [mergeTargetId, setMergeTargetId] = useState('');
+
+  // Create & Edit Pool form
+  const [newPoolName, setNewPoolName] = useState('');
+  const [newPoolPlan, setNewPoolPlan] = useState<PoolPlanType>('ultra');
+  const [newPoolPrimaryAcc, setNewPoolPrimaryAcc] = useState('');
+  const [newPoolCost, setNewPoolCost] = useState('');
+  const [newPoolCurrency, setNewPoolCurrency] = useState<CostCurrency>('USD');
+  const [newPool5hLimit, setNewPool5hLimit] = useState('');
+  const [newPoolWeekLimit, setNewPoolWeekLimit] = useState('');
+  const [editingPoolId, setEditingPoolId] = useState<number | null>(null);
+  const [editPoolName, setEditPoolName] = useState('');
+  const [editPoolPlan, setEditPoolPlan] = useState<PoolPlanType>('ultra');
+  const [editPoolColor, setEditPoolColor] = useState('indigo');
+  const [editPoolPrimaryAcc, setEditPoolPrimaryAcc] = useState('');
+  const [editPoolCost, setEditPoolCost] = useState('');
+  const [editPoolCurrency, setEditPoolCurrency] = useState<CostCurrency>('USD');
+  const [editPoolSplit, setEditPoolSplit] = useState<CostSplitMode>('total_tokens');
+  const [editPool5hLimit, setEditPool5hLimit] = useState('');
+  const [editPoolWeekLimit, setEditPoolWeekLimit] = useState('');
+  const [editPoolMonthLimit, setEditPoolMonthLimit] = useState('');
+
+  // Create Account form
+  const [newAccEmail, setNewAccEmail] = useState('');
+  const [newAccLabel, setNewAccLabel] = useState('');
+  const [newAccRole, setNewAccRole] = useState<AccountRole>('family_member');
+  const [newAccPoolId, setNewAccPoolId] = useState('');
+  const [onlyUnassignedAccounts, setOnlyUnassignedAccounts] = useState(false);
 
   // Settings form drafts
   const [groupName, setGroupName] = useState('');
@@ -72,18 +129,9 @@ export function AdminDrawer({
   const [newViewerPw, setNewViewerPw] = useState('');
   const [newAdminPw, setNewAdminPw] = useState('');
 
-  // Member edit & merge drafts
-  const [editingMemberId, setEditingMemberId] = useState<number | null>(null);
-  const [editCustomName, setEditCustomName] = useState('');
-  const [editColor, setEditColor] = useState('indigo');
-  const [editDailyLimit, setEditDailyLimit] = useState('');
-  const [editMonthlyLimit, setEditMonthlyLimit] = useState('');
-  const [mergeSourceId, setMergeSourceId] = useState<string>('');
-  const [mergeTargetId, setMergeTargetId] = useState<string>('');
-
-  // Token creation drafts
+  // Token drafts
   const [newTokenName, setNewTokenName] = useState('');
-  const [newTokenMemberId, setNewTokenMemberId] = useState<string>('');
+  const [newTokenUserId, setNewTokenUserId] = useState('');
   const [freshToken, setFreshToken] = useState<{
     name: string;
     token: string;
@@ -92,6 +140,44 @@ export function AdminDrawer({
   } | null>(null);
   const [revealGroupTok, setRevealGroupTok] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    } else {
+      // Clear sensitive plaintext secrets and transient UI states when the drawer closes.
+      setFreshToken(null);
+      setRevealGroupTok(false);
+      setEditingUserId(null);
+      setEditingPoolId(null);
+      setAdminPassword('');
+      setAuthError(null);
+      setOnlyUnassignedDevices(false);
+      setOnlyUnassignedAccounts(false);
+    }
+  }, [open, initialTab]);
+
+  const parseOptionalNonNegInt = (raw: string, fieldLabel: string): number | null | 'invalid' => {
+    const trimmed = raw.trim();
+    if (trimmed === '') return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      flash('err', `${fieldLabel}必须是非负整数`);
+      return 'invalid';
+    }
+    return parsed;
+  };
+
+  const parseOptionalNonNegNumber = (raw: string, fieldLabel: string): number | null | 'invalid' => {
+    const trimmed = raw.trim();
+    if (trimmed === '') return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      flash('err', `${fieldLabel}必须是非负数字`);
+      return 'invalid';
+    }
+    return parsed;
+  };
 
   const flash = (kind: 'ok' | 'err', text: string) => {
     setNotice({ kind, text });
@@ -113,9 +199,11 @@ export function AdminDrawer({
   const loadAllAdminData = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, m, d, t, e] = await Promise.all([
+      const [s, u, p, a, d, t, e] = await Promise.all([
         api.getAdminSettings(),
-        api.getAdminMembers(),
+        api.getAdminUsers(),
+        api.getAdminPools(),
+        api.getAdminAccounts(),
         api.getAdminDevices(),
         api.getAdminTokens(),
         api.getAdminEvents(40),
@@ -130,7 +218,9 @@ export function AdminDrawer({
       setGroupMonthlyLimit(s.group_monthly_token_limit !== null ? String(s.group_monthly_token_limit) : '');
       setOnlineMinutes(String(s.online_threshold_minutes));
       setExposeGroupToken(s.expose_group_token_to_viewers);
-      setMembers(m.members);
+      setUsers(u.users);
+      setPools(p.pools);
+      setAccounts(a.accounts);
       setDevices(d.devices);
       setTokensData(t);
       setEvents(e.events);
@@ -156,6 +246,22 @@ export function AdminDrawer({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const isUnassignedAccount = (a: AdminAccountItem) => a.pool_id === null && a.role !== 'standalone';
+  const unassignedDeviceCount = devices.filter((d) => d.user_id === null).length;
+  const unassignedAccountCount = accounts.filter(isUnassignedAccount).length;
+
+  useEffect(() => {
+    if (onlyUnassignedDevices && unassignedDeviceCount === 0) {
+      setOnlyUnassignedDevices(false);
+    }
+  }, [onlyUnassignedDevices, unassignedDeviceCount]);
+
+  useEffect(() => {
+    if (onlyUnassignedAccounts && unassignedAccountCount === 0) {
+      setOnlyUnassignedAccounts(false);
+    }
+  }, [onlyUnassignedAccounts, unassignedAccountCount]);
+
   if (!open) return null;
 
   const handleElevate = async (e: FormEvent) => {
@@ -174,6 +280,388 @@ export function AdminDrawer({
     }
   };
 
+  // --- Device handlers ---
+  const handleUpdateDeviceUser = async (deviceId: string, rawVal: string) => {
+    try {
+      const payload = rawVal === '' ? { clear_user: true } : { user_id: Number(rawVal) };
+      await api.updateAdminDevice(deviceId, payload);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', rawVal === '' ? '已解除设备使用人绑定' : '已更新设备归属使用人');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新设备归属失败');
+    }
+  };
+
+  const handleUpdateDeviceAccount = async (dev: AdminDeviceItem, rawVal: string) => {
+    const mode: HistoryReattribMode = deviceHistoryModes[dev.device_id] ?? 'future_only';
+    if (mode === 'reassign_all') {
+      if (rawVal === '' && !dev.observed_account_id) {
+        flash('err', '该设备尚无自动观测账号，无法执行全量历史重归');
+        return;
+      }
+      if (
+        !window.confirm(
+          `确认将设备「${dev.display_name}」的全部历史用量统一重归到新选定账号？此操作将覆盖该设备此前的多账号分账记录。`
+        )
+      ) {
+        return;
+      }
+    }
+    try {
+      const payload =
+        rawVal === ''
+          ? { clear_manual_account: true, history_mode: mode }
+          : { manual_account_id: Number(rawVal), history_mode: mode };
+      const res = await api.updateAdminDevice(dev.device_id, payload);
+      await loadAllAdminData();
+      onDataChanged();
+      flash(
+        'ok',
+        res.reattributed_rows > 0
+          ? `已更新设备账号归属，并同步处理了 ${res.reattributed_rows} 条历史分账`
+          : '已更新设备账号归属'
+      );
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新设备账号失败');
+    }
+  };
+
+  const handleApplyDeviceHistoryMode = async (dev: AdminDeviceItem) => {
+    const mode: HistoryReattribMode = deviceHistoryModes[dev.device_id] ?? 'future_only';
+    if (mode === 'future_only') return;
+    if (!dev.effective_account_id) {
+      flash('err', '请先为该设备观测或指定一个账号');
+      return;
+    }
+    if (
+      mode === 'reassign_all' &&
+      !window.confirm(
+        `确认将设备「${dev.display_name}」的全部历史用量统一重归到当前生效账号（${dev.account_email ?? ''}）？此操作不可撤销。`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await api.updateAdminDevice(dev.device_id, {
+        history_mode: mode,
+        apply_history_mode: true,
+      });
+      await loadAllAdminData();
+      onDataChanged();
+      flash(
+        'ok',
+        mode === 'reassign_all'
+          ? `已将该设备 ${res.reattributed_rows} 条全部历史重归到当前账号`
+          : `已将该设备 ${res.reattributed_rows} 条未识别历史补归到当前账号`
+      );
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '执行历史重归失败');
+    }
+  };
+
+  const handleBackfillDeviceUnassigned = async (dev: AdminDeviceItem) => {
+    if (!dev.effective_account_id) {
+      flash('err', '请先为该设备观测或指定一个账号');
+      return;
+    }
+    try {
+      const res = await api.updateAdminDevice(dev.device_id, {
+        history_mode: 'backfill_unassigned',
+        apply_history_mode: true,
+      });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已将该设备 ${res.reattributed_rows} 条未识别历史补归到当前账号`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '补归失败');
+    }
+  };
+
+  const handleDeleteDevice = async (dev: AdminDeviceItem) => {
+    if (!window.confirm(`确认删除设备「${dev.display_name}」及其历史用量数据？此操作不可撤销。`)) {
+      return;
+    }
+    try {
+      await api.deleteAdminDevice(dev.device_id);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已删除设备 ${dev.display_name}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '删除设备失败');
+    }
+  };
+
+  // --- Pool handlers ---
+  const handleCreatePool = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newPoolName.trim()) return;
+    const payload: Record<string, unknown> = {
+      name: newPoolName.trim(),
+      plan_type: newPoolPlan,
+      cost_currency: newPoolCurrency,
+    };
+    if (newPoolPrimaryAcc) payload.primary_account_id = Number(newPoolPrimaryAcc);
+    const parsedCost = parseOptionalNonNegNumber(newPoolCost, '本池月费');
+    if (parsedCost === 'invalid') return;
+    if (parsedCost !== null) payload.monthly_cost = parsedCost;
+    const parsed5h = parseOptionalNonNegInt(newPool5hLimit, '5h 警戒线');
+    if (parsed5h === 'invalid') return;
+    if (parsed5h !== null) payload.window_5h_token_limit = parsed5h;
+    const parsedWeek = parseOptionalNonNegInt(newPoolWeekLimit, '周警戒线');
+    if (parsedWeek === 'invalid') return;
+    if (parsedWeek !== null) payload.weekly_token_limit = parsedWeek;
+
+    try {
+      await api.createAdminPool(payload);
+      setNewPoolName('');
+      setNewPoolPrimaryAcc('');
+      setNewPoolCost('');
+      setNewPool5hLimit('');
+      setNewPoolWeekLimit('');
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '已创建主账号订阅池');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '创建订阅池失败');
+    }
+  };
+
+  const startEditPool = (p: AdminPoolItem) => {
+    setEditingPoolId(p.id);
+    setEditPoolName(p.name);
+    setEditPoolPlan(p.plan_type);
+    setEditPoolColor(p.color);
+    setEditPoolPrimaryAcc(p.primary_account_id !== null ? String(p.primary_account_id) : '');
+    setEditPoolCost(p.monthly_cost !== null ? String(p.monthly_cost) : '');
+    setEditPoolCurrency(p.cost_currency);
+    setEditPoolSplit(p.cost_split_mode);
+    setEditPool5hLimit(p.window_5h_token_limit !== null ? String(p.window_5h_token_limit) : '');
+    setEditPoolWeekLimit(p.weekly_token_limit !== null ? String(p.weekly_token_limit) : '');
+    setEditPoolMonthLimit(p.monthly_token_limit !== null ? String(p.monthly_token_limit) : '');
+  };
+
+  const handleSavePool = async (poolId: number) => {
+    if (!editPoolName.trim()) {
+      flash('err', '订阅池名称不能为空');
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      name: editPoolName.trim(),
+      plan_type: editPoolPlan,
+      color: editPoolColor,
+      cost_currency: editPoolCurrency,
+      cost_split_mode: editPoolSplit,
+    };
+    if (editPoolPrimaryAcc === '') payload.clear_primary_account = true;
+    else payload.primary_account_id = Number(editPoolPrimaryAcc);
+
+    const parsedCost = parseOptionalNonNegNumber(editPoolCost, '月费');
+    if (parsedCost === 'invalid') return;
+    if (parsedCost === null) payload.clear_monthly_cost = true;
+    else payload.monthly_cost = parsedCost;
+
+    const parsed5h = parseOptionalNonNegInt(editPool5hLimit, '5h 警戒线');
+    if (parsed5h === 'invalid') return;
+    if (parsed5h === null) payload.clear_window_5h_token_limit = true;
+    else payload.window_5h_token_limit = parsed5h;
+
+    const parsedWeek = parseOptionalNonNegInt(editPoolWeekLimit, '周警戒线');
+    if (parsedWeek === 'invalid') return;
+    if (parsedWeek === null) payload.clear_weekly_token_limit = true;
+    else payload.weekly_token_limit = parsedWeek;
+
+    const parsedMonth = parseOptionalNonNegInt(editPoolMonthLimit, '月警戒线');
+    if (parsedMonth === 'invalid') return;
+    if (parsedMonth === null) payload.clear_monthly_token_limit = true;
+    else payload.monthly_token_limit = parsedMonth;
+
+    try {
+      await api.updateAdminPool(poolId, payload);
+      setEditingPoolId(null);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '订阅池配置已更新');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新订阅池失败');
+    }
+  };
+
+  const toggleHidePool = async (p: AdminPoolItem) => {
+    try {
+      await api.updateAdminPool(p.id, { is_hidden: !p.is_hidden });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', p.is_hidden ? `已恢复显示订阅池 ${p.name}` : `已隐藏订阅池 ${p.name}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '操作失败');
+    }
+  };
+
+  const handleDeletePool = async (p: AdminPoolItem) => {
+    if (!window.confirm(`确认删除主账号池「${p.name}」？池内账号将恢复为「待归池」，历史 Token 数据不会丢失。`)) {
+      return;
+    }
+    try {
+      await api.deleteAdminPool(p.id);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已删除订阅池 ${p.name}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '删除订阅池失败');
+    }
+  };
+
+  // --- Account handlers ---
+  const handleCreateAccount = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newAccEmail.trim()) return;
+    const payload: Record<string, unknown> = {
+      email: newAccEmail.trim(),
+      role: newAccRole,
+    };
+    if (newAccLabel.trim()) payload.label = newAccLabel.trim();
+    if (newAccPoolId) payload.pool_id = Number(newAccPoolId);
+    try {
+      await api.createAdminAccount(payload);
+      setNewAccEmail('');
+      setNewAccLabel('');
+      setNewAccPoolId('');
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '已预录 Google 账号');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '新增账号失败');
+    }
+  };
+
+  const handleQuickUpdateAccount = async (
+    accountId: number,
+    patch: Record<string, unknown>,
+    okMsg: string
+  ) => {
+    try {
+      await api.updateAdminAccount(accountId, patch);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', okMsg);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新账号失败');
+    }
+  };
+
+  const handleDeleteAccount = async (acc: AdminAccountItem) => {
+    if (!window.confirm(`确认删除账号「${acc.email}」？其历史分账将归入「未观测账号」以保持总量守恒。`)) {
+      return;
+    }
+    try {
+      await api.deleteAdminAccount(acc.id);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已删除账号 ${acc.email}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '删除账号失败');
+    }
+  };
+
+  // --- User handlers ---
+  const handleCreateUser = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newUserName.trim()) return;
+    try {
+      await api.createAdminUser({ name: newUserName.trim(), color: newUserColor });
+      setNewUserName('');
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '已新建使用人');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '新建使用人失败');
+    }
+  };
+
+  const startEditUser = (u: AdminUserItem) => {
+    setEditingUserId(u.id);
+    setEditUserName(u.name);
+    setEditUserColor(u.color);
+    setEditUserDaily(u.daily_token_limit !== null ? String(u.daily_token_limit) : '');
+    setEditUserMonthly(u.monthly_token_limit !== null ? String(u.monthly_token_limit) : '');
+  };
+
+  const saveEditUser = async (userId: number) => {
+    if (!editUserName.trim()) {
+      flash('err', '使用人姓名不能为空');
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      name: editUserName.trim(),
+      color: editUserColor,
+    };
+    const parsedDaily = parseOptionalNonNegInt(editUserDaily, '个人日警戒');
+    if (parsedDaily === 'invalid') return;
+    if (parsedDaily === null) payload.clear_daily_token_limit = true;
+    else payload.daily_token_limit = parsedDaily;
+
+    const parsedMonthly = parseOptionalNonNegInt(editUserMonthly, '个人月警戒');
+    if (parsedMonthly === 'invalid') return;
+    if (parsedMonthly === null) payload.clear_monthly_token_limit = true;
+    else payload.monthly_token_limit = parsedMonthly;
+
+    try {
+      await api.updateAdminUser(userId, payload);
+      setEditingUserId(null);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '使用人信息已更新');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新使用人失败');
+    }
+  };
+
+  const toggleHideUser = async (u: AdminUserItem) => {
+    try {
+      await api.updateAdminUser(u.id, { is_hidden: !u.is_hidden });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', u.is_hidden ? `已恢复显示 ${u.name}` : `已隐藏 ${u.name}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '操作失败');
+    }
+  };
+
+  const handleDeleteUser = async (u: AdminUserItem) => {
+    if (!window.confirm(`确认删除使用人「${u.name}」？名下设备将变为「待分配」状态，用量数据不会丢失。`)) {
+      return;
+    }
+    try {
+      await api.deleteAdminUser(u.id);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已删除使用人 ${u.name}`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '删除失败');
+    }
+  };
+
+  const handleMergeUsers = async () => {
+    const src = Number(mergeSourceId);
+    const dst = Number(mergeTargetId);
+    if (!src || !dst || src === dst) {
+      flash('err', '请选择两个不同的使用人进行合并');
+      return;
+    }
+    try {
+      await api.mergeAdminUsers(src, dst);
+      setMergeSourceId('');
+      setMergeTargetId('');
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '已完成使用人合并，名下设备已全部迁移');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '合并失败');
+    }
+  };
+
+  // --- Settings & Token handlers ---
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
     const payload: Record<string, unknown> = {
@@ -184,34 +672,25 @@ export function AdminDrawer({
       expose_group_token_to_viewers: exposeGroupToken,
     };
 
-    if (monthlyCost.trim() === '') {
-      payload.clear_monthly_plan_cost = true;
-    } else {
-      const parsed = Number(monthlyCost);
-      if (Number.isNaN(parsed) || parsed < 0) {
-        flash('err', '套餐月费必须是大于等于 0 的数字');
-        return;
-      }
-      payload.monthly_plan_cost = parsed;
-    }
+    const parsedMonthlyCost = parseOptionalNonNegNumber(monthlyCost, '套餐月费');
+    if (parsedMonthlyCost === 'invalid') return;
+    if (parsedMonthlyCost === null) payload.clear_monthly_plan_cost = true;
+    else payload.monthly_plan_cost = parsedMonthlyCost;
 
-    const applyIntField = (raw: string, key: string, clearKey: string) => {
-      if (raw.trim() === '') {
-        payload[clearKey] = true;
-        return true;
-      }
-      const parsed = Number(raw);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        flash('err', '警戒阈值必须是非负整数（单位：Token）');
-        return false;
-      }
-      payload[key] = parsed;
-      return true;
-    };
+    const parsedDailyLimit = parseOptionalNonNegInt(dailyLimit, '单人日警戒');
+    if (parsedDailyLimit === 'invalid') return;
+    if (parsedDailyLimit === null) payload.clear_daily_member_token_limit = true;
+    else payload.daily_member_token_limit = parsedDailyLimit;
 
-    if (!applyIntField(dailyLimit, 'daily_member_token_limit', 'clear_daily_member_token_limit')) return;
-    if (!applyIntField(monthlyLimit, 'monthly_member_token_limit', 'clear_monthly_member_token_limit')) return;
-    if (!applyIntField(groupMonthlyLimit, 'group_monthly_token_limit', 'clear_group_monthly_token_limit')) return;
+    const parsedMonthlyLimit = parseOptionalNonNegInt(monthlyLimit, '单人月警戒');
+    if (parsedMonthlyLimit === 'invalid') return;
+    if (parsedMonthlyLimit === null) payload.clear_monthly_member_token_limit = true;
+    else payload.monthly_member_token_limit = parsedMonthlyLimit;
+
+    const parsedGroupMonthlyLimit = parseOptionalNonNegInt(groupMonthlyLimit, '全组月警戒');
+    if (parsedGroupMonthlyLimit === 'invalid') return;
+    if (parsedGroupMonthlyLimit === null) payload.clear_group_monthly_token_limit = true;
+    else payload.group_monthly_token_limit = parsedGroupMonthlyLimit;
 
     if (newViewerPw.trim()) {
       if (newViewerPw.trim().length < 4) {
@@ -233,112 +712,10 @@ export function AdminDrawer({
       setSettings(updated);
       setNewViewerPw('');
       setNewAdminPw('');
-      flash('ok', '拼车设置已保存');
+      flash('ok', '全局设置已保存');
       onDataChanged();
     } catch (err) {
       flash('err', err instanceof ApiError ? err.message : '保存失败');
-    }
-  };
-
-  const startEditMember = (m: AdminMemberItem) => {
-    setEditingMemberId(m.id);
-    setEditCustomName(m.custom_name ?? '');
-    setEditColor(m.color);
-    setEditDailyLimit(m.daily_token_limit !== null ? String(m.daily_token_limit) : '');
-    setEditMonthlyLimit(m.monthly_token_limit !== null ? String(m.monthly_token_limit) : '');
-  };
-
-  const saveEditMember = async (memberId: number) => {
-    const payload: Record<string, unknown> = { color: editColor };
-    if (editCustomName.trim() === '') {
-      payload.clear_custom_name = true;
-    } else {
-      payload.custom_name = editCustomName.trim();
-    }
-    if (editDailyLimit.trim() === '') {
-      payload.clear_daily_token_limit = true;
-    } else {
-      const parsed = Number(editDailyLimit);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        flash('err', '单人日配额必须为非负整数');
-        return;
-      }
-      payload.daily_token_limit = parsed;
-    }
-    if (editMonthlyLimit.trim() === '') {
-      payload.clear_monthly_token_limit = true;
-    } else {
-      const parsed = Number(editMonthlyLimit);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        flash('err', '单人月配额必须为非负整数');
-        return;
-      }
-      payload.monthly_token_limit = parsed;
-    }
-
-    try {
-      await api.updateAdminMember(memberId, payload);
-      setEditingMemberId(null);
-      await loadAllAdminData();
-      onDataChanged();
-      flash('ok', '成员信息已更新');
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : '更新成员失败');
-    }
-  };
-
-  const toggleHideMember = async (m: AdminMemberItem) => {
-    try {
-      await api.updateAdminMember(m.id, { is_hidden: !m.is_hidden });
-      await loadAllAdminData();
-      onDataChanged();
-      flash('ok', m.is_hidden ? `已恢复显示 ${m.name}` : `已隐藏 ${m.name}`);
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : '操作失败');
-    }
-  };
-
-  const handleMergeMembers = async () => {
-    const src = Number(mergeSourceId);
-    const dst = Number(mergeTargetId);
-    if (!src || !dst || src === dst) {
-      flash('err', '请选择两个不同的成员进行合并');
-      return;
-    }
-    try {
-      await api.mergeAdminMembers(src, dst);
-      setMergeSourceId('');
-      setMergeTargetId('');
-      await loadAllAdminData();
-      onDataChanged();
-      flash('ok', '已完成成员合并，历史用量已自动归入目标成员');
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : '合并失败');
-    }
-  };
-
-  const handleRebindDevice = async (deviceId: string, nextMemberId: number) => {
-    try {
-      await api.rebindAdminDevice(deviceId, nextMemberId);
-      await loadAllAdminData();
-      onDataChanged();
-      flash('ok', '已更新设备归属成员');
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : '改绑设备失败');
-    }
-  };
-
-  const handleDeleteDevice = async (dev: AdminDeviceItem) => {
-    if (!window.confirm(`确认删除设备「${dev.display_name}」及其历史用量数据？此操作不可撤销。`)) {
-      return;
-    }
-    try {
-      await api.deleteAdminDevice(dev.device_id);
-      await loadAllAdminData();
-      onDataChanged();
-      flash('ok', `已删除设备 ${dev.display_name}`);
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : '删除设备失败');
     }
   };
 
@@ -361,7 +738,7 @@ export function AdminDrawer({
     try {
       const created = await api.createAdminToken(
         newTokenName.trim(),
-        newTokenMemberId ? Number(newTokenMemberId) : null
+        newTokenUserId ? Number(newTokenUserId) : null
       );
       setFreshToken({
         name: created.name,
@@ -370,7 +747,7 @@ export function AdminDrawer({
         linux_import_command: created.linux_import_command,
       });
       setNewTokenName('');
-      setNewTokenMemberId('');
+      setNewTokenUserId('');
       await loadAllAdminData();
       flash('ok', '专属 Token 已创建，请立即复制保存');
     } catch (err) {
@@ -389,6 +766,9 @@ export function AdminDrawer({
     }
   };
 
+  const filteredDevices = onlyUnassignedDevices ? devices.filter((d) => d.user_id === null) : devices;
+  const filteredAccounts = onlyUnassignedAccounts ? accounts.filter(isUnassignedAccount) : accounts;
+
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div
@@ -397,7 +777,7 @@ export function AdminDrawer({
         aria-hidden="true"
       />
       <aside
-        className="relative z-10 w-full max-w-[640px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
+        className="relative z-10 w-full max-w-[680px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
         style={{ boxShadow: 'var(--shadow-drawer)' }}
       >
         {/* Header */}
@@ -409,7 +789,7 @@ export function AdminDrawer({
             <div>
               <h3 className="text-[15px] font-semibold">车主管理控制台</h3>
               <p className="text-[11.5px] text-[var(--muted)]">
-                管理拼车月费分摊、警戒线、成员合并、退役设备与推送密钥
+                管理设备认领、主账号订阅池、Google 账号主/子归属、使用人与推送密钥
               </p>
             </div>
           </div>
@@ -433,7 +813,7 @@ export function AdminDrawer({
                   输入车主管理员密码
                 </h4>
                 <p className="text-[12px] text-[var(--muted)]">
-                  当前为普通成员查看权限。验证管理员密码后可查看完整邮箱并修改拼车配置。
+                  当前为普通查看权限。验证管理员密码后可查看完整邮箱并配置设备、账号、主账号池与使用人。
                 </p>
               </div>
               <input
@@ -460,14 +840,40 @@ export function AdminDrawer({
           </div>
         ) : (
           <>
-            {/* Admin Tabs */}
+            {/* 5 Decoupled Tabs */}
             <div className="px-5 pt-3 pb-2 border-b border-[var(--separator)] flex flex-wrap items-center gap-1.5 shrink-0">
               {(
                 [
-                  { id: 'settings', label: '拼车设置', icon: Settings2 },
-                  { id: 'members', label: `成员 (${members.length})`, icon: Users },
-                  { id: 'devices', label: `设备 (${devices.length})`, icon: Activity },
-                  { id: 'tokens', label: '密钥与日志', icon: KeyRound },
+                  {
+                    id: 'devices',
+                    label: `设备 (${devices.length})`,
+                    badge: unassignedDeviceCount,
+                    icon: Activity,
+                  },
+                  {
+                    id: 'pools',
+                    label: `主账号池 (${pools.length})`,
+                    badge: 0,
+                    icon: Layers,
+                  },
+                  {
+                    id: 'accounts',
+                    label: `账号 (${accounts.length})`,
+                    badge: unassignedAccountCount,
+                    icon: AtSign,
+                  },
+                  {
+                    id: 'users',
+                    label: `使用人 (${users.length})`,
+                    badge: 0,
+                    icon: Users,
+                  },
+                  {
+                    id: 'settings',
+                    label: '设置与密钥',
+                    badge: 0,
+                    icon: Settings2,
+                  },
                 ] as const
               ).map((t) => {
                 const Icon = t.icon;
@@ -477,7 +883,7 @@ export function AdminDrawer({
                     key={t.id}
                     type="button"
                     onClick={() => setTab(t.id)}
-                    className={`px-3 py-1.5 rounded-lg text-[12px] inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-lg text-[12px] inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                       active
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                         : 'text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--hover)]'
@@ -485,6 +891,11 @@ export function AdminDrawer({
                   >
                     <Icon className="w-3.5 h-3.5" />
                     {t.label}
+                    {t.badge > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-[var(--amber-soft)] text-[var(--amber)] text-[10px] font-semibold tabular-nums">
+                        {t.badge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -505,184 +916,629 @@ export function AdminDrawer({
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {loading && !settings ? (
                 <div className="py-10 text-center text-[13px] text-[var(--muted)]">加载配置中…</div>
-              ) : tab === 'settings' ? (
-                <form onSubmit={handleSaveSettings} className="space-y-4 text-[12.5px]">
-                  <div className="space-y-1.5">
-                    <label className="block text-[var(--secondary)] font-medium">面板名称</label>
-                    <input
-                      type="text"
-                      value={groupName}
-                      onChange={(e) => setGroupName(e.target.value)}
-                      className="panel-input w-full h-9 px-3"
-                    />
-                  </div>
-
-                  {/* Cost Split Settings */}
-                  <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
-                    <div className="font-medium text-[var(--fg)]">月费 AA 参考分摊（留空则隐藏金额列）</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">套餐月费</label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          placeholder="如 200"
-                          value={monthlyCost}
-                          onChange={(e) => setMonthlyCost(e.target.value)}
-                          className="panel-input w-full h-9 px-3 tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">币种</label>
-                        <select
-                          value={costCurrency}
-                          onChange={(e) => setCostCurrency(e.target.value as CostCurrency)}
-                          className="panel-input w-full h-9 px-2.5"
-                        >
-                          <option value="USD">USD ($)</option>
-                          <option value="CNY">CNY (¥)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">分摊口径</label>
-                        <select
-                          value={costSplitMode}
-                          onChange={(e) => setCostSplitMode(e.target.value as CostSplitMode)}
-                          className="panel-input w-full h-9 px-2.5"
-                        >
-                          <option value="total_tokens">按总 Token 占比</option>
-                          <option value="weighted_usage">按加权消耗 (1:4:0.1)</option>
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Quota Thresholds */}
-                  <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
-                    <div className="font-medium text-[var(--fg)]">
-                      用量警戒线（单位：Token，留空不启用；≥80% 预警，≥100% 标红）
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">单人日警戒线</label>
-                        <input
-                          type="number"
-                          min="0"
-                          placeholder="如 50000000"
-                          value={dailyLimit}
-                          onChange={(e) => setDailyLimit(e.target.value)}
-                          className="panel-input w-full h-9 px-3 tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">单人月警戒线</label>
-                        <input
-                          type="number"
-                          min="0"
-                          placeholder="如 500000000"
-                          value={monthlyLimit}
-                          onChange={(e) => setMonthlyLimit(e.target.value)}
-                          className="panel-input w-full h-9 px-3 tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">全组月警戒线</label>
-                        <input
-                          type="number"
-                          min="0"
-                          placeholder="如 2000000000"
-                          value={groupMonthlyLimit}
-                          onChange={(e) => setGroupMonthlyLimit(e.target.value)}
-                          className="panel-input w-full h-9 px-3 tabular-nums"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Operational & Security */}
-                  <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">
-                          在线判定窗口（分钟）
-                        </label>
-                        <input
-                          type="number"
-                          min="1"
-                          max="1440"
-                          value={onlineMinutes}
-                          onChange={(e) => setOnlineMinutes(e.target.value)}
-                          className="panel-input w-full h-9 px-3 tabular-nums"
-                        />
-                      </div>
-                      <label className="flex items-center gap-2.5 pt-4 cursor-pointer select-none">
+              ) : tab === 'devices' ? (
+                /* ================= TAB 1: DEVICES ================= */
+                <div className="space-y-3 text-[12.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[12px] text-[var(--muted)]">
+                      为每台设备独立指定「使用人」与「账号」（账号默认跟随本机自动观测，也可人工锁定）
+                    </p>
+                    {(unassignedDeviceCount > 0 || onlyUnassignedDevices) && (
+                      <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] cursor-pointer select-none">
                         <input
                           type="checkbox"
-                          checked={exposeGroupToken}
-                          onChange={(e) => setExposeGroupToken(e.target.checked)}
-                          className="accent-[var(--accent)] w-4 h-4"
+                          checked={onlyUnassignedDevices}
+                          onChange={(e) => setOnlyUnassignedDevices(e.target.checked)}
+                          className="accent-[var(--amber)]"
                         />
-                        <span className="text-[12px] text-[var(--secondary)]">
-                          允许车友在「接入指引」看到通用 Token
-                        </span>
+                        仅看待分配 ({unassignedDeviceCount})
                       </label>
-                    </div>
-
-                    <div className="pt-2 border-t border-[var(--separator)] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">
-                          修改查看密码（留空不改）
-                        </label>
-                        <input
-                          type="password"
-                          value={newViewerPw}
-                          onChange={(e) => setNewViewerPw(e.target.value)}
-                          placeholder="至少 4 位"
-                          className="panel-input w-full h-9 px-3"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] text-[var(--muted)] mb-1">
-                          修改管理员密码（留空不改）
-                        </label>
-                        <input
-                          type="password"
-                          value={newAdminPw}
-                          onChange={(e) => setNewAdminPw(e.target.value)}
-                          placeholder="至少 6 位"
-                          className="panel-input w-full h-9 px-3"
-                        />
-                      </div>
-                    </div>
+                    )}
                   </div>
 
-                  <button
-                    type="submit"
-                    className="h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] font-medium hover:opacity-92 transition-opacity cursor-pointer"
-                  >
-                    保存设置
-                  </button>
-                </form>
-              ) : tab === 'members' ? (
+                  {filteredDevices.length === 0 ? (
+                    <div className="py-10 text-center text-[var(--faint)]">暂无匹配的设备记录</div>
+                  ) : (
+                    filteredDevices.map((dev) => {
+                      const histMode = deviceHistoryModes[dev.device_id] ?? 'future_only';
+                      return (
+                        <div
+                          key={dev.device_id}
+                          className={`rounded-xl border p-3.5 space-y-2.5 ${
+                            dev.user_id === null
+                              ? 'border-[var(--amber)]/40 bg-[var(--amber-soft)]/20'
+                              : 'border-[var(--separator)] bg-[var(--bg)]/45'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`w-2 h-2 rounded-full ${
+                                    dev.is_online ? 'bg-[var(--green)]' : 'bg-[var(--faint)]'
+                                  }`}
+                                />
+                                <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
+                                <span className="text-[10.5px] uppercase px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--muted)]">
+                                  {dev.platform}
+                                </span>
+                                {dev.user_id === null && (
+                                  <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)] font-medium">
+                                    待认领
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[var(--faint)] truncate mt-0.5">
+                                {dev.hostname}
+                                {dev.member_display_name ? ` · 客户端备注「${dev.member_display_name}」` : ''}
+                                {' · '}观测号：{dev.observed_account_email ?? '无'}
+                                {' · '}最近上报 {relativeTime(dev.last_received_at)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDevice(dev)}
+                              className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer shrink-0"
+                              title="删除退役设备及其用量"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-[var(--separator)]">
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[var(--muted)]">归属使用人</label>
+                              <select
+                                value={dev.user_id ?? ''}
+                                onChange={(e) => handleUpdateDeviceUser(dev.device_id, e.target.value)}
+                                className="panel-input h-8 px-2 text-[12px] w-full"
+                              >
+                                <option value="">— 待分配使用人 —</option>
+                                {users.map((u) => (
+                                  <option key={u.id} value={u.id}>
+                                    {u.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[var(--muted)]">
+                                账号归属（{dev.pool_name ? `属 ${dev.pool_name}` : '未归池'}）
+                              </label>
+                              <select
+                                value={dev.manual_account_id ?? ''}
+                                onChange={(e) => handleUpdateDeviceAccount(dev, e.target.value)}
+                                className="panel-input h-8 px-2 text-[12px] w-full"
+                              >
+                                <option value="">
+                                  自动跟随观测 ({dev.observed_account_email ?? '暂无'})
+                                </option>
+                                {accounts.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    锁定：{a.email}
+                                    {a.pool_name ? ` [${a.pool_name}]` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>改账号时历史策略：</span>
+                              <select
+                                value={histMode}
+                                onChange={(e) =>
+                                  setDeviceHistoryModes((prev) => ({
+                                    ...prev,
+                                    [dev.device_id]: e.target.value as HistoryReattribMode,
+                                  }))
+                                }
+                                className="panel-input h-6 px-1.5 text-[11px]"
+                              >
+                                <option value="future_only">仅从现在生效</option>
+                                <option value="backfill_unassigned">仅补归未识别历史</option>
+                                <option value="reassign_all">重归该设备全部历史</option>
+                              </select>
+                              {histMode !== 'future_only' && dev.effective_account_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyDeviceHistoryMode(dev)}
+                                  className="h-6 px-2 rounded border border-[var(--line)] bg-[var(--card)] text-[11px] text-[var(--secondary)] hover:text-[var(--fg)] cursor-pointer"
+                                >
+                                  应用到当前号
+                                </button>
+                              )}
+                            </div>
+                            {dev.unassigned_account_tokens > 0 && dev.effective_account_id && (
+                              <button
+                                type="button"
+                                onClick={() => handleBackfillDeviceUnassigned(dev)}
+                                className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                              >
+                                补归 {formatTokens(dev.unassigned_account_tokens, true)} 未识别历史到当前号
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : tab === 'pools' ? (
+                /* ================= TAB 2: SUBSCRIPTION POOLS ================= */
                 <div className="space-y-4 text-[12.5px]">
-                  {/* Merge Members Tool */}
-                  {members.length >= 2 && (
+                  <form
+                    onSubmit={handleCreatePool}
+                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3"
+                  >
+                    <div className="font-medium text-[var(--fg)]">新建主账号订阅池（每个 Ultra 家庭组一个池）</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        placeholder="池名称，如 Ultra 1号车"
+                        value={newPoolName}
+                        onChange={(e) => setNewPoolName(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px]"
+                      />
+                      <select
+                        value={newPoolPlan}
+                        onChange={(e) => setNewPoolPlan(e.target.value as PoolPlanType)}
+                        className="panel-input h-8 px-2 text-[12px]"
+                      >
+                        <option value="ultra">Google AI Ultra</option>
+                        <option value="pro">Google AI Pro</option>
+                        <option value="free">Free</option>
+                        <option value="custom">自定义</option>
+                      </select>
+                      <select
+                        value={newPoolPrimaryAcc}
+                        onChange={(e) => setNewPoolPrimaryAcc(e.target.value)}
+                        className="panel-input h-8 px-2 text-[12px]"
+                      >
+                        <option value="">主账号（可稍后指定）</option>
+                        {accounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.email}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="本池月费（可选）"
+                        value={newPoolCost}
+                        onChange={(e) => setNewPoolCost(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                      />
+                      <select
+                        value={newPoolCurrency}
+                        onChange={(e) => setNewPoolCurrency(e.target.value as CostCurrency)}
+                        className="panel-input h-8 px-2 text-[12px]"
+                      >
+                        <option value="USD">USD ($)</option>
+                        <option value="CNY">CNY (¥)</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="5h 警戒 Token"
+                        value={newPool5hLimit}
+                        onChange={(e) => setNewPool5hLimit(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="周警戒 Token"
+                        value={newPoolWeekLimit}
+                        onChange={(e) => setNewPoolWeekLimit(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!newPoolName.trim()}
+                      className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      创建订阅池
+                    </button>
+                  </form>
+
+                  <div className="space-y-2.5">
+                    {pools.length === 0 ? (
+                      <div className="py-8 text-center text-[var(--faint)]">尚未创建主账号订阅池</div>
+                    ) : (
+                      pools.map((p) => {
+                        const isEditing = editingPoolId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/40 p-3.5 space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className="w-3 h-3 rounded-full shrink-0"
+                                  style={{ backgroundColor: memberColorVar(p.color) }}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-medium text-[var(--fg)] truncate">{p.name}</span>
+                                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] uppercase">
+                                      {planTypeLabel(p.plan_type)}
+                                    </span>
+                                    {p.is_hidden && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--faint)]">
+                                        已隐藏
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-[var(--faint)] truncate">
+                                    主账号：{p.primary_account_email ?? '未指定'} · {p.account_count} 个账号
+                                    {p.monthly_cost ? ` · 月费 ${p.cost_currency === 'CNY' ? '¥' : '$'}${p.monthly_cost}` : ''}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => (isEditing ? setEditingPoolId(null) : startEditPool(p))}
+                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
+                                >
+                                  {isEditing ? '取消' : '编辑'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleHidePool(p)}
+                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] cursor-pointer"
+                                >
+                                  {p.is_hidden ? '恢复' : '隐藏'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePool(p)}
+                                  className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div className="pt-2.5 border-t border-[var(--separator)] space-y-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <input
+                                    type="text"
+                                    value={editPoolName}
+                                    onChange={(e) => setEditPoolName(e.target.value)}
+                                    placeholder="池名称"
+                                    className="panel-input h-8 px-2.5 text-[12px]"
+                                  />
+                                  <select
+                                    value={editPoolPlan}
+                                    onChange={(e) => setEditPoolPlan(e.target.value as PoolPlanType)}
+                                    className="panel-input h-8 px-2 text-[12px]"
+                                  >
+                                    <option value="ultra">Ultra</option>
+                                    <option value="pro">Pro</option>
+                                    <option value="free">Free</option>
+                                    <option value="custom">自定义</option>
+                                  </select>
+                                  <select
+                                    value={editPoolPrimaryAcc}
+                                    onChange={(e) => setEditPoolPrimaryAcc(e.target.value)}
+                                    className="panel-input h-8 px-2 text-[12px]"
+                                  >
+                                    <option value="">不指定主账号</option>
+                                    {accounts.map((a) => (
+                                      <option key={a.id} value={a.id}>
+                                        {a.email}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    placeholder="月费（留空不开启）"
+                                    value={editPoolCost}
+                                    onChange={(e) => setEditPoolCost(e.target.value)}
+                                    className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                                  />
+                                  <select
+                                    value={editPoolCurrency}
+                                    onChange={(e) => setEditPoolCurrency(e.target.value as CostCurrency)}
+                                    className="panel-input h-8 px-2 text-[12px]"
+                                  >
+                                    <option value="USD">USD ($)</option>
+                                    <option value="CNY">CNY (¥)</option>
+                                  </select>
+                                  <select
+                                    value={editPoolSplit}
+                                    onChange={(e) => setEditPoolSplit(e.target.value as CostSplitMode)}
+                                    className="panel-input h-8 px-2 text-[12px]"
+                                  >
+                                    <option value="total_tokens">按总 Token 分摊</option>
+                                    <option value="weighted_usage">按加权消耗分摊</option>
+                                  </select>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    placeholder="5h 警戒 Token"
+                                    value={editPool5hLimit}
+                                    onChange={(e) => setEditPool5hLimit(e.target.value)}
+                                    className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                                  />
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    placeholder="周警戒 Token"
+                                    value={editPoolWeekLimit}
+                                    onChange={(e) => setEditPoolWeekLimit(e.target.value)}
+                                    className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                                  />
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    placeholder="月警戒 Token"
+                                    value={editPoolMonthLimit}
+                                    onChange={(e) => setEditPoolMonthLimit(e.target.value)}
+                                    className="panel-input h-8 px-2.5 text-[12px] tabular-nums"
+                                  />
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5">
+                                    {MEMBER_COLOR_TOKENS.map((c) => (
+                                      <button
+                                        key={c}
+                                        type="button"
+                                        onClick={() => setEditPoolColor(c)}
+                                        className={`w-5 h-5 rounded-full cursor-pointer ${
+                                          editPoolColor === c ? 'ring-2 ring-[var(--fg)] scale-110' : 'opacity-75'
+                                        }`}
+                                        style={{ backgroundColor: memberColorVar(c) }}
+                                      />
+                                    ))}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSavePool(p.id)}
+                                    className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
+                                  >
+                                    保存修改
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              ) : tab === 'accounts' ? (
+                /* ================= TAB 3: GOOGLE ACCOUNTS ================= */
+                <div className="space-y-4 text-[12.5px]">
+                  <form
+                    onSubmit={handleCreateAccount}
+                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5"
+                  >
+                    <div className="font-medium text-[var(--fg)]">预录 Google 账号（设备上报新邮箱也会自动登记于此）</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="email"
+                        placeholder="邮箱，如 sub1@gmail.com"
+                        value={newAccEmail}
+                        onChange={(e) => setNewAccEmail(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px]"
+                      />
+                      <input
+                        type="text"
+                        placeholder="备注名（可选，如 1号车-子号A）"
+                        value={newAccLabel}
+                        onChange={(e) => setNewAccLabel(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px]"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={newAccRole}
+                        onChange={(e) => setNewAccRole(e.target.value as AccountRole)}
+                        className="panel-input h-8 px-2 text-[12px]"
+                      >
+                        <option value="primary">主账号 (Ultra 订阅者)</option>
+                        <option value="family_member">家庭子账号</option>
+                        <option value="standalone">独立账号</option>
+                        <option value="unknown">待标注</option>
+                      </select>
+                      <select
+                        value={newAccPoolId}
+                        onChange={(e) => setNewAccPoolId(e.target.value)}
+                        className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[140px]"
+                      >
+                        <option value="">暂不归入主账号池</option>
+                        {pools.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            归入池：{p.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={!newAccEmail.trim()}
+                        className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        新增
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] text-[var(--muted)]">
+                      为每个账号指定角色与所属主账号池，即可自动合并同一家庭组用量
+                    </span>
+                    {(unassignedAccountCount > 0 || onlyUnassignedAccounts) && (
+                      <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={onlyUnassignedAccounts}
+                          onChange={(e) => setOnlyUnassignedAccounts(e.target.checked)}
+                          className="accent-[var(--amber)]"
+                        />
+                        仅看待归池 ({unassignedAccountCount})
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    {filteredAccounts.length === 0 ? (
+                      <div className="py-8 text-center text-[var(--faint)]">暂无账号记录</div>
+                    ) : (
+                      filteredAccounts.map((acc) => (
+                        <div
+                          key={acc.id}
+                          className={`rounded-xl border p-3 space-y-2 ${
+                            isUnassignedAccount(acc)
+                              ? 'border-[var(--amber)]/35 bg-[var(--amber-soft)]/15'
+                              : 'border-[var(--separator)] bg-[var(--bg)]/40'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-medium text-[var(--fg)] truncate">{acc.email}</span>
+                                {acc.detected_tier_name && (
+                                  <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--secondary)]">
+                                    {acc.detected_tier_name}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[var(--faint)] truncate">
+                                {acc.label ? `备注：${acc.label} · ` : ''}
+                                {acc.account_name ? `显示名：${acc.account_name} · ` : ''}
+                                当前绑定 {acc.device_count} 台设备 · 最近活跃 {relativeTime(acc.last_seen_at)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAccount(acc)}
+                              className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-[var(--separator)]">
+                            <select
+                              value={acc.role}
+                              onChange={(e) =>
+                                handleQuickUpdateAccount(
+                                  acc.id,
+                                  { role: e.target.value },
+                                  `已更新 ${acc.email} 的账号角色`
+                                )
+                              }
+                              className="panel-input h-7 px-2 text-[12px]"
+                            >
+                              <option value="primary">角色：主账号 (Ultra 订阅者)</option>
+                              <option value="family_member">角色：家庭子账号</option>
+                              <option value="standalone">角色：独立账号</option>
+                              <option value="unknown">角色：待标注</option>
+                            </select>
+
+                            <select
+                              value={acc.pool_id ?? ''}
+                              onChange={(e) =>
+                                handleQuickUpdateAccount(
+                                  acc.id,
+                                  e.target.value === ''
+                                    ? { clear_pool: true }
+                                    : { pool_id: Number(e.target.value) },
+                                  `已更新 ${acc.email} 的所属主账号池`
+                                )
+                              }
+                              className="panel-input h-7 px-2 text-[12px]"
+                            >
+                              <option value="">— 待归入主账号池 —</option>
+                              {pools.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  所属池：{p.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              ) : tab === 'users' ? (
+                /* ================= TAB 4: USERS ================= */
+                <div className="space-y-4 text-[12.5px]">
+                  <form
+                    onSubmit={handleCreateUser}
+                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5"
+                  >
+                    <div className="font-medium text-[var(--fg)]">新建使用人（与 Google 邮箱完全解耦）</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="姓名或昵称，如 张三"
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px] flex-1 min-w-[150px]"
+                      />
+                      <div className="flex items-center gap-1">
+                        {MEMBER_COLOR_TOKENS.slice(0, 6).map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setNewUserColor(c)}
+                            className={`w-5 h-5 rounded-full cursor-pointer ${
+                              newUserColor === c ? 'ring-2 ring-[var(--fg)] scale-110' : 'opacity-70'
+                            }`}
+                            style={{ backgroundColor: memberColorVar(c) }}
+                          />
+                        ))}
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!newUserName.trim()}
+                        className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        新建
+                      </button>
+                    </div>
+                  </form>
+
+                  {users.length >= 2 && (
                     <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-3.5 space-y-2.5">
                       <div className="flex items-center gap-1.5 font-medium text-[var(--fg)]">
                         <GitMerge className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        合并成员（例如把无邮箱临时设备归入对应车友）
+                        合并重复使用人（例如合并旧版迁移过来的重复条目）
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <select
                           value={mergeSourceId}
                           onChange={(e) => setMergeSourceId(e.target.value)}
-                          className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[140px]"
+                          className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[130px]"
                         >
-                          <option value="">选择源成员（将被合并）</option>
-                          {members.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.name} ({m.email ?? '无邮箱'})
+                          <option value="">选择源使用人（将被合并）</option>
+                          {users.map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.name} ({u.device_count} 台设备)
                             </option>
                           ))}
                         </select>
@@ -690,18 +1546,18 @@ export function AdminDrawer({
                         <select
                           value={mergeTargetId}
                           onChange={(e) => setMergeTargetId(e.target.value)}
-                          className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[140px]"
+                          className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[130px]"
                         >
-                          <option value="">选择目标成员（保留）</option>
-                          {members.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.name} ({m.email ?? '无邮箱'})
+                          <option value="">选择目标使用人（保留）</option>
+                          {users.map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.name} ({u.device_count} 台设备)
                             </option>
                           ))}
                         </select>
                         <button
                           type="button"
-                          onClick={handleMergeMembers}
+                          onClick={handleMergeUsers}
                           className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
                         >
                           执行合并
@@ -710,49 +1566,55 @@ export function AdminDrawer({
                     </div>
                   )}
 
-                  {/* Member Rows */}
                   <div className="space-y-2.5">
-                    {members.map((m) => {
-                      const isEditing = editingMemberId === m.id;
+                    {users.map((u) => {
+                      const isEditing = editingUserId === u.id;
                       return (
                         <div
-                          key={m.id}
+                          key={u.id}
                           className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/40 p-3.5 space-y-2.5"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2.5 min-w-0">
                               <span
                                 className="w-3 h-3 rounded-full shrink-0"
-                                style={{ backgroundColor: memberColorVar(m.color) }}
+                                style={{ backgroundColor: memberColorVar(u.color) }}
                               />
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
-                                  <span className="font-medium text-[var(--fg)] truncate">{m.name}</span>
-                                  {m.is_hidden && (
+                                  <span className="font-medium text-[var(--fg)] truncate">{u.name}</span>
+                                  {u.is_hidden && (
                                     <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--faint)]">
                                       已隐藏
                                     </span>
                                   )}
                                 </div>
-                                <p className="text-[11px] text-[var(--faint)] truncate">
-                                  {m.email ?? m.fallback_key ?? '未绑定邮箱'} · {m.device_count} 台设备
+                                <p className="text-[11px] text-[var(--faint)]">
+                                  {u.online_device_count}/{u.device_count} 台设备在线
                                 </p>
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => (isEditing ? setEditingMemberId(null) : startEditMember(m))}
-                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--secondary)] hover:text-[var(--fg)] cursor-pointer"
+                                onClick={() => (isEditing ? setEditingUserId(null) : startEditUser(u))}
+                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
                               >
                                 {isEditing ? '取消' : '编辑'}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => toggleHideMember(m)}
-                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer"
+                                onClick={() => toggleHideUser(u)}
+                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] cursor-pointer"
                               >
-                                {m.is_hidden ? '恢复' : '隐藏'}
+                                {u.is_hidden ? '恢复' : '隐藏'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteUser(u)}
+                                className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </div>
@@ -761,70 +1623,55 @@ export function AdminDrawer({
                             <div className="pt-2.5 border-t border-[var(--separator)] space-y-3">
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                 <div>
-                                  <label className="block text-[11px] text-[var(--muted)] mb-1">
-                                    自定义昵称（留空恢复默认）
-                                  </label>
+                                  <label className="block text-[11px] text-[var(--muted)] mb-1">姓名 / 昵称</label>
                                   <input
                                     type="text"
-                                    value={editCustomName}
-                                    onChange={(e) => setEditCustomName(e.target.value)}
+                                    value={editUserName}
+                                    onChange={(e) => setEditUserName(e.target.value)}
                                     className="panel-input w-full h-8 px-2.5 text-[12px]"
                                   />
                                 </div>
                                 <div>
-                                  <label className="block text-[11px] text-[var(--muted)] mb-1">
-                                    图表示色
-                                  </label>
+                                  <label className="block text-[11px] text-[var(--muted)] mb-1">图表示色</label>
                                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                                     {MEMBER_COLOR_TOKENS.map((c) => (
                                       <button
                                         key={c}
                                         type="button"
-                                        onClick={() => setEditColor(c)}
-                                        className={`w-5 h-5 rounded-full cursor-pointer transition-transform ${
-                                          editColor === c ? 'ring-2 ring-[var(--fg)] scale-110' : 'opacity-75 hover:opacity-100'
+                                        onClick={() => setEditUserColor(c)}
+                                        className={`w-5 h-5 rounded-full cursor-pointer ${
+                                          editUserColor === c ? 'ring-2 ring-[var(--fg)] scale-110' : 'opacity-75'
                                         }`}
                                         style={{ backgroundColor: memberColorVar(c) }}
-                                        aria-label={c}
                                       />
                                     ))}
                                   </div>
                                 </div>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                <div>
-                                  <label className="block text-[11px] text-[var(--muted)] mb-1">
-                                    专属日配额覆盖（Token）
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    placeholder="留空沿用全局"
-                                    value={editDailyLimit}
-                                    onChange={(e) => setEditDailyLimit(e.target.value)}
-                                    className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
-                                  />
-                                </div>
-                                <div>
-                                  <label className="block text-[11px] text-[var(--muted)] mb-1">
-                                    专属月配额覆盖（Token）
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    placeholder="留空沿用全局"
-                                    value={editMonthlyLimit}
-                                    onChange={(e) => setEditMonthlyLimit(e.target.value)}
-                                    className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
-                                  />
-                                </div>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="个人日警戒 Token（留空沿用全局）"
+                                  value={editUserDaily}
+                                  onChange={(e) => setEditUserDaily(e.target.value)}
+                                  className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="个人月警戒 Token（留空沿用全局）"
+                                  value={editUserMonthly}
+                                  onChange={(e) => setEditUserMonthly(e.target.value)}
+                                  className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                                />
                               </div>
                               <button
                                 type="button"
-                                onClick={() => saveEditMember(m.id)}
+                                onClick={() => saveEditUser(u.id)}
                                 className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
                               >
-                                保存成员修改
+                                保存修改
                               </button>
                             </div>
                           )}
@@ -833,63 +1680,142 @@ export function AdminDrawer({
                     })}
                   </div>
                 </div>
-              ) : tab === 'devices' ? (
-                <div className="space-y-2.5 text-[12.5px]">
-                  {devices.length === 0 ? (
-                    <div className="py-10 text-center text-[var(--faint)]">暂无设备记录</div>
-                  ) : (
-                    devices.map((dev) => (
-                      <div
-                        key={dev.device_id}
-                        className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/45 p-3.5 space-y-2.5"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={`w-2 h-2 rounded-full ${
-                                  dev.is_online ? 'bg-[var(--green)]' : 'bg-[var(--faint)]'
-                                }`}
-                              />
-                              <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
-                              <span className="text-[10.5px] uppercase px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--muted)]">
-                                {dev.platform}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-[var(--faint)] truncate">
-                              {dev.hostname} · {dev.account_email ?? '无邮箱'} · 最近上报{' '}
-                              {relativeTime(dev.last_received_at)}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteDevice(dev)}
-                            className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer shrink-0"
-                            title="删除退役设备及其用量"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+              ) : (
+                /* ================= TAB 5: SETTINGS & TOKENS ================= */
+                <div className="space-y-5 text-[12.5px]">
+                  <form onSubmit={handleSaveSettings} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="block text-[var(--secondary)] font-medium">面板名称</label>
+                      <input
+                        type="text"
+                        value={groupName}
+                        onChange={(e) => setGroupName(e.target.value)}
+                        className="panel-input w-full h-9 px-3"
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                      <div className="font-medium text-[var(--fg)]">
+                        全局兜底月费 AA（若已在「主账号池」单独配置月费，则自动优先按池核算）
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">套餐月费</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            placeholder="如 250"
+                            value={monthlyCost}
+                            onChange={(e) => setMonthlyCost(e.target.value)}
+                            className="panel-input w-full h-9 px-3 tabular-nums"
+                          />
                         </div>
-                        <div className="flex items-center gap-2 pt-1.5 border-t border-[var(--separator)]">
-                          <span className="text-[11.5px] text-[var(--muted)] shrink-0">归属成员：</span>
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">币种</label>
                           <select
-                            value={dev.member_id}
-                            onChange={(e) => handleRebindDevice(dev.device_id, Number(e.target.value))}
-                            className="panel-input h-7 px-2 text-[12px] flex-1"
+                            value={costCurrency}
+                            onChange={(e) => setCostCurrency(e.target.value as CostCurrency)}
+                            className="panel-input w-full h-9 px-2.5"
                           >
-                            {members.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.name} {m.email ? `(${m.email})` : ''}
-                              </option>
-                            ))}
+                            <option value="USD">USD ($)</option>
+                            <option value="CNY">CNY (¥)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">分摊口径</label>
+                          <select
+                            value={costSplitMode}
+                            onChange={(e) => setCostSplitMode(e.target.value as CostSplitMode)}
+                            className="panel-input w-full h-9 px-2.5"
+                          >
+                            <option value="total_tokens">按总 Token 占比</option>
+                            <option value="weighted_usage">按加权消耗 (1:4:0.1)</option>
                           </select>
                         </div>
                       </div>
-                    ))
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-5 text-[12.5px]">
+                    </div>
+
+                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                      <div className="font-medium text-[var(--fg)]">全局用量警戒线（Token，留空不启用）</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="单人日警戒"
+                          value={dailyLimit}
+                          onChange={(e) => setDailyLimit(e.target.value)}
+                          className="panel-input w-full h-9 px-3 tabular-nums"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="单人月警戒"
+                          value={monthlyLimit}
+                          onChange={(e) => setMonthlyLimit(e.target.value)}
+                          className="panel-input w-full h-9 px-3 tabular-nums"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="全组月警戒"
+                          value={groupMonthlyLimit}
+                          onChange={(e) => setGroupMonthlyLimit(e.target.value)}
+                          className="panel-input w-full h-9 px-3 tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">在线判定窗口（分钟）</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="1440"
+                            value={onlineMinutes}
+                            onChange={(e) => setOnlineMinutes(e.target.value)}
+                            className="panel-input w-full h-9 px-3 tabular-nums"
+                          />
+                        </div>
+                        <label className="flex items-center gap-2.5 pt-4 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={exposeGroupToken}
+                            onChange={(e) => setExposeGroupToken(e.target.checked)}
+                            className="accent-[var(--accent)] w-4 h-4"
+                          />
+                          <span className="text-[12px] text-[var(--secondary)]">允许在「接入指引」展示通用 Token</span>
+                        </label>
+                      </div>
+
+                      <div className="pt-2 border-t border-[var(--separator)] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <input
+                          type="password"
+                          value={newViewerPw}
+                          onChange={(e) => setNewViewerPw(e.target.value)}
+                          placeholder="修改查看密码（至少 4 位，留空不改）"
+                          className="panel-input w-full h-9 px-3"
+                        />
+                        <input
+                          type="password"
+                          value={newAdminPw}
+                          onChange={(e) => setNewAdminPw(e.target.value)}
+                          placeholder="修改管理员密码（至少 6 位，留空不改）"
+                          className="panel-input w-full h-9 px-3"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] font-medium cursor-pointer"
+                    >
+                      保存全局设置
+                    </button>
+                  </form>
+
                   {/* Group Token */}
                   {tokensData && (
                     <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5">
@@ -908,11 +1834,7 @@ export function AdminDrawer({
                             onClick={() => copyText('group', tokensData.group_token)}
                             className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
                           >
-                            {copiedKey === 'group' ? (
-                              <Check className="w-3 h-3 text-[var(--green)]" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
+                            {copiedKey === 'group' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
                             复制
                           </button>
                           <button
@@ -931,9 +1853,14 @@ export function AdminDrawer({
                     </div>
                   )}
 
-                  {/* Per-Member Tokens */}
+                  {/* Per-User Tokens */}
                   <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
-                    <div className="font-medium text-[var(--fg)]">成员专属推送 Token（可单独吊销）</div>
+                    <div>
+                      <div className="font-medium text-[var(--fg)]">使用人专属推送 Token（推荐：导入后多台设备自动归人）</div>
+                      <p className="text-[11px] text-[var(--faint)] mt-0.5">
+                        发给某位使用人的专属 Token，他名下所有 Mac / Linux 设备上报都会自动归属到他本人，无论各机登录的是哪个 Google 账号
+                      </p>
+                    </div>
 
                     {freshToken && (
                       <div className="p-3 rounded-lg bg-[var(--green-soft)] border border-[var(--green)]/30 space-y-2">
@@ -954,7 +1881,7 @@ export function AdminDrawer({
                               className="px-2 py-0.5 rounded bg-[var(--card)] text-[var(--fg)] text-[11px] inline-flex items-center gap-1 cursor-pointer"
                             >
                               {copiedKey === 'fresh-cli' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
-                              Linux 导入命令
+                              Linux 命令
                             </button>
                             <button
                               type="button"
@@ -975,20 +1902,20 @@ export function AdminDrawer({
                     <form onSubmit={handleCreateToken} className="flex flex-wrap gap-2">
                       <input
                         type="text"
-                        placeholder="密钥备注，如 小明专属"
+                        placeholder="密钥备注，如 张三专属"
                         value={newTokenName}
                         onChange={(e) => setNewTokenName(e.target.value)}
                         className="panel-input h-8 px-2.5 text-[12px] flex-1 min-w-[140px]"
                       />
                       <select
-                        value={newTokenMemberId}
-                        onChange={(e) => setNewTokenMemberId(e.target.value)}
+                        value={newTokenUserId}
+                        onChange={(e) => setNewTokenUserId(e.target.value)}
                         className="panel-input h-8 px-2 text-[12px] min-w-[140px]"
                       >
-                        <option value="">不绑定固定成员</option>
-                        {members.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            绑定：{m.name}
+                        <option value="">不绑定固定使用人</option>
+                        {users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            绑定使用人：{u.name}
                           </option>
                         ))}
                       </select>
@@ -1020,7 +1947,7 @@ export function AdminDrawer({
                                 )}
                               </div>
                               <p className="text-[11px] text-[var(--faint)]">
-                                {tok.bound_member_name ? `绑定 ${tok.bound_member_name} · ` : ''}
+                                {tok.bound_user_name ? `自动归属 ${tok.bound_user_name} · ` : ''}
                                 最近使用：{tok.last_used_at ? relativeTime(tok.last_used_at) : '尚未使用'}
                               </p>
                             </div>
@@ -1039,7 +1966,7 @@ export function AdminDrawer({
                     )}
                   </div>
 
-                  {/* Recent Ingest Audit Events */}
+                  {/* Audit Events */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <h4 className="font-medium text-[var(--secondary)]">最近推送接收日志</h4>
@@ -1054,25 +1981,19 @@ export function AdminDrawer({
                     {events.length === 0 ? (
                       <div className="text-[12px] text-[var(--faint)] py-4 text-center">暂无推送记录</div>
                     ) : (
-                      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] max-h-[260px] overflow-y-auto">
+                      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] max-h-[240px] overflow-y-auto">
                         {events.map((ev) => (
                           <div
                             key={ev.event_id}
                             className="px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px] tabular-nums"
                           >
-                            <div className="min-w-0">
+                            <div className="min-w-0 truncate">
                               <span className="font-medium text-[var(--fg)]">{ev.device_name}</span>
-                              {ev.member_name && (
-                                <span className="text-[var(--muted)]"> · {ev.member_name}</span>
-                              )}
-                              <span className="text-[var(--faint)]">
-                                {' '}
-                                · {ev.trigger} · {ev.token_label}
-                              </span>
+                              {ev.user_name && <span className="text-[var(--secondary)]"> · {ev.user_name}</span>}
+                              {ev.account_email && <span className="text-[var(--muted)]"> · {ev.account_email}</span>}
+                              <span className="text-[var(--faint)]"> · {ev.trigger}</span>
                             </div>
-                            <span className="text-[var(--faint)] shrink-0">
-                              {relativeTime(ev.received_at)}
-                            </span>
+                            <span className="text-[var(--faint)] shrink-0">{relativeTime(ev.received_at)}</span>
                           </div>
                         ))}
                       </div>

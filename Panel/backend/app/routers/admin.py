@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import sqlite3
 from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
-from app.db import MEMBER_COLOR_TOKENS, get_app_settings
+from app.db import ACCOUNT_ROLES, MEMBER_COLOR_TOKENS, POOL_PLAN_TYPES, get_app_settings, pick_member_color
 from app.deps import get_runtime, is_https_request, require_admin
-from app.ingest import _cleanup_orphaned_fallback_member
-from app.queries import _member_display_label, _parse_iso
+from app.ingest import reattribute_device_account_history
+from app.queries import _account_display_name, _device_display_name, _effective_account_id, _parse_account_live_quota, _parse_iso
 from app.schemas import (
+    CreateAccountRequest,
+    CreatePoolRequest,
     CreatePushTokenRequest,
-    MergeMembersRequest,
-    RebindDeviceRequest,
-    UpdateMemberRequest,
+    CreateUserRequest,
+    MergeUsersRequest,
+    UpdateAccountRequest,
+    UpdateDeviceRequest,
+    UpdatePoolRequest,
     UpdateSettingsRequest,
+    UpdateUserRequest,
 )
 from app.security import (
     SESSION_COOKIE_NAME,
@@ -29,7 +35,7 @@ from app.security import (
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
-def _serialize_settings(row) -> dict[str, object]:
+def _serialize_settings(row: sqlite3.Row) -> dict[str, object]:
     return {
         "group_name": str(row["group_name"]),
         "monthly_plan_cost": float(row["monthly_plan_cost"]) if row["monthly_plan_cost"] is not None else None,
@@ -46,6 +52,65 @@ def _serialize_settings(row) -> dict[str, object]:
     }
 
 
+def _next_color(conn: sqlite3.Connection, table: str) -> str:
+    row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+    return pick_member_color(int(row["cnt"]) if row else 0)
+
+
+def _sync_pool_primary_account(
+    conn: sqlite3.Connection,
+    *,
+    pool_id: int,
+    primary_account_id: int | None,
+    now_iso: str,
+) -> None:
+    """Keep subscription_pools.primary_account_id and accounts(pool_id, role='primary') bidirectionally consistent."""
+    if primary_account_id is None:
+        conn.execute(
+            """
+            UPDATE accounts
+            SET role = 'family_member', updated_at = ?
+            WHERE pool_id = ? AND role = 'primary'
+            """,
+            (now_iso, pool_id),
+        )
+        conn.execute(
+            "UPDATE subscription_pools SET primary_account_id = NULL, updated_at = ? WHERE id = ?",
+            (now_iso, pool_id),
+        )
+        return
+
+    # Clear any other pool that previously pointed to this account as its primary.
+    conn.execute(
+        """
+        UPDATE subscription_pools
+        SET primary_account_id = NULL, updated_at = ?
+        WHERE primary_account_id = ? AND id != ?
+        """,
+        (now_iso, primary_account_id, pool_id),
+    )
+    # Demote any previous primary account in the target pool so each pool has at most one primary.
+    conn.execute(
+        """
+        UPDATE accounts
+        SET role = 'family_member', updated_at = ?
+        WHERE pool_id = ? AND role = 'primary' AND id != ?
+        """,
+        (now_iso, pool_id, primary_account_id),
+    )
+    conn.execute(
+        "UPDATE accounts SET pool_id = ?, role = 'primary', updated_at = ? WHERE id = ?",
+        (pool_id, now_iso, primary_account_id),
+    )
+    conn.execute(
+        "UPDATE subscription_pools SET primary_account_id = ?, updated_at = ? WHERE id = ?",
+        (primary_account_id, now_iso, pool_id),
+    )
+
+
+# --- Global Settings ---
+
+
 @router.get("/settings")
 def get_admin_settings(
     request: Request,
@@ -53,8 +118,7 @@ def get_admin_settings(
 ) -> dict[str, object]:
     runtime = get_runtime(request)
     with runtime.db.read_connection() as conn:
-        row = get_app_settings(conn)
-        return _serialize_settings(row)
+        return _serialize_settings(get_app_settings(conn))
 
 
 @router.patch("/settings")
@@ -124,7 +188,6 @@ def update_admin_settings(
         updated = get_app_settings(conn)
 
     if password_changed:
-        # Refresh the current admin's cookie so they stay logged in while older sessions expire immediately.
         cookie_value = create_session_cookie(
             role="admin",
             auth_version=new_auth_version,
@@ -144,8 +207,12 @@ def update_admin_settings(
     return _serialize_settings(updated)
 
 
+# --- Users (People, decoupled from email/accounts) ---
+
+
+@router.get("/users")
 @router.get("/members")
-def list_admin_members(
+def list_admin_users(
     request: Request,
     _: SessionClaims = Depends(require_admin),
 ) -> dict[str, object]:
@@ -156,47 +223,43 @@ def list_admin_members(
     with runtime.db.read_connection() as conn:
         settings_row = get_app_settings(conn)
         online_cutoff = now - timedelta(minutes=int(settings_row["online_threshold_minutes"] or 15))
-        members = conn.execute("SELECT * FROM members ORDER BY id ASC").fetchall()
+        users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
         devices = conn.execute("SELECT * FROM devices ORDER BY last_received_at DESC").fetchall()
 
-        dev_by_member: dict[int, list] = {}
+        dev_by_user: dict[int, list[sqlite3.Row]] = {}
         for d in devices:
-            dev_by_member.setdefault(int(d["member_id"]), []).append(d)
+            if d["user_id"] is not None:
+                dev_by_user.setdefault(int(d["user_id"]), []).append(d)
 
         items = []
-        for m in members:
-            mid = int(m["id"])
-            m_devs = dev_by_member.get(mid, [])
+        for u in users:
+            uid = int(u["id"])
+            u_devs = dev_by_user.get(uid, [])
             online_cnt = sum(
-                1 for d in m_devs
+                1 for d in u_devs
                 if (dt := _parse_iso(d["last_received_at"], tz)) is not None and dt >= online_cutoff
             )
             items.append(
                 {
-                    "id": mid,
-                    "name": _member_display_label(m, m_devs),
-                    "custom_name": m["custom_name"],
-                    "display_name": m["display_name"],
-                    "account_name": m["account_name"],
-                    "email": m["canonical_email"],
-                    "fallback_key": m["fallback_key"],
-                    "color": str(m["color"]),
-                    "daily_token_limit": m["daily_token_limit"],
-                    "monthly_token_limit": m["monthly_token_limit"],
-                    "is_hidden": bool(m["is_hidden"]),
-                    "device_count": len(m_devs),
+                    "id": uid,
+                    "name": str(u["name"]),
+                    "color": str(u["color"]),
+                    "daily_token_limit": u["daily_token_limit"],
+                    "monthly_token_limit": u["monthly_token_limit"],
+                    "is_hidden": bool(u["is_hidden"]),
+                    "note": u["note"],
+                    "device_count": len(u_devs),
                     "online_device_count": online_cnt,
-                    "created_at": str(m["created_at"]),
-                    "updated_at": str(m["updated_at"]),
+                    "created_at": str(u["created_at"]),
+                    "updated_at": str(u["updated_at"]),
                 }
             )
-    return {"members": items, "color_options": list(MEMBER_COLOR_TOKENS)}
+    return {"users": items, "members": items, "color_options": list(MEMBER_COLOR_TOKENS)}
 
 
-@router.patch("/members/{member_id}")
-def update_admin_member(
-    member_id: int,
-    body: UpdateMemberRequest,
+@router.post("/users")
+def create_admin_user(
+    body: CreateUserRequest,
     request: Request,
     _: SessionClaims = Depends(require_admin),
 ) -> dict[str, object]:
@@ -204,16 +267,57 @@ def update_admin_member(
     now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
 
     with runtime.db.write_connection() as conn:
-        existing = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
+        color = body.color or _next_color(conn, "users")
+        if color not in MEMBER_COLOR_TOKENS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的颜色标签")
+        note = body.note.strip() if body.note and body.note.strip() else None
+        cursor = conn.execute(
+            """
+            INSERT INTO users (name, color, daily_token_limit, monthly_token_limit, is_hidden, note, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (body.name, color, body.daily_token_limit, body.monthly_token_limit, note, now_iso, now_iso),
+        )
+        uid = int(cursor.lastrowid)
+
+    return {
+        "id": uid,
+        "name": body.name,
+        "color": color,
+        "daily_token_limit": body.daily_token_limit,
+        "monthly_token_limit": body.monthly_token_limit,
+        "is_hidden": False,
+        "note": note,
+        "device_count": 0,
+        "online_device_count": 0,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+
+
+@router.patch("/users/{user_id}")
+@router.patch("/members/{user_id}")
+def update_admin_user(
+    user_id: int,
+    body: UpdateUserRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if existing is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该成员")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该使用人")
 
         updates: dict[str, object] = {"updated_at": now_iso}
-        if body.clear_custom_name:
-            updates["custom_name"] = None
-        elif body.custom_name is not None:
-            cleaned = body.custom_name.strip()
-            updates["custom_name"] = cleaned or None
+        incoming_name = body.name if body.name is not None else body.custom_name
+        if incoming_name is not None:
+            cleaned = incoming_name.strip()
+            if not cleaned:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="使用人姓名不能为空")
+            updates["name"] = cleaned
 
         if body.color is not None:
             if body.color not in MEMBER_COLOR_TOKENS:
@@ -233,73 +337,555 @@ def update_admin_member(
         if body.is_hidden is not None:
             updates["is_hidden"] = 1 if body.is_hidden else 0
 
+        if body.clear_note:
+            updates["note"] = None
+        elif body.note is not None:
+            cleaned_note = body.note.strip()
+            updates["note"] = cleaned_note or None
+
         assignments = ", ".join(f"{col} = ?" for col in updates.keys())
-        conn.execute(
-            f"UPDATE members SET {assignments} WHERE id = ?",
-            [*updates.values(), member_id],
-        )
-        updated = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
-        m_devs = conn.execute("SELECT * FROM devices WHERE member_id = ?", (member_id,)).fetchall()
+        conn.execute(f"UPDATE users SET {assignments} WHERE id = ?", [*updates.values(), user_id])
+        updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
 
     return {
         "id": int(updated["id"]),
-        "name": _member_display_label(updated, m_devs),
-        "custom_name": updated["custom_name"],
-        "email": updated["canonical_email"],
+        "name": str(updated["name"]),
         "color": str(updated["color"]),
         "daily_token_limit": updated["daily_token_limit"],
         "monthly_token_limit": updated["monthly_token_limit"],
         "is_hidden": bool(updated["is_hidden"]),
+        "note": updated["note"],
     }
 
 
-@router.post("/members/merge")
-def merge_admin_members(
-    body: MergeMembersRequest,
+@router.delete("/users/{user_id}")
+def delete_admin_user(
+    user_id: int,
     request: Request,
     _: SessionClaims = Depends(require_admin),
 ) -> dict[str, object]:
-    if body.source_member_id == body.target_member_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能将成员合并到自身")
+    runtime = get_runtime(request)
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该使用人")
+        # Devices belonging to deleted user gracefully become unassigned (ON DELETE SET NULL).
+        detached = conn.execute("UPDATE devices SET user_id = NULL WHERE user_id = ?", (user_id,)).rowcount
+        conn.execute("UPDATE accounts SET default_user_id = NULL WHERE default_user_id = ?", (user_id,))
+        conn.execute("UPDATE push_tokens SET bound_user_id = NULL WHERE bound_user_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    return {"ok": True, "deleted_user_id": user_id, "detached_devices": detached}
+
+
+@router.post("/users/merge")
+@router.post("/members/merge")
+def merge_admin_users(
+    body: MergeUsersRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    try:
+        src_id, dst_id = body.resolved_pair()
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if src_id == dst_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能将使用人合并到自身")
 
     runtime = get_runtime(request)
-    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
-
     with runtime.db.write_connection() as conn:
-        src = conn.execute("SELECT * FROM members WHERE id = ?", (body.source_member_id,)).fetchone()
-        dst = conn.execute("SELECT * FROM members WHERE id = ?", (body.target_member_id,)).fetchone()
+        src = conn.execute("SELECT id FROM users WHERE id = ?", (src_id,)).fetchone()
+        dst = conn.execute("SELECT id FROM users WHERE id = ?", (dst_id,)).fetchone()
         if src is None or dst is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="源成员或目标成员不存在")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="源使用人或目标使用人不存在")
 
-        moved = conn.execute(
-            "UPDATE devices SET member_id = ?, manual_member_override = 1 WHERE member_id = ?",
-            (body.target_member_id, body.source_member_id),
-        ).rowcount
-        conn.execute(
-            "UPDATE push_tokens SET bound_member_id = ? WHERE bound_member_id = ?",
-            (body.target_member_id, body.source_member_id),
-        )
-        conn.execute(
-            "UPDATE ingest_events SET member_id = ? WHERE member_id = ?",
-            (body.target_member_id, body.source_member_id),
-        )
-        # Preserve email/name on target if target lacked them.
-        if dst["canonical_email"] is None and src["canonical_email"] is not None:
-            conn.execute(
-                "UPDATE members SET canonical_email = NULL WHERE id = ?",
-                (body.source_member_id,),
-            )
-            conn.execute(
-                "UPDATE members SET canonical_email = ?, fallback_key = NULL, updated_at = ? WHERE id = ?",
-                (src["canonical_email"], now_iso, body.target_member_id),
-            )
-        conn.execute("DELETE FROM members WHERE id = ?", (body.source_member_id,))
+        moved = conn.execute("UPDATE devices SET user_id = ? WHERE user_id = ?", (dst_id, src_id)).rowcount
+        conn.execute("UPDATE accounts SET default_user_id = ? WHERE default_user_id = ?", (dst_id, src_id))
+        conn.execute("UPDATE push_tokens SET bound_user_id = ? WHERE bound_user_id = ?", (dst_id, src_id))
+        conn.execute("UPDATE ingest_events SET user_id = ? WHERE user_id = ?", (dst_id, src_id))
+        conn.execute("DELETE FROM users WHERE id = ?", (src_id,))
 
     return {
         "ok": True,
         "moved_devices": moved,
-        "target_member_id": body.target_member_id,
+        "target_user_id": dst_id,
+        "target_member_id": dst_id,
     }
+
+
+# --- Subscription Pools (Primary Account Quota Pools) ---
+
+
+@router.get("/pools")
+def list_admin_pools(
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    with runtime.db.read_connection() as conn:
+        pools = conn.execute("SELECT * FROM subscription_pools ORDER BY id ASC").fetchall()
+        accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        acc_by_id = {int(a["id"]): a for a in accounts}
+        acc_by_pool: dict[int, list[sqlite3.Row]] = {}
+        for a in accounts:
+            if a["pool_id"] is not None:
+                acc_by_pool.setdefault(int(a["pool_id"]), []).append(a)
+
+        items = []
+        for p in pools:
+            pid = int(p["id"])
+            p_accs = acc_by_pool.get(pid, [])
+            prim_id = int(p["primary_account_id"]) if p["primary_account_id"] is not None else None
+            prim_acc = acc_by_id.get(prim_id) if prim_id is not None else None
+            items.append(
+                {
+                    "id": pid,
+                    "name": str(p["name"]),
+                    "plan_type": str(p["plan_type"]),
+                    "primary_account_id": prim_id,
+                    "primary_account_email": str(prim_acc["email"]) if prim_acc is not None else None,
+                    "color": str(p["color"]),
+                    "monthly_cost": float(p["monthly_cost"]) if p["monthly_cost"] is not None else None,
+                    "cost_currency": str(p["cost_currency"]),
+                    "cost_split_mode": str(p["cost_split_mode"]),
+                    "window_5h_token_limit": p["window_5h_token_limit"],
+                    "weekly_token_limit": p["weekly_token_limit"],
+                    "monthly_token_limit": p["monthly_token_limit"],
+                    "is_hidden": bool(p["is_hidden"]),
+                    "note": p["note"],
+                    "account_count": len(p_accs),
+                    "created_at": str(p["created_at"]),
+                    "updated_at": str(p["updated_at"]),
+                }
+            )
+    return {
+        "pools": items,
+        "plan_types": list(POOL_PLAN_TYPES),
+        "color_options": list(MEMBER_COLOR_TOKENS),
+    }
+
+
+@router.post("/pools")
+def create_admin_pool(
+    body: CreatePoolRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        color = body.color or _next_color(conn, "subscription_pools")
+        if color not in MEMBER_COLOR_TOKENS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的颜色标签")
+        if body.primary_account_id is not None:
+            acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
+            if acc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的主账号不存在")
+
+        note = body.note.strip() if body.note and body.note.strip() else None
+        cursor = conn.execute(
+            """
+            INSERT INTO subscription_pools (
+                name, plan_type, primary_account_id, color, monthly_cost, cost_currency,
+                cost_split_mode, window_5h_token_limit, weekly_token_limit, monthly_token_limit,
+                is_hidden, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                body.name,
+                body.plan_type,
+                body.primary_account_id,
+                color,
+                body.monthly_cost,
+                body.cost_currency,
+                body.cost_split_mode,
+                body.window_5h_token_limit,
+                body.weekly_token_limit,
+                body.monthly_token_limit,
+                note,
+                now_iso,
+                now_iso,
+            ),
+        )
+        pool_id = int(cursor.lastrowid)
+
+        # Keep primary account linked to this pool with bidirectional consistency.
+        if body.primary_account_id is not None:
+            _sync_pool_primary_account(
+                conn,
+                pool_id=pool_id,
+                primary_account_id=body.primary_account_id,
+                now_iso=now_iso,
+            )
+
+    return {"id": pool_id, "name": body.name, "plan_type": body.plan_type, "color": color}
+
+
+@router.patch("/pools/{pool_id}")
+def update_admin_pool(
+    pool_id: int,
+    body: UpdatePoolRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT * FROM subscription_pools WHERE id = ?", (pool_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该主账号订阅池")
+
+        updates: dict[str, object] = {"updated_at": now_iso}
+        if body.name is not None:
+            cleaned = body.name.strip()
+            if not cleaned:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="订阅池名称不能为空")
+            updates["name"] = cleaned
+        if body.plan_type is not None:
+            updates["plan_type"] = body.plan_type
+        if body.color is not None:
+            if body.color not in MEMBER_COLOR_TOKENS:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的颜色标签")
+            updates["color"] = body.color
+
+        if body.clear_primary_account:
+            updates["primary_account_id"] = None
+        elif body.primary_account_id is not None:
+            acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
+            if acc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的主账号不存在")
+            updates["primary_account_id"] = body.primary_account_id
+
+        if body.clear_monthly_cost:
+            updates["monthly_cost"] = None
+        elif body.monthly_cost is not None:
+            updates["monthly_cost"] = body.monthly_cost
+        if body.cost_currency is not None:
+            updates["cost_currency"] = body.cost_currency
+        if body.cost_split_mode is not None:
+            updates["cost_split_mode"] = body.cost_split_mode
+
+        if body.clear_window_5h_token_limit:
+            updates["window_5h_token_limit"] = None
+        elif body.window_5h_token_limit is not None:
+            updates["window_5h_token_limit"] = body.window_5h_token_limit
+
+        if body.clear_weekly_token_limit:
+            updates["weekly_token_limit"] = None
+        elif body.weekly_token_limit is not None:
+            updates["weekly_token_limit"] = body.weekly_token_limit
+
+        if body.clear_monthly_token_limit:
+            updates["monthly_token_limit"] = None
+        elif body.monthly_token_limit is not None:
+            updates["monthly_token_limit"] = body.monthly_token_limit
+
+        if body.is_hidden is not None:
+            updates["is_hidden"] = 1 if body.is_hidden else 0
+
+        if body.clear_note:
+            updates["note"] = None
+        elif body.note is not None:
+            updates["note"] = body.note.strip() or None
+
+        assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+        conn.execute(f"UPDATE subscription_pools SET {assignments} WHERE id = ?", [*updates.values(), pool_id])
+
+        if body.clear_primary_account:
+            _sync_pool_primary_account(
+                conn,
+                pool_id=pool_id,
+                primary_account_id=None,
+                now_iso=now_iso,
+            )
+        elif body.primary_account_id is not None:
+            _sync_pool_primary_account(
+                conn,
+                pool_id=pool_id,
+                primary_account_id=body.primary_account_id,
+                now_iso=now_iso,
+            )
+
+    return {"ok": True, "pool_id": pool_id}
+
+
+@router.delete("/pools/{pool_id}")
+def delete_admin_pool(
+    pool_id: int,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT id FROM subscription_pools WHERE id = ?", (pool_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该主账号订阅池")
+        detached = conn.execute("UPDATE accounts SET pool_id = NULL WHERE pool_id = ?", (pool_id,)).rowcount
+        conn.execute("DELETE FROM subscription_pools WHERE id = ?", (pool_id,))
+    return {"ok": True, "deleted_pool_id": pool_id, "detached_accounts": detached}
+
+
+# --- Google Accounts (Decoupled from Users; linked to Subscription Pools) ---
+
+
+@router.get("/accounts")
+def list_admin_accounts(
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    tz = runtime.settings.timezone
+    now = datetime.now(tz)
+
+    with runtime.db.read_connection() as conn:
+        accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        pools = {int(p["id"]): p for p in conn.execute("SELECT * FROM subscription_pools").fetchall()}
+        users = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
+        devices = conn.execute("SELECT * FROM devices").fetchall()
+
+        dev_count_by_acc: dict[int, int] = {}
+        for d in devices:
+            eff = _effective_account_id(d)
+            if eff is not None:
+                dev_count_by_acc[eff] = dev_count_by_acc.get(eff, 0) + 1
+
+        items = []
+        for a in accounts:
+            aid = int(a["id"])
+            pid = int(a["pool_id"]) if a["pool_id"] is not None else None
+            prow = pools.get(pid) if pid is not None else None
+            duid = int(a["default_user_id"]) if a["default_user_id"] is not None else None
+            durow = users.get(duid) if duid is not None else None
+            items.append(
+                {
+                    "id": aid,
+                    "email": str(a["email"]),
+                    "account_name": a["account_name"],
+                    "label": a["label"],
+                    "display_name": _account_display_name(a, is_admin=True),
+                    "role": str(a["role"]),
+                    "pool_id": pid,
+                    "pool_name": str(prow["name"]) if prow is not None else None,
+                    "pool_color": str(prow["color"]) if prow is not None else None,
+                    "default_user_id": duid,
+                    "default_user_name": str(durow["name"]) if durow is not None else None,
+                    "detected_tier_id": a["detected_tier_id"],
+                    "detected_tier_name": a["detected_tier_name"],
+                    "live_quota": _parse_account_live_quota(a, current=now, tz=tz, is_admin=True),
+                    "device_count": dev_count_by_acc.get(aid, 0),
+                    "first_seen_at": str(a["first_seen_at"]),
+                    "last_seen_at": str(a["last_seen_at"]),
+                }
+            )
+    return {"accounts": items, "role_options": list(ACCOUNT_ROLES)}
+
+
+@router.post("/accounts")
+def create_admin_account(
+    body: CreateAccountRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        dup = conn.execute("SELECT id FROM accounts WHERE email = ?", (body.email,)).fetchone()
+        if dup is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该邮箱账号已存在")
+        if body.pool_id is not None:
+            if conn.execute("SELECT id FROM subscription_pools WHERE id = ?", (body.pool_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标主账号订阅池不存在")
+        if body.default_user_id is not None:
+            if conn.execute("SELECT id FROM users WHERE id = ?", (body.default_user_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的默认使用人不存在")
+
+        label = body.label.strip() if body.label and body.label.strip() else None
+        cursor = conn.execute(
+            """
+            INSERT INTO accounts (
+                email, account_name, label, role, pool_id, default_user_id,
+                detected_tier_id, detected_tier_name, last_quota_json,
+                quota_observed_at, quota_observed_device_id,
+                first_seen_at, last_seen_at, created_at, updated_at
+            ) VALUES (?, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
+            """,
+            (body.email, label, body.role, body.pool_id, body.default_user_id, now_iso, now_iso, now_iso, now_iso),
+        )
+        aid = int(cursor.lastrowid)
+
+        if body.role == "primary" and body.pool_id is not None:
+            _sync_pool_primary_account(
+                conn,
+                pool_id=body.pool_id,
+                primary_account_id=aid,
+                now_iso=now_iso,
+            )
+
+    return {"id": aid, "email": body.email, "role": body.role, "pool_id": body.pool_id}
+
+
+@router.patch("/accounts/{account_id}")
+def update_admin_account(
+    account_id: int,
+    body: UpdateAccountRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    now_iso = datetime.now(runtime.settings.timezone).isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该账号")
+
+        updates: dict[str, object] = {"updated_at": now_iso}
+        if body.clear_label:
+            updates["label"] = None
+        elif body.label is not None:
+            updates["label"] = body.label.strip() or None
+
+        next_role = str(existing["role"])
+        if body.role is not None:
+            updates["role"] = body.role
+            next_role = body.role
+
+        next_pool_id = int(existing["pool_id"]) if existing["pool_id"] is not None else None
+        if body.clear_pool:
+            updates["pool_id"] = None
+            next_pool_id = None
+        elif body.pool_id is not None:
+            if conn.execute("SELECT id FROM subscription_pools WHERE id = ?", (body.pool_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标主账号订阅池不存在")
+            updates["pool_id"] = body.pool_id
+            next_pool_id = body.pool_id
+
+        if body.clear_default_user:
+            updates["default_user_id"] = None
+        elif body.default_user_id is not None:
+            if conn.execute("SELECT id FROM users WHERE id = ?", (body.default_user_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标使用人不存在")
+            updates["default_user_id"] = body.default_user_id
+
+        assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+        conn.execute(f"UPDATE accounts SET {assignments} WHERE id = ?", [*updates.values(), account_id])
+
+        # Synchronize primary_account_id and demote any displaced primary account cleanly.
+        old_pool_id = int(existing["pool_id"]) if existing["pool_id"] is not None else None
+        if old_pool_id is not None and (old_pool_id != next_pool_id or next_role != "primary"):
+            conn.execute(
+                "UPDATE subscription_pools SET primary_account_id = NULL, updated_at = ? WHERE id = ? AND primary_account_id = ?",
+                (now_iso, old_pool_id, account_id),
+            )
+        if next_role == "primary" and next_pool_id is not None:
+            _sync_pool_primary_account(
+                conn,
+                pool_id=next_pool_id,
+                primary_account_id=account_id,
+                now_iso=now_iso,
+            )
+
+    return {"ok": True, "account_id": account_id, "role": next_role, "pool_id": next_pool_id}
+
+
+@router.delete("/accounts/{account_id}")
+def delete_admin_account(
+    account_id: int,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该账号")
+
+        # Merge any ledger rows referencing this account back to account_id = 0 to keep totals conserved.
+        conn.execute(
+            """
+            INSERT INTO account_usage_hourly (
+                device_id, account_id, bucket_start, date_key, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, 0, bucket_start, date_key, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM account_usage_hourly
+            WHERE account_id = ?
+            ON CONFLICT(device_id, account_id, bucket_start, source, model_key) DO UPDATE SET
+                input_tokens = account_usage_hourly.input_tokens + excluded.input_tokens,
+                output_tokens = account_usage_hourly.output_tokens + excluded.output_tokens,
+                cache_read_tokens = account_usage_hourly.cache_read_tokens + excluded.cache_read_tokens,
+                total_tokens = account_usage_hourly.total_tokens + excluded.total_tokens,
+                responses = account_usage_hourly.responses + excluded.responses,
+                tool_calls = account_usage_hourly.tool_calls + excluded.tool_calls
+            """,
+            (account_id,),
+        )
+        conn.execute("DELETE FROM account_usage_hourly WHERE account_id = ?", (account_id,))
+
+        conn.execute(
+            """
+            INSERT INTO account_usage_daily (
+                device_id, account_id, date, source, model_key, model, display_name,
+                input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            )
+            SELECT device_id, 0, date, source, model_key, model, display_name,
+                   input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+            FROM account_usage_daily
+            WHERE account_id = ?
+            ON CONFLICT(device_id, account_id, date, source, model_key) DO UPDATE SET
+                input_tokens = account_usage_daily.input_tokens + excluded.input_tokens,
+                output_tokens = account_usage_daily.output_tokens + excluded.output_tokens,
+                cache_read_tokens = account_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
+                total_tokens = account_usage_daily.total_tokens + excluded.total_tokens,
+                responses = account_usage_daily.responses + excluded.responses,
+                tool_calls = account_usage_daily.tool_calls + excluded.tool_calls
+            """,
+            (account_id,),
+        )
+        conn.execute("DELETE FROM account_usage_daily WHERE account_id = ?", (account_id,))
+
+        conn.execute(
+            """
+            INSERT INTO account_prompts_hourly (device_id, account_id, bucket_start, date_key, source, user_prompts)
+            SELECT device_id, 0, bucket_start, date_key, source, user_prompts
+            FROM account_prompts_hourly
+            WHERE account_id = ?
+            ON CONFLICT(device_id, account_id, bucket_start, source) DO UPDATE SET
+                user_prompts = account_prompts_hourly.user_prompts + excluded.user_prompts
+            """,
+            (account_id,),
+        )
+        conn.execute("DELETE FROM account_prompts_hourly WHERE account_id = ?", (account_id,))
+
+        conn.execute(
+            """
+            INSERT INTO account_prompts_daily (device_id, account_id, date, source, user_prompts)
+            SELECT device_id, 0, date, source, user_prompts
+            FROM account_prompts_daily
+            WHERE account_id = ?
+            ON CONFLICT(device_id, account_id, date, source) DO UPDATE SET
+                user_prompts = account_prompts_daily.user_prompts + excluded.user_prompts
+            """,
+            (account_id,),
+        )
+        conn.execute("DELETE FROM account_prompts_daily WHERE account_id = ?", (account_id,))
+
+        conn.execute("UPDATE subscription_pools SET primary_account_id = NULL WHERE primary_account_id = ?", (account_id,))
+        conn.execute(
+            "UPDATE devices SET observed_account_id = NULL, account_email = NULL, account_name = NULL WHERE observed_account_id = ?",
+            (account_id,),
+        )
+        conn.execute("UPDATE devices SET manual_account_id = NULL WHERE manual_account_id = ?", (account_id,))
+        conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+
+    return {"ok": True, "deleted_account_id": account_id}
+
+
+# --- Devices (Assign User & Account independently) ---
 
 
 @router.get("/devices")
@@ -314,34 +900,60 @@ def list_admin_devices(
     with runtime.db.read_connection() as conn:
         settings_row = get_app_settings(conn)
         online_cutoff = now - timedelta(minutes=int(settings_row["online_threshold_minutes"] or 15))
-        members = {int(m["id"]): m for m in conn.execute("SELECT * FROM members").fetchall()}
-        devices = conn.execute("SELECT * FROM devices ORDER BY last_received_at DESC").fetchall()
-        dev_by_member: dict[int, list] = {}
-        for d in devices:
-            dev_by_member.setdefault(int(d["member_id"]), []).append(d)
+        users = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
+        accounts = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
+        pools = {int(p["id"]): p for p in conn.execute("SELECT * FROM subscription_pools").fetchall()}
+        devices = conn.execute("SELECT * FROM devices ORDER BY (user_id IS NOT NULL) ASC, last_received_at DESC").fetchall()
+
+        unassigned_ledger_by_dev = {
+            str(r["device_id"]): int(r["tot"] or 0)
+            for r in conn.execute(
+                "SELECT device_id, SUM(total_tokens) AS tot FROM account_usage_daily WHERE account_id = 0 GROUP BY device_id"
+            ).fetchall()
+        }
 
         items = []
         for d in devices:
-            mid = int(d["member_id"])
-            mrow = members[mid]
+            did = str(d["device_id"])
+            uid = int(d["user_id"]) if d["user_id"] is not None else None
+            urow = users.get(uid) if uid is not None else None
+            obs_id = int(d["observed_account_id"]) if d["observed_account_id"] is not None else None
+            man_id = int(d["manual_account_id"]) if d["manual_account_id"] is not None else None
+            eff_id = man_id if man_id is not None else obs_id
+            obs_acc = accounts.get(obs_id) if obs_id is not None else None
+            eff_acc = accounts.get(eff_id) if eff_id is not None else None
+            pid = int(eff_acc["pool_id"]) if (eff_acc is not None and eff_acc["pool_id"] is not None) else None
+            prow = pools.get(pid) if pid is not None else None
+
             last_dt = _parse_iso(d["last_received_at"], tz)
             items.append(
                 {
-                    "device_id": d["device_id"],
-                    "member_id": mid,
-                    "member_name": _member_display_label(mrow, dev_by_member.get(mid, [])),
-                    "member_color": str(mrow["color"]),
-                    "manual_member_override": bool(d["manual_member_override"]),
+                    "device_id": did,
+                    "user_id": uid,
+                    "user_name": str(urow["name"]) if urow is not None else None,
+                    "user_color": str(urow["color"]) if urow is not None else None,
+                    "member_id": uid,
+                    "member_name": str(urow["name"]) if urow is not None else "待分配设备",
+                    "custom_label": d["custom_label"],
                     "label": d["label"],
-                    "display_name": d["label"] or d["hostname"],
+                    "display_name": _device_display_name(d),
                     "hostname": d["hostname"],
                     "platform": d["platform"],
                     "os_version": d["os_version"],
                     "arch": d["arch"],
                     "client_kind": d["client_kind"],
                     "client_version": d["client_version"],
-                    "account_email": d["account_email"],
+                    "member_display_name": d["member_display_name"],
+                    "observed_account_id": obs_id,
+                    "observed_account_email": str(obs_acc["email"]) if obs_acc is not None else None,
+                    "manual_account_id": man_id,
+                    "effective_account_id": eff_id,
+                    "account_email": str(eff_acc["email"]) if eff_acc is not None else None,
+                    "account_role": str(eff_acc["role"]) if eff_acc is not None else "unknown",
                     "account_source": d["account_source"],
+                    "pool_id": pid,
+                    "pool_name": str(prow["name"]) if prow is not None else None,
+                    "unassigned_account_tokens": unassigned_ledger_by_dev.get(did, 0),
                     "last_received_at": d["last_received_at"],
                     "last_trigger": d["last_trigger"],
                     "is_online": last_dt is not None and last_dt >= online_cutoff,
@@ -351,30 +963,83 @@ def list_admin_devices(
 
 
 @router.patch("/devices/{device_id}")
-def rebind_admin_device(
+def update_admin_device(
     device_id: str,
-    body: RebindDeviceRequest,
+    body: UpdateDeviceRequest,
     request: Request,
     _: SessionClaims = Depends(require_admin),
 ) -> dict[str, object]:
     runtime = get_runtime(request)
     with runtime.db.write_connection() as conn:
-        dev = conn.execute("SELECT member_id FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        dev = conn.execute(
+            "SELECT user_id, observed_account_id, manual_account_id FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
         if dev is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该设备")
-        target = conn.execute("SELECT id FROM members WHERE id = ?", (body.member_id,)).fetchone()
-        if target is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标成员不存在")
 
-        old_member_id = int(dev["member_id"])
-        conn.execute(
-            "UPDATE devices SET member_id = ?, manual_member_override = ? WHERE device_id = ?",
-            (body.member_id, 1 if body.manual_override else 0, device_id),
-        )
-        if old_member_id != body.member_id:
-            _cleanup_orphaned_fallback_member(conn, old_member_id)
+        updates: dict[str, object] = {}
+        target_user_id = body.user_id if body.user_id is not None else body.member_id
+        if body.clear_user:
+            updates["user_id"] = None
+        elif target_user_id is not None:
+            if conn.execute("SELECT id FROM users WHERE id = ?", (target_user_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标使用人不存在")
+            updates["user_id"] = target_user_id
 
-    return {"ok": True, "device_id": device_id, "member_id": body.member_id}
+        if body.clear_custom_label:
+            updates["custom_label"] = None
+        elif body.custom_label is not None:
+            updates["custom_label"] = body.custom_label.strip() or None
+
+        account_changed = False
+        next_manual_acc = int(dev["manual_account_id"]) if dev["manual_account_id"] is not None else None
+        obs_acc = int(dev["observed_account_id"]) if dev["observed_account_id"] is not None else None
+
+        if body.clear_manual_account:
+            updates["manual_account_id"] = None
+            next_manual_acc = None
+            account_changed = True
+        elif body.manual_account_id is not None:
+            if conn.execute("SELECT id FROM accounts WHERE id = ?", (body.manual_account_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标账号不存在")
+            updates["manual_account_id"] = body.manual_account_id
+            next_manual_acc = body.manual_account_id
+            account_changed = True
+
+        if updates:
+            assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+            conn.execute(f"UPDATE devices SET {assignments} WHERE device_id = ?", [*updates.values(), device_id])
+
+        reattributed_rows = 0
+        next_effective_acc = next_manual_acc if next_manual_acc is not None else (obs_acc or 0)
+        if account_changed or body.apply_history_mode:
+            if body.history_mode == "reassign_all" and next_effective_acc <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="当前设备尚无生效账号，无法执行全量历史重归",
+                )
+            reattributed_rows = reattribute_device_account_history(
+                conn,
+                device_id=device_id,
+                target_account_id=next_effective_acc,
+                history_mode=body.history_mode,
+            )
+
+        refreshed = conn.execute(
+            "SELECT user_id, observed_account_id, manual_account_id FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "user_id": refreshed["user_id"],
+        "member_id": refreshed["user_id"],
+        "manual_account_id": refreshed["manual_account_id"],
+        "effective_account_id": refreshed["manual_account_id"] or refreshed["observed_account_id"],
+        "reattributed_rows": reattributed_rows,
+    }
 
 
 @router.delete("/devices/{device_id}")
@@ -385,13 +1050,14 @@ def delete_admin_device(
 ) -> dict[str, object]:
     runtime = get_runtime(request)
     with runtime.db.write_connection() as conn:
-        dev = conn.execute("SELECT member_id FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        dev = conn.execute("SELECT device_id FROM devices WHERE device_id = ?", (device_id,)).fetchone()
         if dev is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该设备")
-        old_member_id = int(dev["member_id"])
         conn.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
-        _cleanup_orphaned_fallback_member(conn, old_member_id)
     return {"ok": True, "deleted_device_id": device_id}
+
+
+# --- Push Tokens & Audit Logs ---
 
 
 @router.get("/tokens")
@@ -403,28 +1069,22 @@ def list_admin_tokens(
     with runtime.db.read_connection() as conn:
         settings_row = get_app_settings(conn)
         group_token = str(settings_row["group_ingest_token"])
-        members = {int(m["id"]): m for m in conn.execute("SELECT * FROM members").fetchall()}
-        devices = conn.execute("SELECT * FROM devices").fetchall()
-        dev_by_member: dict[int, list] = {}
-        for d in devices:
-            dev_by_member.setdefault(int(d["member_id"]), []).append(d)
+        users = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
 
         rows = conn.execute("SELECT * FROM push_tokens ORDER BY id DESC").fetchall()
         tokens = []
         for r in rows:
-            mid = int(r["bound_member_id"]) if r["bound_member_id"] is not None else None
-            member_name = (
-                _member_display_label(members[mid], dev_by_member.get(mid, []))
-                if mid is not None and mid in members
-                else None
-            )
+            uid = int(r["bound_user_id"]) if r["bound_user_id"] is not None else None
+            user_name = str(users[uid]["name"]) if (uid is not None and uid in users) else None
             tokens.append(
                 {
                     "id": int(r["id"]),
                     "name": str(r["name"]),
                     "token_prefix": str(r["token_prefix"]),
-                    "bound_member_id": mid,
-                    "bound_member_name": member_name,
+                    "bound_user_id": uid,
+                    "bound_user_name": user_name,
+                    "bound_member_id": uid,
+                    "bound_member_name": user_name,
                     "revoked_at": r["revoked_at"],
                     "last_used_at": r["last_used_at"],
                     "created_at": str(r["created_at"]),
@@ -449,6 +1109,7 @@ def create_admin_token(
     if not name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="密钥名称不能为空")
 
+    bound_uid = body.resolved_bound_user_id()
     raw_token = generate_token(prefix="agym_")
     digest = hash_token(raw_token)
     prefix = token_preview(raw_token)
@@ -456,16 +1117,15 @@ def create_admin_token(
     with runtime.db.write_connection() as conn:
         settings_row = get_app_settings(conn)
         group_name = str(settings_row["group_name"])
-        if body.bound_member_id is not None:
-            row = conn.execute("SELECT id FROM members WHERE id = ?", (body.bound_member_id,)).fetchone()
-            if row is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="绑定的成员不存在")
+        if bound_uid is not None:
+            if conn.execute("SELECT id FROM users WHERE id = ?", (bound_uid,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="绑定的使用人不存在")
         cursor = conn.execute(
             """
-            INSERT INTO push_tokens (name, token_hash, token_prefix, bound_member_id, created_at)
+            INSERT INTO push_tokens (name, token_hash, token_prefix, bound_user_id, created_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (name, digest, prefix, body.bound_member_id, now_iso),
+            (name, digest, prefix, bound_uid, now_iso),
         )
         token_id = int(cursor.lastrowid)
 
@@ -485,7 +1145,8 @@ def create_admin_token(
         "name": name,
         "token": raw_token,
         "token_prefix": prefix,
-        "bound_member_id": body.bound_member_id,
+        "bound_user_id": bound_uid,
+        "bound_member_id": bound_uid,
         "import_uri": import_uri,
         "linux_import_command": f"agy-usage sync import '{import_uri}' --push",
         "created_at": now_iso,
@@ -542,13 +1203,15 @@ def list_admin_events(
     with runtime.db.read_connection() as conn:
         rows = conn.execute(
             """
-            SELECT e.event_id, e.device_id, e.member_id, e.trigger, e.sent_at,
+            SELECT e.event_id, e.device_id, e.user_id, e.account_id, e.trigger, e.sent_at,
                    e.received_at, e.status, e.token_label,
-                   COALESCE(d.label, d.hostname, e.device_id) AS device_name,
-                   COALESCE(m.custom_name, m.display_name, m.account_name, m.canonical_email) AS member_name
+                   COALESCE(d.custom_label, d.label, d.hostname, e.device_id) AS device_name,
+                   u.name AS user_name,
+                   a.email AS account_email
             FROM ingest_events e
             LEFT JOIN devices d ON d.device_id = e.device_id
-            LEFT JOIN members m ON m.id = e.member_id
+            LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN accounts a ON a.id = e.account_id
             ORDER BY e.received_at DESC
             LIMIT ?
             """,

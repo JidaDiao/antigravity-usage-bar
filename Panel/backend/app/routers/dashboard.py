@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.db import get_app_settings
 from app.deps import get_runtime, require_viewer
-from app.queries import build_member_detail, build_overview
+from app.queries import build_overview, build_pool_detail, build_user_detail
 from app.security import SessionClaims
 
 
@@ -37,9 +37,10 @@ def get_overview(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.get("/members/{member_id}")
-def get_member_detail(
-    member_id: int,
+@router.get("/users/{user_id}")
+@router.get("/members/{user_id}")
+def get_user_detail(
+    user_id: int,
     request: Request,
     range_key: str = Query(default="today", alias="range"),
     source: str = Query(default="all"),
@@ -50,9 +51,9 @@ def get_member_detail(
     runtime = get_runtime(request)
     try:
         with runtime.db.read_connection() as conn:
-            detail = build_member_detail(
+            detail = build_user_detail(
                 conn,
-                member_id=member_id,
+                user_id=user_id,
                 range_key=range_key,
                 source_filter=source,
                 from_date=from_date,
@@ -64,7 +65,38 @@ def get_member_detail(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     if detail is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该成员")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该使用人")
+    return detail
+
+
+@router.get("/pools/{pool_id}")
+def get_pool_detail(
+    pool_id: int,
+    request: Request,
+    range_key: str = Query(default="today", alias="range"),
+    source: str = Query(default="all"),
+    from_date: str | None = Query(default=None, alias="from"),
+    to_date: str | None = Query(default=None, alias="to"),
+    claims: SessionClaims = Depends(require_viewer),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    try:
+        with runtime.db.read_connection() as conn:
+            detail = build_pool_detail(
+                conn,
+                pool_id=pool_id,
+                range_key=range_key,
+                source_filter=source,
+                from_date=from_date,
+                to_date=to_date,
+                is_admin=(claims.role == "admin"),
+                tz=runtime.settings.timezone,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该主账号订阅池")
     return detail
 
 

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 
 
 def _validate_iso8601(value: str) -> str:
@@ -21,11 +23,84 @@ def _validate_iso8601(value: str) -> str:
     return cleaned
 
 
+def _try_clean_iso8601(value: Any, *, max_length: int = 64) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_length:
+        return None
+    try:
+        datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return cleaned
+
+
+def _parse_iso_for_compare(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else None
+
+
+def _try_clean_optional_str(value: Any, *, max_length: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_length]
+
+
+class AccountQuotaBucketPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    bucket_id: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=128)
+    window: str = Field(default="unknown", min_length=1, max_length=32)
+    remaining_fraction: float = Field(ge=0.0, le=1.0)
+    reset_time: str | None = Field(default=None, max_length=64)
+
+    @field_validator("bucket_id", "label", "window")
+    @classmethod
+    def strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("field cannot be empty")
+        return cleaned
+
+    @field_validator("reset_time")
+    @classmethod
+    def validate_reset_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _try_clean_iso8601(value, max_length=64)
+
+
+class AccountQuotaSnapshotPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    observed_at: str
+    source: str = Field(default="live", max_length=32)
+    buckets: list[AccountQuotaBucketPayload] = Field(default_factory=list, max_length=64)
+
+    @field_validator("observed_at")
+    @classmethod
+    def validate_observed_at(cls, value: str) -> str:
+        return _validate_iso8601(value)
+
+
 class AccountPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     name: str = Field(min_length=1, max_length=200)
     email: str = Field(min_length=3, max_length=320)
+    tier_id: str | None = Field(default=None, max_length=128)
+    tier_name: str | None = Field(default=None, max_length=128)
+    quota: AccountQuotaSnapshotPayload | None = None
 
     @field_validator("name", "email")
     @classmethod
@@ -34,6 +109,82 @@ class AccountPayload(BaseModel):
         if not cleaned:
             raise ValueError("value cannot be empty")
         return cleaned
+
+    @field_validator("tier_id", "tier_name", mode="before")
+    @classmethod
+    def normalize_optional(cls, value: Any) -> str | None:
+        # Optional tier hints must degrade gracefully and never reject a token push.
+        return _try_clean_optional_str(value, max_length=128)
+
+    @field_validator("quota", mode="before")
+    @classmethod
+    def coerce_quota_gracefully(cls, value: Any) -> Any:
+        """
+        Best-effort sanitization of optional local quota snapshots.
+        Any unexpected field shape degrades to None (or drops invalid buckets) so token ingestion never fails with 422.
+        """
+        if value is None or isinstance(value, AccountQuotaSnapshotPayload):
+            return value
+        if not isinstance(value, dict):
+            return None
+
+        observed_at = _try_clean_iso8601(value.get("observed_at"), max_length=64)
+        raw_buckets = value.get("buckets")
+        if observed_at is None or not isinstance(raw_buckets, list):
+            return None
+
+        source = _try_clean_optional_str(value.get("source"), max_length=32) or "live"
+        merged: list[dict[str, Any]] = []
+        idx_by_key: dict[tuple[str, str], int] = {}
+
+        for item in raw_buckets:
+            if not isinstance(item, dict):
+                continue
+            bucket_id = _try_clean_optional_str(item.get("bucket_id"), max_length=128)
+            label = _try_clean_optional_str(item.get("label"), max_length=128)
+            window = _try_clean_optional_str(item.get("window"), max_length=32) or "unknown"
+            frac = item.get("remaining_fraction")
+            if not bucket_id or not label or not isinstance(frac, (int, float)) or isinstance(frac, bool):
+                continue
+            if not math.isfinite(frac):
+                continue
+            clamped = round(min(max(float(frac), 0.0), 1.0), 4)
+            reset_time = _try_clean_iso8601(item.get("reset_time"), max_length=64)
+
+            key = (bucket_id, window)
+            if key in idx_by_key:
+                existing = merged[idx_by_key[key]]
+                existing["remaining_fraction"] = min(existing["remaining_fraction"], clamped)
+                if reset_time:
+                    if not existing["reset_time"]:
+                        existing["reset_time"] = reset_time
+                    else:
+                        new_dt = _parse_iso_for_compare(reset_time)
+                        old_dt = _parse_iso_for_compare(existing["reset_time"])
+                        if new_dt is not None and old_dt is not None:
+                            if new_dt < old_dt:
+                                existing["reset_time"] = reset_time
+                        elif reset_time < existing["reset_time"]:
+                            existing["reset_time"] = reset_time
+            elif len(merged) < 64:
+                idx_by_key[key] = len(merged)
+                merged.append(
+                    {
+                        "bucket_id": bucket_id,
+                        "label": label,
+                        "window": window,
+                        "remaining_fraction": clamped,
+                        "reset_time": reset_time,
+                    }
+                )
+
+        if not merged:
+            return None
+        return {
+            "observed_at": observed_at,
+            "source": source,
+            "buckets": merged,
+        }
 
 
 class DevicePayload(BaseModel):
@@ -277,6 +428,7 @@ class RemoteUsagePushPayload(BaseModel):
 
 # --- Admin & Auth Request Schemas ---
 
+
 class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
     require_admin: bool = False
@@ -300,27 +452,138 @@ class UpdateSettingsRequest(BaseModel):
     new_admin_password: str | None = Field(default=None, min_length=6, max_length=128)
 
 
-class UpdateMemberRequest(BaseModel):
+class CreateUserRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    color: str | None = Field(default=None, max_length=24)
+    daily_token_limit: int | None = Field(default=None, ge=0)
+    monthly_token_limit: int | None = Field(default=None, ge=0)
+    note: str | None = Field(default=None, max_length=240)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("name cannot be empty")
+        return cleaned
+
+
+class UpdateUserRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    # Compatibility alias for legacy custom_name clients
     custom_name: str | None = Field(default=None, max_length=80)
-    clear_custom_name: bool = False
     color: str | None = Field(default=None, max_length=24)
     daily_token_limit: int | None = Field(default=None, ge=0)
     clear_daily_token_limit: bool = False
     monthly_token_limit: int | None = Field(default=None, ge=0)
     clear_monthly_token_limit: bool = False
     is_hidden: bool | None = None
+    note: str | None = Field(default=None, max_length=240)
+    clear_note: bool = False
 
 
-class MergeMembersRequest(BaseModel):
-    source_member_id: int
-    target_member_id: int
+class MergeUsersRequest(BaseModel):
+    source_user_id: int | None = None
+    target_user_id: int | None = None
+    # Compatibility aliases
+    source_member_id: int | None = None
+    target_member_id: int | None = None
+
+    def resolved_pair(self) -> tuple[int, int]:
+        src = self.source_user_id if self.source_user_id is not None else self.source_member_id
+        dst = self.target_user_id if self.target_user_id is not None else self.target_member_id
+        if src is None or dst is None:
+            raise ValueError("source_user_id and target_user_id are required")
+        return src, dst
 
 
-class RebindDeviceRequest(BaseModel):
-    member_id: int
-    manual_override: bool = True
+class CreatePoolRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    plan_type: Literal["ultra", "pro", "free", "custom"] = "ultra"
+    primary_account_id: int | None = None
+    color: str | None = Field(default=None, max_length=24)
+    monthly_cost: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    cost_currency: Literal["USD", "CNY"] = "USD"
+    cost_split_mode: Literal["total_tokens", "weighted_usage"] = "total_tokens"
+    window_5h_token_limit: int | None = Field(default=None, ge=0)
+    weekly_token_limit: int | None = Field(default=None, ge=0)
+    monthly_token_limit: int | None = Field(default=None, ge=0)
+    note: str | None = Field(default=None, max_length=240)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("pool name cannot be empty")
+        return cleaned
+
+
+class UpdatePoolRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    plan_type: Literal["ultra", "pro", "free", "custom"] | None = None
+    primary_account_id: int | None = None
+    clear_primary_account: bool = False
+    color: str | None = Field(default=None, max_length=24)
+    monthly_cost: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    clear_monthly_cost: bool = False
+    cost_currency: Literal["USD", "CNY"] | None = None
+    cost_split_mode: Literal["total_tokens", "weighted_usage"] | None = None
+    window_5h_token_limit: int | None = Field(default=None, ge=0)
+    clear_window_5h_token_limit: bool = False
+    weekly_token_limit: int | None = Field(default=None, ge=0)
+    clear_weekly_token_limit: bool = False
+    monthly_token_limit: int | None = Field(default=None, ge=0)
+    clear_monthly_token_limit: bool = False
+    is_hidden: bool | None = None
+    note: str | None = Field(default=None, max_length=240)
+    clear_note: bool = False
+
+
+class CreateAccountRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    label: str | None = Field(default=None, max_length=80)
+    role: Literal["primary", "family_member", "standalone", "unknown"] = "unknown"
+    pool_id: int | None = None
+    default_user_id: int | None = None
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("邮箱格式无效")
+        return cleaned
+
+
+class UpdateAccountRequest(BaseModel):
+    label: str | None = Field(default=None, max_length=80)
+    clear_label: bool = False
+    role: Literal["primary", "family_member", "standalone", "unknown"] | None = None
+    pool_id: int | None = None
+    clear_pool: bool = False
+    default_user_id: int | None = None
+    clear_default_user: bool = False
+
+
+class UpdateDeviceRequest(BaseModel):
+    user_id: int | None = None
+    clear_user: bool = False
+    # Compatibility alias
+    member_id: int | None = None
+    custom_label: str | None = Field(default=None, max_length=128)
+    clear_custom_label: bool = False
+    manual_account_id: int | None = None
+    clear_manual_account: bool = False
+    history_mode: Literal["future_only", "backfill_unassigned", "reassign_all"] = "future_only"
+    apply_history_mode: bool = False
 
 
 class CreatePushTokenRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    bound_user_id: int | None = None
+    # Compatibility alias
     bound_member_id: int | None = None
+
+    def resolved_bound_user_id(self) -> int | None:
+        return self.bound_user_id if self.bound_user_id is not None else self.bound_member_id
