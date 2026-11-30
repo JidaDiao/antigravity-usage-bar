@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>macOS 15+ 原生 SwiftUI</code> · <code>Linux 终端 256 色 TUI &amp; CLI</code> · <code>纯本地只读</code> · <code>零第三方依赖</code>
+  <code>macOS 15+ 原生 SwiftUI</code> · <code>Linux 终端 256 色 TUI &amp; CLI</code> · <code>默认纯本地只读</code> · <code>可选自托管拼车看板</code>
 </p>
 
 ---
@@ -60,7 +60,7 @@
 - **任务与子 Agent 调用过程可查**：只读结合 `conversation_summaries.db` 获取真实会话标题与父子关系，自动将子 Agent 归入所属主任务汇总（无重复计数）；点击/回车可展开逐轮调用明细（时间、`#step`、模型、入/出/缓 Token 及去重工具列表）。
 - **原生双端体验**：macOS 采用 SwiftUI + AppKit 状态栏 + ServiceManagement，面板跟随系统深浅色；Linux 采用单文件 Python 3（仅用标准库 `curses` + `sqlite3`），无第三方依赖，自适应宽屏/竖排/窄终端与 SSH 远程连接。
 - **本机账号显示与隐私安全**：通过本机回环读取当前运行的 Antigravity 显示名与邮箱（App 与 CLI 共用同一登录账号，用量统计仍按 App / CLI 独立拆分）；默认全部用量日志与数据库仅在本地只读处理、不上传外部服务器。
-- **可选远程定期推送（家庭组/多机看板）**：默认关闭；可在 macOS 设置页或 Linux `agy-usage sync` 中填写自建服务器接收地址（支持 HTTPS / 内网 HTTP 与可选 Bearer Token），按周期推送聚合后的 Token 用量（窗口汇总 + 48 小时/90 天时间桶，不含任务标题与对话内容）、账号与机器信息。完整接口与 JSON 格式见 [远程用量推送协议规范](docs/remote-push-protocol.md)，仓库内同时提供开箱即用的自托管拼车看板服务，详见 [Antigravity 拼车面板](Panel/README.md)。
+- **可选远程推送与自托管拼车看板**：默认关闭、纯本地运行；开启后可在 macOS 设置页或 Linux `agy-usage sync` 中向自建服务器定时推送聚合后的 Token 用量（窗口汇总 + 48 小时/90 天时间桶，不含任务标题与对话内容）、账号与设备信息及可选的本机实时余量快照。仓库内置开箱即用的轻量看板服务，详见下方 [自托管拼车看板（Panel）](#自托管拼车看板panel)、[Panel 部署说明](Panel/README.md) 与 [远程用量推送协议规范](docs/remote-push-protocol.md)。
 
 ---
 
@@ -198,6 +198,32 @@ systemctl --user disable --now agy-usage.service
 
 ---
 
+## 自托管拼车看板（Panel）
+
+仓库内 `Panel/` 目录提供了一套开箱即用的自托管拼车看板，适合多设备自用，也适合和熟悉的朋友、家人一起合租 / 拼家庭组时统一查看消耗。
+
+### 设计初衷与使用边界
+
+做这个面板的初衷很简单：几个人合用一个或多个 Antigravity / Google AI 订阅池时，各自都在自己电脑上开发，很容易出现“大家都不确定这 5 小时或这周已经用了多少”“月底不好意思开口算账”的尴尬。面板的目标是把大家的聚合消耗摆到明面上，让小圈子**透明看数、心里有底、友好 AA**。
+
+> [!IMPORTANT]
+> **先说清楚边界：这套面板只能防君子，不能防小人，强烈建议仅在彼此信任的熟人、朋友或家庭组之间使用。**
+>
+> 所有用量均由各成员客户端读取本机日志（`transcript_full.jsonl`）主动汇总上报，可选的实时余量也是由客户端本机回环读取。它不是中转代理网关，**无法核验上游真实扣费，也无法拦截或强制限制任何人的调用**——如果有人刻意关闭推送、删除/修改本地日志，或伪造上报数据，面板是拦不住的。
+>
+> 因此它只适合**基于互信的透明度与友好分摊**，不适合陌生人拼车、商业合租或任何需要“防逃单 / 防作弊 / 硬限额”的场景。
+
+### 面板核心能力
+
+- **四层解耦模型**：将 **使用人（User）**、**设备（Device）**、**Google 账号（Account）** 与 **主账号订阅池（Subscription Pool）** 彻底拆分，同一人跨 Mac / Linux 多机使用或临时切号不会互相串账；首页支持按「使用人」与「订阅池」双视角切换。
+- **贴合节律的时间窗口与本机余量**：支持 `5h`、今天、本周、7 天、30 天、本月、全部多时间范围；客户端可选同步本机 Antigravity 的实时模型剩余比例与重置倒计时，方便车友判断是否接近限频窗口。
+- **按池 AA 分摊与历史防掉数**：支持按订阅池独立配置月费、币种与警戒线，提供按量 / 加权（`1 : 4 : 0.1`）等分摊参考；历史日桶服务端保留峰值快照，某台电脑清理本地日志不会导致历史账单掉数。
+- **极轻量部署 & 一键接入**：后端 FastAPI + SQLite（WAL）单进程托管前端静态资源，2C2G 小鸡常驻约 35–50 MB，无需 Redis/MySQL；面板支持生成 `agy-sync://` 一键导入链接与 CLI 命令，macOS / Linux 复制即可接入。
+
+完整架构、本地开发与生产部署步骤请见 [Panel/README.md](Panel/README.md)。
+
+---
+
 ## 数据来源与统计口径
 
 | 来源 | 用量日志 | 会话元数据（只读） |
@@ -221,6 +247,12 @@ xcodebuild -project AntigravityUsageBar.xcodeproj -scheme AntigravityUsageBar \
 
 # Linux 单元测试
 python3 -B -m unittest discover -s Linux -v
+
+# 拼车面板后端测试
+cd Panel/backend && .venv/bin/pytest -v
+
+# 拼车面板前端类型检查、单测与构建
+cd Panel/frontend && npm run typecheck && npm run test && npm run build
 ```
 
 ## 许可证
