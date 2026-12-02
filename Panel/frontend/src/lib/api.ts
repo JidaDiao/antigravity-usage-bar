@@ -14,6 +14,8 @@ import type {
   SetupGuideResponse,
   SourceFilter,
   UserDetailResponse,
+  ViewerPersonalDashboardResponse,
+  ViewerUserIdentity,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -76,15 +78,44 @@ export const api = {
   getMe: () => request<AuthMeResponse>('/api/auth/me'),
 
   login: (password: string, requireAdmin = false) =>
-    request<{ authenticated: boolean; role: Role; group_name: string }>('/api/auth/login', {
+    request<{
+      authenticated: boolean;
+      role: Role;
+      viewer_user: ViewerUserIdentity | null;
+      group_name: string;
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ password, require_admin: requireAdmin }),
     }),
+
+  getViewerUsers: () =>
+    request<{ users: ViewerUserIdentity[] }>('/api/auth/viewer-users'),
+
+  selectViewerUser: (payload: {
+    user_id?: number;
+    username?: string;
+    create_if_missing?: boolean;
+  }) =>
+    request<{
+      authenticated: boolean;
+      role: Role;
+      viewer_user: ViewerUserIdentity;
+      created: boolean;
+    }>('/api/auth/viewer-select', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearViewerUser: () =>
+    request<{ ok: boolean; viewer_user: null }>('/api/auth/viewer-clear', { method: 'POST' }),
 
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
   getOverview: (params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }) =>
     request<OverviewResponse>(`/api/dashboard/overview?${buildRangeQuery(params)}`),
+
+  getMyDashboard: (params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }) =>
+    request<ViewerPersonalDashboardResponse>(`/api/dashboard/my?${buildRangeQuery(params)}`),
 
   getUserDetail: (
     userId: number,
@@ -166,7 +197,7 @@ export const api = {
     }),
 
   updateAdminAccount: (accountId: number, payload: Record<string, unknown>) =>
-    request<{ ok: boolean }>(`/api/admin/accounts/${accountId}`, {
+    request<{ ok: boolean; auto_claimed_devices?: number }>(`/api/admin/accounts/${accountId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),

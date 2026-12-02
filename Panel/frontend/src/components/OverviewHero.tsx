@@ -4,6 +4,7 @@ import type { OverviewResponse, SeriesBucket, ViewMode } from '../types/api';
 import {
   formatCurrency,
   formatExact,
+  formatMultiCurrency,
   formatPercent,
   formatTokens,
 } from '../lib/format';
@@ -32,6 +33,12 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
   const groupQuota = data.group.group_monthly_quota;
   const hasPlanCost = data.group.monthly_plan_cost !== null && data.group.monthly_plan_cost > 0;
   const isMixedCurrencyPools = data.group.cost_source === 'mixed_currency';
+  const costsByCurrency = data.group.costs_by_currency ?? {};
+  const totalByCurrencyMap = Object.fromEntries(
+    Object.entries(costsByCurrency).map(([curr, info]) => [curr, info.total])
+  );
+  const idlePoolTotal = Object.values(costsByCurrency).reduce((acc, info) => acc + info.idle_pool_count, 0);
+  const unallocatedTotal = Object.values(costsByCurrency).reduce((acc, info) => acc + info.unallocated, 0);
 
   const stackEntities = useMemo<StackEntityMeta[]>(() => {
     if (viewMode === 'pools') {
@@ -197,16 +204,27 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
           </div>
 
           {(hasPlanCost || isMixedCurrencyPools) && (
-            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+            <div
+              className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3"
+              title={
+                data.range.key !== 'month'
+                  ? 'AA 分摊当前按所选时间范围的池内占比实时估算，月底结账建议切换至「本月」视图'
+                  : '按本月各订阅池内占比独立核算 AA'
+              }
+            >
               <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
                 <Wallet className="w-4 h-4 text-[var(--amber)]" />
                 <span>月费 AA</span>
               </div>
-              <div className="text-right tabular-nums">
+              <div className="text-right tabular-nums min-w-0">
                 {isMixedCurrencyPools ? (
                   <>
-                    <span className="text-[12.5px] font-medium text-[var(--secondary)]">多币种订阅池</span>
-                    <span className="block text-[10.5px] text-[var(--faint)]">请点各主账号池查看 AA</span>
+                    <span className="text-[13px] font-semibold text-[var(--fg)] block truncate">
+                      {formatMultiCurrency(totalByCurrencyMap)}
+                    </span>
+                    <span className="block text-[10.5px] text-[var(--faint)]">
+                      {idlePoolTotal > 0 ? `分币种核算 · ${idlePoolTotal} 池当期闲置` : '按各池分币种独立核算'}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -215,7 +233,9 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
                     </span>
                     <span className="block text-[10.5px] text-[var(--faint)]">
                       {data.group.cost_source === 'pools'
-                        ? '按各主账号池分别核算'
+                        ? unallocatedTotal > 0 && data.group.allocated_plan_cost !== undefined && data.group.allocated_plan_cost !== null
+                          ? `已分摊 ${formatCurrency(data.group.allocated_plan_cost, data.group.cost_currency)} · ${idlePoolTotal} 池闲置`
+                          : '按各主账号池分别核算'
                         : data.group.cost_split_mode === 'weighted_usage'
                         ? '按加权消耗分摊'
                         : '按总 Token 分摊'}

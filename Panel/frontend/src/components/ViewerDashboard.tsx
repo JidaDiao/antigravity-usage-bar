@@ -1,0 +1,715 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Cpu,
+  Info,
+  Laptop,
+  Layers,
+  MonitorCheck,
+  Plug,
+  Server,
+  Sparkles,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import type { SeriesBucket, ViewerPersonalDashboardResponse } from '../types/api';
+import {
+  detectModelFamily,
+  familyColorVar,
+  formatCurrency,
+  formatExact,
+  formatMultiCurrency,
+  formatPercent,
+  formatTokens,
+  memberColorVar,
+  planTypeLabel,
+  relativeTime,
+} from '../lib/format';
+import { TrendChart, type StackEntityMeta } from './TrendChart';
+import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
+
+interface ViewerDashboardProps {
+  data: ViewerPersonalDashboardResponse;
+  compact: boolean;
+  nowMs: number;
+  onToggleCompact: () => void;
+  onOpenSetup: () => void;
+}
+
+export function ViewerDashboard({
+  data,
+  compact,
+  nowMs,
+  onToggleCompact,
+  onOpenSetup,
+}: ViewerDashboardProps) {
+  const [scrubBucket, setScrubBucket] = useState<SeriesBucket | null>(null);
+
+  useEffect(() => {
+    setScrubBucket(null);
+  }, [data.range.key, data.range.from, data.range.to, data.source]);
+
+  const activeTotals = scrubBucket ?? data.overall;
+  const total = activeTotals.total_tokens;
+  const inputPct = total > 0 ? (activeTotals.input_tokens / total) * 100 : 0;
+  const outputPct = total > 0 ? (activeTotals.output_tokens / total) * 100 : 0;
+  const cachePct = total > 0 ? (activeTotals.cache_read_tokens / total) * 100 : 0;
+
+  const hasCosts = Object.keys(data.user.estimated_costs_by_currency ?? {}).length > 0;
+
+  const stackEntities = useMemo<StackEntityMeta[]>(() => {
+    const items: StackEntityMeta[] = data.subscriptions.map((sub) => ({
+      key: String(sub.pool_id),
+      name: sub.pool_name,
+      color: sub.pool_color,
+    }));
+    if (data.unassigned_usage && data.unassigned_usage.total_tokens > 0) {
+      items.push({ key: 'unassigned', name: '待归池账号', color: 'amber' });
+    }
+    return items;
+  }, [data.subscriptions, data.unassigned_usage]);
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Personal Overview Hero */}
+      <section className="panel-card p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
+          <div className="space-y-3 flex-1 min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <button
+                type="button"
+                onClick={onToggleCompact}
+                className="text-[34px] sm:text-[40px] leading-none font-semibold tracking-tight tabular-nums text-[var(--fg)] hover:opacity-85 transition-opacity cursor-pointer text-left"
+                title={`精确值：${formatExact(activeTotals.total_tokens)} Token（点击切换显示格式）`}
+              >
+                {formatTokens(activeTotals.total_tokens, compact)}
+              </button>
+              <span className="text-[13px] text-[var(--muted)]">
+                {scrubBucket
+                  ? scrubBucket.detail_label
+                  : `${data.range.from} ~ ${data.range.to} · 我的总消耗 Token`}
+              </span>
+            </div>
+
+            <div className="space-y-2 max-w-[640px]">
+              <div className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex">
+                {total > 0 && (
+                  <>
+                    <div
+                      className="h-full transition-all duration-300"
+                      style={{ width: `${inputPct}%`, backgroundColor: 'var(--tok-input)' }}
+                      title={`输入：${formatExact(activeTotals.input_tokens)}`}
+                    />
+                    <div
+                      className="h-full transition-all duration-300"
+                      style={{ width: `${outputPct}%`, backgroundColor: 'var(--tok-output)' }}
+                      title={`输出：${formatExact(activeTotals.output_tokens)}`}
+                    />
+                    <div
+                      className="h-full transition-all duration-300"
+                      style={{ width: `${cachePct}%`, backgroundColor: 'var(--tok-cache)' }}
+                      title={`缓存读取：${formatExact(activeTotals.cache_read_tokens)}`}
+                    />
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[var(--tok-input)]" />
+                  输入{' '}
+                  <strong className="font-medium text-[var(--secondary)]">
+                    {formatTokens(activeTotals.input_tokens, compact)}
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[var(--tok-output)]" />
+                  输出{' '}
+                  <strong className="font-medium text-[var(--secondary)]">
+                    {formatTokens(activeTotals.output_tokens, compact)}
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[var(--tok-cache)]" />
+                  缓存{' '}
+                  <strong className="font-medium text-[var(--secondary)]">
+                    {formatTokens(activeTotals.cache_read_tokens, compact)}
+                  </strong>
+                  {activeTotals.cache_share !== null && (
+                    <span className="text-[var(--faint)]">· 命中 {formatPercent(activeTotals.cache_share)}</span>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
+              <span className="inline-flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-[var(--faint)]" />
+                <span>{formatExact(activeTotals.responses)} 次模型调用</span>
+                <span className="text-[var(--faint)]">·</span>
+                <span>{formatExact(activeTotals.tool_calls)} 次工具调用</span>
+                {activeTotals.user_prompts > 0 && (
+                  <>
+                    <span className="text-[var(--faint)]">·</span>
+                    <span>提问 {formatExact(activeTotals.user_prompts)}</span>
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap lg:flex-col gap-2 lg:w-[250px] shrink-0">
+            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
+                <Layers className="w-4 h-4 text-[var(--accent)]" />
+                <span>我拼的订阅</span>
+              </div>
+              <div className="text-right tabular-nums">
+                <span className="text-[15px] font-semibold text-[var(--fg)]">
+                  {data.user.subscribed_pool_count}
+                </span>
+                <span className="text-[12px] text-[var(--faint)]"> 个</span>
+              </div>
+            </div>
+
+            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
+                <MonitorCheck className="w-4 h-4 text-[var(--green)]" />
+                <span>我的设备</span>
+              </div>
+              <div className="text-right tabular-nums">
+                <span className="text-[15px] font-semibold text-[var(--fg)]">
+                  {data.user.online_device_count}
+                </span>
+                <span className="text-[12px] text-[var(--faint)]"> / {data.user.device_count} 在线</span>
+              </div>
+            </div>
+
+            {hasCosts && (
+              <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
+                  <Wallet className="w-4 h-4 text-[var(--amber)]" />
+                  <span>预计 AA</span>
+                </div>
+                <div className="text-right tabular-nums">
+                  <span className="text-[14px] font-semibold text-[var(--accent)]">
+                    {formatMultiCurrency(data.user.estimated_costs_by_currency)}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {(data.user.daily_quota || data.user.monthly_quota) && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--separator)]">
+            {data.user.daily_quota && (
+              <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 px-3.5 py-2.5 space-y-1.5 text-[12px]">
+                <div className="flex items-center justify-between tabular-nums">
+                  <span className="text-[var(--muted)] flex items-center gap-1">
+                    {data.user.daily_quota.level !== 'ok' && (
+                      <AlertTriangle className="w-3.5 h-3.5 text-[var(--amber)]" />
+                    )}
+                    今日个人警戒
+                  </span>
+                  <span className="font-medium text-[var(--secondary)]">
+                    {formatTokens(data.user.daily_quota.used, compact)} /{' '}
+                    {formatTokens(data.user.daily_quota.limit, compact)}（
+                    {formatPercent(data.user.daily_quota.ratio)}）
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.min(data.user.daily_quota.ratio * 100, 100)}%`,
+                      backgroundColor:
+                        data.user.daily_quota.level === 'exceeded'
+                          ? 'var(--red)'
+                          : data.user.daily_quota.level === 'warning'
+                          ? 'var(--amber)'
+                          : 'var(--accent)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+            {data.user.monthly_quota && (
+              <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 px-3.5 py-2.5 space-y-1.5 text-[12px]">
+                <div className="flex items-center justify-between tabular-nums">
+                  <span className="text-[var(--muted)] flex items-center gap-1">
+                    {data.user.monthly_quota.level !== 'ok' && (
+                      <AlertTriangle className="w-3.5 h-3.5 text-[var(--amber)]" />
+                    )}
+                    本月个人警戒
+                  </span>
+                  <span className="font-medium text-[var(--secondary)]">
+                    {formatTokens(data.user.monthly_quota.used, compact)} /{' '}
+                    {formatTokens(data.user.monthly_quota.limit, compact)}（
+                    {formatPercent(data.user.monthly_quota.ratio)}）
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.min(data.user.monthly_quota.ratio * 100, 100)}%`,
+                      backgroundColor:
+                        data.user.monthly_quota.level === 'exceeded'
+                          ? 'var(--red)'
+                          : data.user.monthly_quota.level === 'warning'
+                          ? 'var(--amber)'
+                          : 'var(--accent)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="border-t border-[var(--separator)] pt-4">
+          <TrendChart
+            series={data.series}
+            entities={stackEntities}
+            entityField="by_pool"
+            entityStackLabel="按我拼的订阅堆叠"
+            compact={compact}
+            allowEntityStack={stackEntities.length > 1}
+            onHoverBucket={setScrubBucket}
+          />
+        </div>
+      </section>
+
+      {/* 2. My Shared Subscriptions (Core Focus!) */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h2 className="text-[14.5px] font-semibold tracking-tight flex items-center gap-2">
+            <Layers className="w-4 h-4 text-[var(--accent)]" />
+            我拼的订阅（{data.subscriptions.length}）
+          </h2>
+        </div>
+
+        {data.subscriptions.length === 0 ? (
+          <div className="panel-card px-6 py-11 flex flex-col items-center text-center gap-3">
+            <div className="h-11 w-11 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div className="space-y-1 max-w-md">
+              <h3 className="text-[14.5px] font-semibold">
+                「{data.user.name}」目前还没有关联到任何订阅
+              </h3>
+              <p className="text-[12.5px] text-[var(--muted)]">
+                先在你的电脑或开发机上配置客户端上报，再请车主在管理后台将你的设备或账号归属到「{data.user.name}」与对应订阅池，即可在这里实时查看拼车占比。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenSetup}
+              className="mt-1 h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[13px] font-medium inline-flex items-center gap-1.5 hover:opacity-92 transition-opacity cursor-pointer"
+            >
+              <Plug className="w-3.5 h-3.5" />
+              查看我的接入指引
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {data.subscriptions.map((sub) => {
+              const pColor = memberColorVar(sub.pool_color);
+              const showMonthlyCost = sub.monthly_cost !== null && sub.monthly_cost > 0;
+              const wk = sub.weekly_quota ?? null;
+              const useWeekly = Boolean(wk?.has_weekly_quota);
+              const wkParticipants = useWeekly ? (wk?.participants ?? []) : [];
+              const myWk = useWeekly ? (wkParticipants.find((p) => p.is_self) ?? null) : null;
+              const myDisplayedShare = useWeekly && myWk ? myWk.share_of_used : sub.my_share;
+              const myQuotaShare = useWeekly && myWk ? myWk.share_of_weekly_quota : null;
+              const myDisplayedTokens = useWeekly && myWk ? myWk.cycle_tokens : sub.my_usage.total_tokens;
+              const poolDisplayedTokens = useWeekly && wk ? wk.cycle_total_tokens : sub.pool_total_tokens;
+              const myDisplayedAa = useWeekly ? (myWk?.estimated_weekly_aa_cost ?? null) : sub.my_estimated_cost;
+              const overallUsedPct =
+                useWeekly && wk?.overall_used_fraction !== null && wk?.overall_used_fraction !== undefined
+                  ? Math.max(0, Math.min(100, wk.overall_used_fraction * 100))
+                  : null;
+              const displayedParticipantCount =
+                useWeekly && wkParticipants.length > 0 ? wkParticipants.length : sub.participants.length;
+
+              return (
+                <article key={sub.pool_id} className="panel-card overflow-hidden">
+                  {/* Subscription Header */}
+                  <div className="px-5 py-4 border-b border-[var(--separator)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: pColor }}
+                        />
+                        <h3 className="text-[15px] font-semibold text-[var(--fg)] truncate">
+                          {sub.pool_name}
+                        </h3>
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
+                          {planTypeLabel(sub.plan_type)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[11px] text-[var(--secondary)] tabular-nums">
+                          <Users className="w-3 h-3 text-[var(--muted)]" />
+                          {displayedParticipantCount} 人同拼
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                        {useWeekly ? '本周' : '当期'} {formatTokens(poolDisplayedTokens, compact)}
+                        {' · '}本月 {formatTokens(sub.tokens_month, compact)}
+                        {showMonthlyCost &&
+                          ` · 月费 ${formatCurrency(sub.monthly_cost, sub.cost_currency)}${
+                            useWeekly && wk?.weekly_subscription_cost
+                              ? `（${formatCurrency(wk.weekly_subscription_cost, sub.cost_currency)}/周）`
+                              : ''
+                          }`}
+                      </p>
+                    </div>
+
+                    {/* Highlight: My Share of Used + My Weekly Quota Share */}
+                    <div className="flex items-center gap-4 sm:text-right tabular-nums shrink-0 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/35 px-3.5 py-2">
+                      <div>
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          {useWeekly ? '本周我占已用' : '当期我占'}
+                        </div>
+                        <div className="text-[20px] leading-tight font-semibold text-[var(--accent)]">
+                          {formatPercent(myDisplayedShare)}
+                        </div>
+                        {myQuotaShare !== null && (
+                          <div className="text-[10px] text-[var(--muted)]">
+                            占整周额度 {formatPercent(myQuotaShare)}
+                          </div>
+                        )}
+                      </div>
+                      <div className="h-8 w-px bg-[var(--separator)]" />
+                      <div>
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          {useWeekly ? '本周我用了 / 本订阅' : '当期我用了 / 本订阅'}
+                        </div>
+                        <div
+                          className="text-[13.5px] font-semibold text-[var(--fg)]"
+                          title={`我：${formatExact(myDisplayedTokens)} / 本订阅：${formatExact(poolDisplayedTokens)} Token`}
+                        >
+                          {formatTokens(myDisplayedTokens, compact)}
+                          <span className="text-[var(--faint)] font-normal">
+                            {' '}
+                            / {formatTokens(poolDisplayedTokens, compact)}
+                          </span>
+                        </div>
+                        {showMonthlyCost && myDisplayedAa !== null && (
+                          <div className="text-[11px] font-medium text-[var(--accent)]">
+                            {useWeekly ? '周分摊' : '预计 AA'} {formatCurrency(myDisplayedAa, sub.cost_currency)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Body: Weekly Quota Colored-By-User Bars + Full-Week Estimates + Co-sharer Table */}
+                  <div className="p-5 space-y-4">
+                    {wk && (
+                      <WeeklyQuotaDistribution
+                        weeklyQuota={wk}
+                        liveQuota={sub.live_quota}
+                        monthlyCost={sub.monthly_cost}
+                        costCurrency={sub.cost_currency}
+                        compact={compact}
+                        nowMs={nowMs}
+                        showSourceEmail={false}
+                      />
+                    )}
+
+                    {/* Co-sharers Breakdown Table */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+                        <span>同车成员</span>
+                      </div>
+                      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
+                        {(useWeekly && wkParticipants.length > 0
+                          ? wkParticipants.map((p) => {
+                              const participantColor = memberColorVar(p.user_color);
+                              const barPct =
+                                p.share_of_weekly_quota !== null
+                                  ? Math.min(Math.max(p.share_of_weekly_quota * 100, p.cycle_tokens > 0 ? 0.8 : 0), 100)
+                                  : Math.min(Math.max(p.share_of_used * 100, p.cycle_tokens > 0 ? 1.5 : 0), 100);
+                              return (
+                                <div
+                                  key={p.user_id ?? 'unassigned'}
+                                  className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
+                                    p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                                        style={{ backgroundColor: participantColor }}
+                                      />
+                                      <span
+                                        className={`truncate ${
+                                          p.is_self
+                                            ? 'font-semibold text-[var(--fg)]'
+                                            : 'font-medium text-[var(--secondary)]'
+                                        }`}
+                                      >
+                                        {p.user_name}
+                                      </span>
+                                      {p.is_self && (
+                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10px] font-medium shrink-0">
+                                          我
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums shrink-0 text-[12px]">
+                                      <span
+                                        className="text-[var(--muted)]"
+                                        title={`精确值：${formatExact(p.cycle_tokens)} Token`}
+                                      >
+                                        {formatTokens(p.cycle_tokens, compact)}
+                                      </span>
+                                      <span
+                                        className={`font-semibold ${
+                                          p.is_self
+                                            ? 'text-[var(--accent)]'
+                                            : p.cycle_tokens > 0
+                                            ? 'text-[var(--fg)]'
+                                            : 'text-[var(--faint)]'
+                                        }`}
+                                      >
+                                        占已用 {formatPercent(p.share_of_used)}
+                                      </span>
+                                      {p.share_of_weekly_quota !== null && (
+                                        <span className="text-[11px] text-[var(--muted)]">
+                                          整周 {formatPercent(p.share_of_weekly_quota)}
+                                        </span>
+                                      )}
+                                      {p.cycle_api_cost_usd > 0 && (
+                                        <span className="text-[11px] text-[var(--faint)]" title="按公开 API 参考价估算的本周消耗价值">
+                                          API {formatCurrency(p.cycle_api_cost_usd, 'USD')}
+                                        </span>
+                                      )}
+                                      {showMonthlyCost && p.estimated_weekly_aa_cost !== null && (
+                                        <span className="text-[11.5px] font-medium text-[var(--secondary)]">
+                                          周AA {formatCurrency(p.estimated_weekly_aa_cost, sub.cost_currency)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
+                                    {overallUsedPct !== null && overallUsedPct > 0 && (
+                                      <div
+                                        className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
+                                        style={{ width: `${overallUsedPct}%` }}
+                                      />
+                                    )}
+                                    <div
+                                      className="h-full rounded-full relative transition-all duration-300"
+                                      style={{
+                                        width: `${barPct}%`,
+                                        backgroundColor: participantColor,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })
+                          : sub.participants.map((p) => {
+                              const pSharePct = Math.min(
+                                Math.max(p.share * 100, p.usage.total_tokens > 0 ? 1.5 : 0),
+                                100
+                              );
+                              const participantColor = memberColorVar(p.user_color);
+                              return (
+                                <div
+                                  key={p.user_id ?? 'unassigned'}
+                                  className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
+                                    p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                                        style={{ backgroundColor: participantColor }}
+                                      />
+                                      <span
+                                        className={`truncate ${
+                                          p.is_self
+                                            ? 'font-semibold text-[var(--fg)]'
+                                            : 'font-medium text-[var(--secondary)]'
+                                        }`}
+                                      >
+                                        {p.user_name}
+                                      </span>
+                                      {p.is_self && (
+                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10px] font-medium shrink-0">
+                                          我
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-3 tabular-nums shrink-0">
+                                      <span
+                                        className="text-[12px] text-[var(--muted)]"
+                                        title={`精确值：${formatExact(p.usage.total_tokens)} Token`}
+                                      >
+                                        {formatTokens(p.usage.total_tokens, compact)}
+                                      </span>
+                                      <span
+                                        className={`text-[13px] font-semibold ${
+                                          p.is_self
+                                            ? 'text-[var(--accent)]'
+                                            : p.usage.total_tokens > 0
+                                            ? 'text-[var(--fg)]'
+                                            : 'text-[var(--faint)]'
+                                        }`}
+                                      >
+                                        {formatPercent(p.share)}
+                                      </span>
+                                      {showMonthlyCost && p.estimated_cost !== null && (
+                                        <span className="text-[11.5px] font-medium text-[var(--secondary)]">
+                                          AA {formatCurrency(p.estimated_cost, sub.cost_currency)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+                                    <div
+                                      className="h-full rounded-full transition-all duration-300"
+                                      style={{ width: `${pSharePct}%`, backgroundColor: participantColor }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            }))}
+                      </div>
+                    </div>
+
+                    {sub.note && (
+                      <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--muted)]">
+                        <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--faint)]" />
+                        <span>订阅备注：{sub.note}</span>
+                      </div>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {data.unassigned_usage && data.unassigned_usage.total_tokens > 0 && (
+          <div className="rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/40 px-4 py-3 text-[12px] text-[var(--amber)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 shrink-0" />
+              <span>
+                你名下另有 <strong>{formatTokens(data.unassigned_usage.total_tokens, compact)}</strong>{' '}
+                Token 来自尚未归入订阅池的账号，待车主在后台归池后会自动计入对应订阅。
+              </span>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 3. My Devices & My Models (Strictly Personal) */}
+      {(data.devices.length > 0 || data.models.length > 0) && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* My Devices */}
+          <div className="panel-card overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[var(--separator)] flex items-center justify-between">
+              <h3 className="text-[13.5px] font-semibold">我的设备（{data.devices.length} 台）</h3>
+              <button
+                type="button"
+                onClick={onOpenSetup}
+                className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                接入新设备
+              </button>
+            </div>
+            {data.devices.length === 0 ? (
+              <div className="p-6 text-center text-[12px] text-[var(--faint)]">暂未绑定设备</div>
+            ) : (
+              <div className="divide-y divide-[var(--separator)]">
+                {data.devices.map((dev) => (
+                  <div
+                    key={dev.device_id}
+                    className="px-5 py-3 flex items-center justify-between gap-3 text-[12px]"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="h-8 w-8 rounded-lg bg-[var(--segment-track)] text-[var(--secondary)] flex items-center justify-center shrink-0">
+                        {dev.platform === 'macos' ? (
+                          <Laptop className="w-4 h-4" />
+                        ) : (
+                          <Server className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
+                          <span
+                            className={`px-1.5 py-0.2 rounded text-[10px] ${
+                              dev.is_online
+                                ? 'bg-[var(--green-soft)] text-[var(--green)]'
+                                : 'bg-[var(--segment-track)] text-[var(--faint)]'
+                            }`}
+                          >
+                            {dev.is_online ? '在线' : '离线'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--faint)] truncate">
+                          {dev.pool_name ?? '待归池'} · {relativeTime(dev.last_received_at, nowMs)}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right tabular-nums shrink-0">
+                      <div className="font-semibold text-[var(--fg)]">
+                        {formatTokens(dev.usage.total_tokens, compact)}
+                      </div>
+                      <div className="text-[10.5px] text-[var(--faint)]">
+                        {formatExact(dev.usage.responses)} 调用
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* My Models */}
+          <div className="panel-card overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[var(--separator)]">
+              <h3 className="text-[13.5px] font-semibold">我的模型分布</h3>
+            </div>
+            {data.models.length === 0 ? (
+              <div className="p-6 text-center text-[12px] text-[var(--faint)]">当前时间范围无模型消耗</div>
+            ) : (
+              <div className="divide-y divide-[var(--separator)]">
+                {data.models.slice(0, 8).map((m) => (
+                  <div
+                    key={`${m.model ?? '__null__'}-${m.display_name}`}
+                    className="px-5 py-2.5 flex items-center justify-between gap-2 text-[12.5px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: familyColorVar(detectModelFamily(m.model, m.display_name)),
+                        }}
+                      />
+                      <span className="truncate">{m.display_name}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5 tabular-nums shrink-0">
+                      <span className="font-medium">{formatTokens(m.total_tokens, compact)}</span>
+                      <span className="text-[11px] text-[var(--muted)] w-12 text-right">
+                        {formatPercent(m.share)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

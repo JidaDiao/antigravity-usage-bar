@@ -5,13 +5,20 @@ export type CostCurrency = 'USD' | 'CNY';
 export type CostSplitMode = 'total_tokens' | 'weighted_usage';
 export type QuotaLevel = 'ok' | 'warning' | 'exceeded';
 export type AccountRole = 'primary' | 'family_member' | 'standalone' | 'unknown';
-export type PoolPlanType = 'ultra' | 'pro' | 'free' | 'custom';
+export type PoolPlanType = 'ultra_20x' | 'ultra_5x' | 'ultra' | 'pro' | 'free' | 'custom';
 export type ViewMode = 'users' | 'pools';
 export type HistoryReattribMode = 'future_only' | 'backfill_unassigned' | 'reassign_all';
+
+export interface ViewerUserIdentity {
+  id: number;
+  name: string;
+  color: string;
+}
 
 export interface AuthMeResponse {
   authenticated: boolean;
   role: Role | null;
+  viewer_user: ViewerUserIdentity | null;
   group_name: string;
   version: string;
 }
@@ -47,11 +54,99 @@ export interface LiveQuotaBucket {
 export interface LiveQuotaSnapshot {
   observed_at: string | null;
   age_seconds: number | null;
-  observed_from_account_id: number;
+  source?: string | null;
+  has_weekly_bucket?: boolean;
+  observed_from_account_id: number | null;
   observed_from_email: string | null;
   observed_from_device_id: string | null;
   buckets: LiveQuotaBucket[];
+  min_remaining_fraction?: number | null;
   mismatch_warning: boolean;
+}
+
+export interface WeeklyQuotaSegment {
+  user_id: number | null;
+  user_name: string;
+  user_color: string;
+  is_self: boolean;
+  tokens: number;
+  api_cost_usd: number;
+  share_of_used: number;
+  share_of_quota: number;
+}
+
+export interface WeeklyQuotaBucketBreakdown {
+  bucket_id: string;
+  label: string;
+  family: string;
+  remaining_fraction: number;
+  used_fraction: number;
+  reset_time: string | null;
+  is_expired: boolean;
+  reset_in_seconds: number | null;
+  cycle_start: string;
+  cycle_tokens: number;
+  cycle_api_cost_usd: number;
+  estimated_full_week_tokens: number | null;
+  estimated_full_week_api_cost_usd: number | null;
+  low_confidence: boolean;
+  unattributed_used_fraction: number;
+  segments: WeeklyQuotaSegment[];
+}
+
+export interface FiveHourQuotaBucket {
+  bucket_id: string;
+  label: string;
+  family: string;
+  window: '5h';
+  remaining_fraction: number;
+  used_fraction: number;
+  reset_time: string | null;
+  is_expired: boolean;
+  reset_in_seconds: number | null;
+}
+
+export interface WeeklyQuotaParticipantFamily {
+  tokens: number;
+  api_cost_usd: number;
+  share_of_used: number;
+  share_of_quota: number | null;
+}
+
+export interface WeeklyQuotaParticipant {
+  user_id: number | null;
+  user_name: string;
+  user_color: string;
+  is_self: boolean;
+  cycle_tokens: number;
+  cycle_api_cost_usd: number;
+  share_of_used: number;
+  share_of_weekly_quota: number | null;
+  estimated_weekly_aa_cost: number | null;
+  by_family: Record<string, WeeklyQuotaParticipantFamily>;
+}
+
+export interface WeeklyQuotaBreakdown {
+  has_weekly_quota: boolean;
+  observed_at: string | null;
+  observed_from_email: string | null;
+  mismatch_warning: boolean;
+  cycle_start: string;
+  cycle_end: string;
+  cycle_total_tokens: number;
+  cycle_api_cost_usd: number;
+  overall_used_fraction: number | null;
+  overall_remaining_fraction: number | null;
+  estimated_full_week_tokens: number | null;
+  estimated_full_week_api_cost_usd: number | null;
+  is_partial_estimate: boolean;
+  low_confidence: boolean;
+  weekly_subscription_cost: number | null;
+  cost_currency: CostCurrency;
+  effective_cost_per_million_tokens: number | null;
+  buckets: WeeklyQuotaBucketBreakdown[];
+  five_hour_buckets: FiveHourQuotaBucket[];
+  participants: WeeklyQuotaParticipant[];
 }
 
 export interface SeriesBucket extends UsageTotals {
@@ -77,12 +172,31 @@ export interface TopModelSummary {
   total_tokens: number;
 }
 
+export interface CurrencyCostSummary {
+  total: number;
+  allocated: number;
+  unallocated: number;
+  pool_count: number;
+  idle_pool_count: number;
+}
+
 export interface UserPoolBadge {
   pool_id: number | null;
   pool_name: string;
   pool_color: string;
+  plan_type: PoolPlanType | null;
   total_tokens: number;
+  pool_total_tokens: number;
   share: number;
+  pool_share: number;
+  pool_cost_share: number;
+  share_of_user: number;
+  estimated_cost: number | null;
+  cost_currency: CostCurrency;
+  cost_split_mode: CostSplitMode;
+  pool_monthly_cost: number | null;
+  pool_member_count: number;
+  usage: UsageTotals;
 }
 
 export interface UserOverviewItem {
@@ -93,11 +207,13 @@ export interface UserOverviewItem {
   device_count: number;
   online_device_count: number;
   account_count: number;
+  subscribed_pool_count: number;
   is_online: boolean;
   last_seen_at: string | null;
   share: number;
   cost_share: number;
   estimated_cost: number | null;
+  estimated_costs_by_currency: Record<string, number>;
   pools: UserPoolBadge[];
   top_models: TopModelSummary[];
   daily_quota: QuotaStatus | null;
@@ -112,6 +228,7 @@ export interface UnassignedDevicesSummary {
   last_seen_at: string | null;
   share: number;
   estimated_cost: number | null;
+  estimated_costs_by_currency?: Record<string, number>;
   usage: UsageTotals;
 }
 
@@ -122,7 +239,10 @@ export interface PoolAccountItem {
   account_name: string | null;
   display_name: string;
   role: AccountRole;
+  detected_tier_id?: string | null;
   detected_tier_name: string | null;
+  inferred_plan_type?: PoolPlanType | null;
+  tier_mismatch?: boolean;
   device_count: number;
   online_device_count: number;
   tokens_5h: number;
@@ -137,6 +257,7 @@ export interface PoolUserBreakdownItem {
   user_name: string;
   user_color: string;
   share: number;
+  cost_share?: number;
   estimated_cost: number | null;
   usage: UsageTotals;
 }
@@ -151,6 +272,9 @@ export interface PoolOverviewItem {
   primary_account_email: string | null;
   account_count: number;
   active_account_count: number;
+  participant_count: number;
+  active_participant_count: number;
+  tier_mismatch_count: number;
   device_count: number;
   online_device_count: number;
   share: number;
@@ -164,6 +288,7 @@ export interface PoolOverviewItem {
   quota_weekly: QuotaStatus | null;
   quota_monthly: QuotaStatus | null;
   live_quota: LiveQuotaSnapshot | null;
+  weekly_quota?: WeeklyQuotaBreakdown | null;
   accounts: PoolAccountItem[];
   user_breakdown: PoolUserBreakdownItem[];
   usage: UsageTotals;
@@ -246,6 +371,8 @@ export interface OverviewResponse {
   group: {
     name: string;
     monthly_plan_cost: number | null;
+    allocated_plan_cost?: number | null;
+    costs_by_currency?: Record<string, CurrencyCostSummary>;
     global_monthly_plan_cost: number | null;
     cost_currency: CostCurrency;
     cost_split_mode: CostSplitMode;
@@ -267,6 +394,7 @@ export interface OverviewResponse {
     online_device_count: number;
     unassigned_device_count: number;
     unassigned_account_count: number;
+    tier_mismatch_count?: number;
   };
   overall: UsageTotals;
   series: UsageSeries;
@@ -288,6 +416,8 @@ export interface UserDetailResponse {
     note: string | null;
     is_hidden: boolean;
     account_count: number;
+    subscribed_pool_count: number;
+    estimated_costs_by_currency: Record<string, number>;
     daily_token_limit: number | null;
     monthly_token_limit: number | null;
     daily_quota: QuotaStatus | null;
@@ -302,19 +432,13 @@ export interface UserDetailResponse {
   source: SourceFilter;
   overall: UsageTotals;
   series: UsageSeries;
-  pools: {
-    pool_id: number | null;
-    pool_name: string;
-    pool_color: string;
-    plan_type: PoolPlanType | null;
-    share: number;
-    usage: UsageTotals;
-  }[];
+  pools: UserPoolBadge[];
   accounts: {
     account_id: number;
     email: string | null;
     display_name: string;
     role: AccountRole;
+    detected_tier_name?: string | null;
     pool_id: number | null;
     pool_name: string | null;
     share: number;
@@ -335,6 +459,9 @@ export interface PoolDetailResponse {
     is_hidden: boolean;
     primary_account_id: number | null;
     primary_account_email: string | null;
+    participant_count: number;
+    active_participant_count: number;
+    tier_mismatch_count: number;
     monthly_cost: number | null;
     cost_currency: CostCurrency;
     cost_split_mode: CostSplitMode;
@@ -348,6 +475,7 @@ export interface PoolDetailResponse {
     quota_weekly: QuotaStatus | null;
     quota_monthly: QuotaStatus | null;
     live_quota: LiveQuotaSnapshot | null;
+    weekly_quota?: WeeklyQuotaBreakdown | null;
   };
   range: {
     key: RangeKey;
@@ -360,6 +488,76 @@ export interface PoolDetailResponse {
   series: UsageSeries;
   accounts: PoolAccountItem[];
   user_breakdown: PoolUserBreakdownItem[];
+  devices: DeviceItem[];
+  models: ModelBreakdownItem[];
+  sources: SourceBreakdownItem[];
+}
+
+export interface ViewerSubscriptionParticipant {
+  user_id: number | null;
+  user_name: string;
+  user_color: string;
+  is_self: boolean;
+  share: number;
+  cost_share: number;
+  estimated_cost: number | null;
+  usage: UsageTotals;
+}
+
+export interface ViewerSubscriptionItem {
+  pool_id: number;
+  pool_name: string;
+  pool_color: string;
+  plan_type: PoolPlanType;
+  note: string | null;
+  participant_count: number;
+  active_participant_count: number;
+  monthly_cost: number | null;
+  cost_currency: CostCurrency;
+  cost_split_mode: CostSplitMode;
+  pool_total_tokens: number;
+  pool_usage: UsageTotals;
+  tokens_5h: number;
+  tokens_week: number;
+  tokens_month: number;
+  quota_5h: QuotaStatus | null;
+  quota_weekly: QuotaStatus | null;
+  quota_monthly: QuotaStatus | null;
+  live_quota: LiveQuotaSnapshot | null;
+  weekly_quota?: WeeklyQuotaBreakdown | null;
+  my_usage: UsageTotals;
+  my_share: number;
+  my_cost_share: number;
+  my_estimated_cost: number | null;
+  participants: ViewerSubscriptionParticipant[];
+}
+
+export interface ViewerPersonalDashboardResponse {
+  generated_at: string;
+  timezone: string;
+  group_name: string;
+  range: {
+    key: RangeKey;
+    from: string;
+    to: string;
+    chart_unit: 'hour' | 'day' | 'week';
+  };
+  source: SourceFilter;
+  user: {
+    id: number;
+    name: string;
+    color: string;
+    subscribed_pool_count: number;
+    device_count: number;
+    online_device_count: number;
+    estimated_costs_by_currency: Record<string, number>;
+    daily_quota: QuotaStatus | null;
+    monthly_quota: QuotaStatus | null;
+  };
+  overall: UsageTotals;
+  series: UsageSeries;
+  subscriptions: ViewerSubscriptionItem[];
+  unassigned_usage: UsageTotals | null;
   devices: DeviceItem[];
   models: ModelBreakdownItem[];
   sources: SourceBreakdownItem[];
@@ -423,6 +621,7 @@ export interface AdminPoolItem {
   is_hidden: boolean;
   note: string | null;
   account_count: number;
+  tier_mismatch_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -437,10 +636,13 @@ export interface AdminAccountItem {
   pool_id: number | null;
   pool_name: string | null;
   pool_color: string | null;
+  pool_plan_type?: PoolPlanType | null;
   default_user_id: number | null;
   default_user_name: string | null;
   detected_tier_id: string | null;
   detected_tier_name: string | null;
+  inferred_plan_type?: PoolPlanType | null;
+  tier_mismatch?: boolean;
   live_quota: LiveQuotaSnapshot | null;
   device_count: number;
   first_seen_at: string;
@@ -469,8 +671,12 @@ export interface AdminDeviceItem {
   account_email: string | null;
   account_role: AccountRole;
   account_source: string;
+  detected_tier_name?: string | null;
   pool_id: number | null;
   pool_name: string | null;
+  pool_plan_type?: PoolPlanType | null;
+  tier_mismatch?: boolean;
+  distinct_account_count?: number;
   unassigned_account_tokens: number;
   last_received_at: string;
   last_trigger: string;

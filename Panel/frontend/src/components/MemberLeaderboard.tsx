@@ -11,10 +11,12 @@ import {
   familyColorVar,
   formatCurrency,
   formatExact,
+  formatMultiCurrency,
   formatPercent,
   formatTokens,
   memberColorVar,
   memberInitial,
+  planTypeShortLabel,
   relativeTime,
 } from '../lib/format';
 
@@ -29,6 +31,7 @@ interface MemberLeaderboardProps {
   nowMs: number;
   onViewModeChange: (mode: ViewMode) => void;
   onSelectUser: (userId: number) => void;
+  onSelectPool: (poolId: number) => void;
   onOpenSetup: () => void;
   onOpenAdminDevices: () => void;
 }
@@ -61,6 +64,7 @@ export function MemberLeaderboard({
   nowMs,
   onViewModeChange,
   onSelectUser,
+  onSelectPool,
   onOpenSetup,
   onOpenAdminDevices,
 }: MemberLeaderboardProps) {
@@ -69,12 +73,7 @@ export function MemberLeaderboard({
   return (
     <section className="panel-card overflow-hidden">
       <div className="px-5 py-4 border-b border-[var(--separator)] flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[14px] font-semibold tracking-tight">使用人用量排行</h2>
-          <p className="text-[12px] text-[var(--muted)]">
-            按设备归属人聚合（与登录账号彻底解耦），单人多机跨主/子账号自动汇总
-          </p>
-        </div>
+        <h2 className="text-[14px] font-semibold tracking-tight">使用人用量</h2>
 
         <div
           className="inline-flex items-center p-0.5 rounded-lg bg-[var(--segment-track)] border border-[var(--line)] shrink-0"
@@ -141,17 +140,26 @@ export function MemberLeaderboard({
             const cachePct = total > 0 ? (user.usage.cache_read_tokens / total) * 100 : 0;
             const topModel = user.top_models[0];
             const colorCss = memberColorVar(user.color);
+            const hasMultiCurrCost = Object.keys(user.estimated_costs_by_currency ?? {}).length > 0;
+            const formattedUserCost = hasMultiCurrCost
+              ? formatMultiCurrency(user.estimated_costs_by_currency)
+              : showCost && user.estimated_cost !== null
+              ? formatCurrency(user.estimated_cost, costCurrency)
+              : null;
+            const showPoolShares = user.pools.length > 0;
 
             return (
-              <button
+              <div
                 key={user.id}
-                type="button"
-                onClick={() => onSelectUser(user.id)}
-                className="w-full text-left px-5 py-3.5 hover:bg-[var(--hover)] transition-colors cursor-pointer group"
+                className="px-5 py-3.5 hover:bg-[var(--hover)]/65 transition-colors space-y-2.5"
               >
+                {/* Row Header: Identity + Subscription Count + Total Tokens & Multi-Currency AA */}
                 <div className="flex flex-col md:flex-row md:items-center gap-3 md:gap-4">
-                  {/* Rank + Avatar + Identity */}
-                  <div className="flex items-center gap-3 min-w-0 md:w-[260px] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onSelectUser(user.id)}
+                    className="flex items-center gap-3 min-w-0 md:w-[270px] shrink-0 text-left cursor-pointer group"
+                  >
                     <span
                       className={`w-5 text-[12px] font-semibold tabular-nums shrink-0 ${
                         index === 0 ? 'text-[var(--accent)]' : 'text-[var(--faint)]'
@@ -181,9 +189,14 @@ export function MemberLeaderboard({
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[13.5px] font-semibold text-[var(--fg)] truncate">
+                        <span className="text-[13.5px] font-semibold text-[var(--fg)] group-hover:text-[var(--accent)] transition-colors truncate">
                           {user.name}
                         </span>
+                        {user.subscribed_pool_count > 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium tabular-nums shrink-0">
+                            拼了 {user.subscribed_pool_count} 个订阅
+                          </span>
+                        )}
                         <QuotaPill label="日" quota={user.daily_quota} />
                         <QuotaPill label="月" quota={user.monthly_quota} />
                       </div>
@@ -197,57 +210,146 @@ export function MemberLeaderboard({
                             <span className="tabular-nums shrink-0">{user.account_count} 账号</span>
                           </>
                         )}
-                        {user.pools.slice(0, 2).map((p) => (
-                          <span
-                            key={p.pool_id ?? 'unassigned'}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--secondary)] truncate max-w-[110px]"
+                        {topModel && (
+                          <>
+                            <span className="text-[var(--faint)]">·</span>
+                            <span className="inline-flex items-center gap-1 truncate max-w-[140px]">
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{
+                                  backgroundColor: familyColorVar(
+                                    detectModelFamily(topModel.model, topModel.display_name)
+                                  ),
+                                }}
+                              />
+                              <span className="truncate">{topModel.display_name}</span>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Middle: Per-Subscription Pool Shares (primary!) OR Fallback Total Bar */}
+                  {showPoolShares ? (
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      {user.pools.map((p) => {
+                        const poolShare = p.pool_share ?? p.share;
+                        const pctWidth = Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0);
+                        const pColor = memberColorVar(p.pool_color);
+                        const showWeightedHint =
+                          p.cost_split_mode === 'weighted_usage' &&
+                          Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
+                        const rowTitle =
+                          p.pool_id !== null
+                            ? `${p.pool_name}：本人消耗 ${formatExact(p.total_tokens)} / 全池 ${formatExact(p.pool_total_tokens)} Token（占本池 ${formatPercent(poolShare)}${showWeightedHint ? `，加权 AA 占 ${formatPercent(p.pool_cost_share)}` : ''}）`
+                            : `待归池账号消耗 ${formatExact(p.total_tokens)} Token`;
+
+                        const innerContent = (
+                          <div className="flex items-center gap-2.5 w-full">
+                            <div className="flex items-center gap-1.5 min-w-0 w-[148px] sm:w-[175px] shrink-0">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: pColor }}
+                              />
+                              <span className="text-[12px] font-medium text-[var(--fg)] truncate">
+                                {p.pool_name}
+                              </span>
+                              {p.plan_type && (
+                                <span className="px-1 py-0.2 rounded bg-[var(--segment-track)] text-[9.5px] text-[var(--muted)] font-medium uppercase shrink-0">
+                                  {planTypeShortLabel(p.plan_type)}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex-1 min-w-[48px] h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{
+                                  width: `${Math.min(pctWidth, 100)}%`,
+                                  backgroundColor: pColor,
+                                }}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-end gap-2 shrink-0 tabular-nums text-[11.5px]">
+                              <span
+                                className={`font-semibold min-w-[54px] text-right ${
+                                  poolShare > 0 ? 'text-[var(--fg)]' : 'text-[var(--faint)]'
+                                }`}
+                              >
+                                {p.pool_id !== null ? formatPercent(poolShare) : '待归池'}
+                              </span>
+                              <span className="hidden sm:inline text-[11px] text-[var(--muted)] min-w-[92px] text-right">
+                                {formatTokens(p.total_tokens, compact)}
+                                {p.pool_id !== null && p.pool_total_tokens > 0 && (
+                                  <span className="text-[var(--faint)]">
+                                    /{formatTokens(p.pool_total_tokens, compact)}
+                                  </span>
+                                )}
+                              </span>
+                              {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                                <span className="text-[11px] font-medium text-[var(--accent)] min-w-[56px] text-right">
+                                  {formatCurrency(p.estimated_cost, p.cost_currency)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+
+                        return p.pool_id !== null ? (
+                          <button
+                            key={p.pool_id}
+                            type="button"
+                            onClick={() => onSelectPool(p.pool_id!)}
+                            title={rowTitle}
+                            className="w-full text-left px-2.5 py-1.5 rounded-lg border border-[var(--separator)] bg-[var(--bg)]/55 hover:border-[var(--accent)]/40 hover:bg-[var(--bg)] transition-colors cursor-pointer"
                           >
-                            <span
-                              className="w-1.5 h-1.5 rounded-full shrink-0"
-                              style={{ backgroundColor: memberColorVar(p.pool_color) }}
-                            />
-                            <span className="truncate">{p.pool_name}</span>
+                            {innerContent}
+                          </button>
+                        ) : (
+                          <div
+                            key="unassigned"
+                            title={rowTitle}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--amber)]/30 bg-[var(--amber-soft)]/25"
+                          >
+                            {innerContent}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onSelectUser(user.id)}
+                      className="flex-1 min-w-0 space-y-1.5 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[12px] tabular-nums">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="text-[14.5px] font-semibold text-[var(--fg)]"
+                            title={`精确总计：${formatExact(total)} Token`}
+                          >
+                            {formatTokens(total, compact)}
                           </span>
-                        ))}
+                          <span className="text-[11.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--secondary)]">
+                            占比 {formatPercent(user.share)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 text-[11.5px] text-[var(--muted)] shrink-0">
+                          <span>缓存 {formatPercent(user.usage.cache_share)}</span>
+                        </div>
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Share Progress & Composition */}
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[12px] tabular-nums">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="text-[14.5px] font-semibold text-[var(--fg)]"
-                          title={`精确总计：${formatExact(total)} Token`}
-                        >
-                          {formatTokens(total, compact)}
-                        </span>
-                        <span className="text-[11.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--secondary)]">
-                          占比 {formatPercent(user.share)}
-                        </span>
+                      <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${Math.max(user.share * 100, total > 0 ? 1.2 : 0)}%`,
+                            backgroundColor: colorCss,
+                          }}
+                        />
                       </div>
-                      <div className="flex items-center gap-2 text-[11.5px] text-[var(--muted)] shrink-0">
-                        <span>缓存 {formatPercent(user.usage.cache_share)}</span>
-                        <span className="hidden sm:inline text-[var(--faint)]">·</span>
-                        <span className="hidden sm:inline">
-                          {formatExact(user.usage.responses)} 调用 / {formatExact(user.usage.tool_calls)} 工具
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
-                      <div
-                        className="h-full rounded-full transition-all duration-300"
-                        style={{
-                          width: `${Math.max(user.share * 100, total > 0 ? 1.2 : 0)}%`,
-                          backgroundColor: colorCss,
-                        }}
-                      />
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--faint)]">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 text-[11px] text-[var(--faint)]">
                         <div className="w-16 h-1 rounded-full bg-[var(--segment-track)] overflow-hidden flex">
                           {total > 0 && (
                             <>
@@ -262,43 +364,49 @@ export function MemberLeaderboard({
                           {formatTokens(user.usage.output_tokens, compact)}
                         </span>
                       </div>
+                    </button>
+                  )}
 
-                      {topModel && (
-                        <span className="inline-flex items-center gap-1.5 text-[var(--muted)] truncate max-w-[200px]">
-                          <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
-                            style={{
-                              backgroundColor: familyColorVar(
-                                detectModelFamily(topModel.model, topModel.display_name)
-                              ),
-                            }}
-                          />
-                          <span className="truncate">{topModel.display_name}</span>
-                        </span>
+                  {/* Right: User Total Tokens + Multi-Currency AA + Drawer Trigger */}
+                  <button
+                    type="button"
+                    onClick={() => onSelectUser(user.id)}
+                    className="flex items-center justify-between md:justify-end gap-2.5 md:w-[148px] shrink-0 text-left md:text-right cursor-pointer group"
+                  >
+                    <div className="tabular-nums min-w-0">
+                      {formattedUserCost ? (
+                        <>
+                          <div
+                            className="text-[13.5px] font-semibold text-[var(--fg)] truncate"
+                            title={`各订阅池预计 AA 合计：${formattedUserCost}`}
+                          >
+                            {formattedUserCost}
+                          </div>
+                          <div
+                            className="text-[11px] text-[var(--faint)]"
+                            title={`个人累计精确值：${formatExact(total)} Token`}
+                          >
+                            共 {formatTokens(total, compact)}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div
+                            className="text-[14px] font-semibold text-[var(--fg)]"
+                            title={`个人累计精确值：${formatExact(total)} Token`}
+                          >
+                            {formatTokens(total, compact)}
+                          </div>
+                          <div className="text-[11px] text-[var(--faint)]">
+                            {relativeTime(user.last_seen_at, nowMs)}
+                          </div>
+                        </>
                       )}
                     </div>
-                  </div>
-
-                  {/* Optional AA Cost Share + Chevron */}
-                  <div className="flex items-center justify-between md:justify-end gap-3 md:w-[130px] shrink-0">
-                    {showCost && user.estimated_cost !== null ? (
-                      <div className="text-left md:text-right tabular-nums">
-                        <div className="text-[14px] font-semibold text-[var(--fg)]">
-                          {formatCurrency(user.estimated_cost, costCurrency)}
-                        </div>
-                        <div className="text-[11px] text-[var(--faint)]">
-                          AA {formatPercent(user.cost_share)}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="text-left md:text-right text-[11.5px] text-[var(--faint)] tabular-nums">
-                        {relativeTime(user.last_seen_at, nowMs)}
-                      </div>
-                    )}
                     <ChevronRight className="w-4 h-4 text-[var(--faint)] group-hover:text-[var(--fg)] group-hover:translate-x-0.5 transition-all shrink-0" />
-                  </div>
+                  </button>
                 </div>
-              </button>
+              </div>
             );
           })}
 
@@ -316,7 +424,7 @@ export function MemberLeaderboard({
                   </span>
                 </div>
                 <p className="text-[11.5px] text-[var(--muted)] mt-0.5">
-                  新接入设备默认进入待分配队列，避免按邮箱自动拆分成员；请认领给对应使用人
+                  新接入设备默认进入待分配队列（在账号设置「默认使用人」后将自动归人）；请认领给对应使用人
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0 tabular-nums">
@@ -325,7 +433,7 @@ export function MemberLeaderboard({
                     {formatTokens(unassignedDevices.usage.total_tokens, compact)}
                   </div>
                   <div className="text-[11px] text-[var(--muted)]">
-                    占比 {formatPercent(unassignedDevices.share)}
+                    占全组 {formatPercent(unassignedDevices.share)}
                   </div>
                 </div>
                 <button

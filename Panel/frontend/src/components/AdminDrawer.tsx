@@ -92,7 +92,7 @@ export function AdminDrawer({
 
   // Create & Edit Pool form
   const [newPoolName, setNewPoolName] = useState('');
-  const [newPoolPlan, setNewPoolPlan] = useState<PoolPlanType>('ultra');
+  const [newPoolPlan, setNewPoolPlan] = useState<PoolPlanType>('ultra_20x');
   const [newPoolPrimaryAcc, setNewPoolPrimaryAcc] = useState('');
   const [newPoolCost, setNewPoolCost] = useState('');
   const [newPoolCurrency, setNewPoolCurrency] = useState<CostCurrency>('USD');
@@ -100,7 +100,7 @@ export function AdminDrawer({
   const [newPoolWeekLimit, setNewPoolWeekLimit] = useState('');
   const [editingPoolId, setEditingPoolId] = useState<number | null>(null);
   const [editPoolName, setEditPoolName] = useState('');
-  const [editPoolPlan, setEditPoolPlan] = useState<PoolPlanType>('ultra');
+  const [editPoolPlan, setEditPoolPlan] = useState<PoolPlanType>('ultra_20x');
   const [editPoolColor, setEditPoolColor] = useState('indigo');
   const [editPoolPrimaryAcc, setEditPoolPrimaryAcc] = useState('');
   const [editPoolCost, setEditPoolCost] = useState('');
@@ -115,6 +115,7 @@ export function AdminDrawer({
   const [newAccLabel, setNewAccLabel] = useState('');
   const [newAccRole, setNewAccRole] = useState<AccountRole>('family_member');
   const [newAccPoolId, setNewAccPoolId] = useState('');
+  const [newAccDefaultUserId, setNewAccDefaultUserId] = useState('');
   const [onlyUnassignedAccounts, setOnlyUnassignedAccounts] = useState(false);
 
   // Settings form drafts
@@ -520,11 +521,13 @@ export function AdminDrawer({
     };
     if (newAccLabel.trim()) payload.label = newAccLabel.trim();
     if (newAccPoolId) payload.pool_id = Number(newAccPoolId);
+    if (newAccDefaultUserId) payload.default_user_id = Number(newAccDefaultUserId);
     try {
       await api.createAdminAccount(payload);
       setNewAccEmail('');
       setNewAccLabel('');
       setNewAccPoolId('');
+      setNewAccDefaultUserId('');
       await loadAllAdminData();
       onDataChanged();
       flash('ok', '已预录 Google 账号');
@@ -539,12 +542,32 @@ export function AdminDrawer({
     okMsg: string
   ) => {
     try {
-      await api.updateAdminAccount(accountId, patch);
+      const res = await api.updateAdminAccount(accountId, patch);
       await loadAllAdminData();
       onDataChanged();
-      flash('ok', okMsg);
+      const claimed = res.auto_claimed_devices ?? 0;
+      flash('ok', claimed > 0 ? `${okMsg}，并自动认领了 ${claimed} 台待分配设备` : okMsg);
     } catch (err) {
       flash('err', err instanceof ApiError ? err.message : '更新账号失败');
+    }
+  };
+
+  const handleQuickCreatePoolForAccount = async (acc: AdminAccountItem) => {
+    const inferredPlan: PoolPlanType = acc.inferred_plan_type ?? 'ultra';
+    const baseName = acc.label || acc.account_name || acc.email.split('@')[0] || acc.email;
+    const poolName = `${planTypeLabel(inferredPlan)} · ${baseName}`.slice(0, 80);
+    try {
+      await api.createAdminPool({
+        name: poolName,
+        plan_type: inferredPlan,
+        primary_account_id: acc.id,
+        cost_currency: 'USD',
+      });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已为 ${acc.email} 创建独立订阅池「${poolName}」`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '一键建池失败');
     }
   };
 
@@ -965,6 +988,26 @@ export function AdminDrawer({
                                     待认领
                                   </span>
                                 )}
+                                {dev.detected_tier_name && (
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded ${
+                                      dev.tier_mismatch
+                                        ? 'bg-[var(--red-soft)] text-[var(--red)] font-medium'
+                                        : 'bg-[var(--segment-track)] text-[var(--secondary)]'
+                                    }`}
+                                  >
+                                    {dev.detected_tier_name}
+                                    {dev.tier_mismatch ? ' · 套餐不符' : ''}
+                                  </span>
+                                )}
+                                {(dev.distinct_account_count ?? 0) > 1 && (
+                                  <span
+                                    className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)]"
+                                    title="该设备历史累计观测到多个不同 Google 账号，如预期为一机一号请核对是否曾误切号"
+                                  >
+                                    历史含 {dev.distinct_account_count} 个账号
+                                  </span>
+                                )}
                               </div>
                               <p className="text-[11px] text-[var(--faint)] truncate mt-0.5">
                                 {dev.hostname}
@@ -1071,11 +1114,13 @@ export function AdminDrawer({
                     onSubmit={handleCreatePool}
                     className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3"
                   >
-                    <div className="font-medium text-[var(--fg)]">新建主账号订阅池（每个 Ultra 家庭组一个池）</div>
+                    <div className="font-medium text-[var(--fg)]">
+                      新建主账号订阅池（每个独立付费订阅一个池，含家庭组或独享订阅）
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <input
                         type="text"
-                        placeholder="池名称，如 Ultra 1号车"
+                        placeholder="池名称，如 Ultra 20x 1号车"
                         value={newPoolName}
                         onChange={(e) => setNewPoolName(e.target.value)}
                         className="panel-input h-8 px-2.5 text-[12px]"
@@ -1085,6 +1130,8 @@ export function AdminDrawer({
                         onChange={(e) => setNewPoolPlan(e.target.value as PoolPlanType)}
                         className="panel-input h-8 px-2 text-[12px]"
                       >
+                        <option value="ultra_20x">Google AI Ultra 20x</option>
+                        <option value="ultra_5x">Google AI Ultra 5x</option>
                         <option value="ultra">Google AI Ultra</option>
                         <option value="pro">Google AI Pro</option>
                         <option value="free">Free</option>
@@ -1092,13 +1139,21 @@ export function AdminDrawer({
                       </select>
                       <select
                         value={newPoolPrimaryAcc}
-                        onChange={(e) => setNewPoolPrimaryAcc(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setNewPoolPrimaryAcc(val);
+                          const matched = accounts.find((a) => String(a.id) === val);
+                          if (matched?.inferred_plan_type) {
+                            setNewPoolPlan(matched.inferred_plan_type);
+                          }
+                        }}
                         className="panel-input h-8 px-2 text-[12px]"
                       >
                         <option value="">主账号（可稍后指定）</option>
                         {accounts.map((a) => (
                           <option key={a.id} value={a.id}>
                             {a.email}
+                            {a.detected_tier_name ? ` (${a.detected_tier_name})` : ''}
                           </option>
                         ))}
                       </select>
@@ -1166,11 +1221,16 @@ export function AdminDrawer({
                                   style={{ backgroundColor: memberColorVar(p.color) }}
                                 />
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
                                     <span className="font-medium text-[var(--fg)] truncate">{p.name}</span>
-                                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] uppercase">
+                                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px]">
                                       {planTypeLabel(p.plan_type)}
                                     </span>
+                                    {(p.tier_mismatch_count ?? 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[var(--red-soft)] text-[10px] text-[var(--red)] font-medium">
+                                        {p.tier_mismatch_count} 号套餐不符
+                                      </span>
+                                    )}
                                     {p.is_hidden && (
                                       <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--faint)]">
                                         已隐藏
@@ -1223,6 +1283,8 @@ export function AdminDrawer({
                                     onChange={(e) => setEditPoolPlan(e.target.value as PoolPlanType)}
                                     className="panel-input h-8 px-2 text-[12px]"
                                   >
+                                    <option value="ultra_20x">Ultra 20x</option>
+                                    <option value="ultra_5x">Ultra 5x</option>
                                     <option value="ultra">Ultra</option>
                                     <option value="pro">Pro</option>
                                     <option value="free">Free</option>
@@ -1295,7 +1357,7 @@ export function AdminDrawer({
                                   />
                                 </div>
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     {MEMBER_COLOR_TOKENS.map((c) => (
                                       <button
                                         key={c}
@@ -1354,7 +1416,7 @@ export function AdminDrawer({
                         onChange={(e) => setNewAccRole(e.target.value as AccountRole)}
                         className="panel-input h-8 px-2 text-[12px]"
                       >
-                        <option value="primary">主账号 (Ultra 订阅者)</option>
+                        <option value="primary">主账号 (订阅持有者)</option>
                         <option value="family_member">家庭子账号</option>
                         <option value="standalone">独立账号</option>
                         <option value="unknown">待标注</option>
@@ -1362,12 +1424,25 @@ export function AdminDrawer({
                       <select
                         value={newAccPoolId}
                         onChange={(e) => setNewAccPoolId(e.target.value)}
-                        className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[140px]"
+                        className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[130px]"
                       >
                         <option value="">暂不归入主账号池</option>
                         {pools.map((p) => (
                           <option key={p.id} value={p.id}>
                             归入池：{p.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={newAccDefaultUserId}
+                        onChange={(e) => setNewAccDefaultUserId(e.target.value)}
+                        className="panel-input h-8 px-2 text-[12px] flex-1 min-w-[130px]"
+                        title="一机一号模式下，使用此账号的新设备上报将自动归属该使用人"
+                      >
+                        <option value="">默认使用人（可选）</option>
+                        {users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            自动归人：{u.name}
                           </option>
                         ))}
                       </select>
@@ -1417,8 +1492,20 @@ export function AdminDrawer({
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="font-medium text-[var(--fg)] truncate">{acc.email}</span>
                                 {acc.detected_tier_name && (
-                                  <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--secondary)]">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[10.5px] ${
+                                      acc.tier_mismatch
+                                        ? 'bg-[var(--red-soft)] text-[var(--red)] font-medium'
+                                        : 'bg-[var(--segment-track)] text-[var(--secondary)]'
+                                    }`}
+                                    title={
+                                      acc.tier_mismatch
+                                        ? `实测套餐与当前所属池档位（${planTypeLabel(acc.pool_plan_type)}）不符`
+                                        : `实测套餐：${acc.detected_tier_name}${acc.detected_tier_id ? ` (${acc.detected_tier_id})` : ''}`
+                                    }
+                                  >
                                     {acc.detected_tier_name}
+                                    {acc.tier_mismatch ? ' · 与池档位不符' : ''}
                                   </span>
                                 )}
                               </div>
@@ -1428,16 +1515,28 @@ export function AdminDrawer({
                                 当前绑定 {acc.device_count} 台设备 · 最近活跃 {relativeTime(acc.last_seen_at)}
                               </p>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteAccount(acc)}
-                              className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {acc.pool_id === null && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickCreatePoolForAccount(acc)}
+                                  className="h-7 px-2 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium hover:opacity-90 cursor-pointer"
+                                  title="为该独立付费账号一键创建单主号订阅池"
+                                >
+                                  一键建独立池
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteAccount(acc)}
+                                className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-[var(--separator)]">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1.5 border-t border-[var(--separator)]">
                             <select
                               value={acc.role}
                               onChange={(e) =>
@@ -1449,7 +1548,7 @@ export function AdminDrawer({
                               }
                               className="panel-input h-7 px-2 text-[12px]"
                             >
-                              <option value="primary">角色：主账号 (Ultra 订阅者)</option>
+                              <option value="primary">角色：主账号 (订阅持有者)</option>
                               <option value="family_member">角色：家庭子账号</option>
                               <option value="standalone">角色：独立账号</option>
                               <option value="unknown">角色：待标注</option>
@@ -1463,15 +1562,37 @@ export function AdminDrawer({
                                   e.target.value === ''
                                     ? { clear_pool: true }
                                     : { pool_id: Number(e.target.value) },
-                                  `已更新 ${acc.email} 的所属主账号池`
+                                  `已更新 ${acc.email} 的所属订阅池`
                                 )
                               }
                               className="panel-input h-7 px-2 text-[12px]"
                             >
-                              <option value="">— 待归入主账号池 —</option>
+                              <option value="">— 待归入订阅池 —</option>
                               {pools.map((p) => (
                                 <option key={p.id} value={p.id}>
                                   所属池：{p.name}
+                                </option>
+                              ))}
+                            </select>
+
+                            <select
+                              value={acc.default_user_id ?? ''}
+                              onChange={(e) =>
+                                handleQuickUpdateAccount(
+                                  acc.id,
+                                  e.target.value === ''
+                                    ? { clear_default_user: true }
+                                    : { default_user_id: Number(e.target.value) },
+                                  `已更新 ${acc.email} 的默认使用人`
+                                )
+                              }
+                              className="panel-input h-7 px-2 text-[12px]"
+                              title="一机一号模式下，使用此账号的新设备或待分配设备将自动归属该使用人"
+                            >
+                              <option value="">默认使用人：未绑定</option>
+                              {users.map((u) => (
+                                <option key={u.id} value={u.id}>
+                                  自动归人：{u.name}
                                 </option>
                               ))}
                             </select>

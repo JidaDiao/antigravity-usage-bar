@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  ArrowLeftRight,
   Calendar,
   Hash,
   LogOut,
@@ -10,9 +11,9 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
-import type { RangeKey, Role, SourceFilter } from '../types/api';
+import type { RangeKey, Role, SourceFilter, ViewerUserIdentity } from '../types/api';
 import type { ThemeMode } from '../lib/theme';
-import { relativeTime } from '../lib/format';
+import { memberColorVar, relativeTime } from '../lib/format';
 import { GaugeLogo } from './GaugeLogo';
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
@@ -34,6 +35,7 @@ const SOURCE_OPTIONS: { key: SourceFilter; label: string }[] = [
 interface HeaderBarProps {
   groupName: string;
   role: Role;
+  viewerUser?: ViewerUserIdentity | null;
   range: RangeKey;
   customFrom: string;
   customTo: string;
@@ -49,7 +51,8 @@ interface HeaderBarProps {
   onToggleCompact: () => void;
   onRefresh: () => void;
   onOpenSetup: () => void;
-  onOpenAdmin: () => void;
+  onOpenAdmin?: () => void;
+  onSwitchViewerUser?: () => void;
   onToggleTheme: () => void;
   onLogout: () => void;
 }
@@ -57,6 +60,7 @@ interface HeaderBarProps {
 export function HeaderBar({
   groupName,
   role,
+  viewerUser,
   range,
   customFrom,
   customTo,
@@ -73,6 +77,7 @@ export function HeaderBar({
   onRefresh,
   onOpenSetup,
   onOpenAdmin,
+  onSwitchViewerUser,
   onToggleTheme,
   onLogout,
 }: HeaderBarProps) {
@@ -102,14 +107,22 @@ export function HeaderBar({
               <GaugeLogo size={17} />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-[15px] font-semibold tracking-tight truncate">{groupName}</h1>
-                {role === 'admin' && (
+                {role === 'admin' ? (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
                     <ShieldCheck className="w-3 h-3" />
                     车主
                   </span>
-                )}
+                ) : viewerUser ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[var(--segment-track)] text-[var(--fg)] shrink-0">
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: memberColorVar(viewerUser.color) }}
+                    />
+                    {viewerUser.name}
+                  </span>
+                ) : null}
               </div>
               <p className="text-[11px] text-[var(--faint)] tabular-nums truncate">
                 {lastUpdatedAt ? `更新于 ${relativeTime(lastUpdatedAt, nowMs)}` : '加载中…'} · Asia/Shanghai
@@ -153,19 +166,29 @@ export function HeaderBar({
               <span className="hidden md:inline">接入指引</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className={`h-8 px-2.5 rounded-lg border text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer ${
-                role === 'admin'
-                  ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                  : 'border-[var(--line)] bg-[var(--card)] text-[var(--secondary)] hover:text-[var(--fg)] hover:border-[var(--faint)]'
-              }`}
-              title="车主管理（成员、月费分摊、配额、密钥）"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">管理</span>
-            </button>
+            {role === 'admin' && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="h-8 px-2.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] font-medium text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="车主管理（成员、月费分摊、配额、密钥）"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">管理</span>
+              </button>
+            )}
+
+            {role === 'viewer' && onSwitchViewerUser && (
+              <button
+                type="button"
+                onClick={onSwitchViewerUser}
+                className="h-8 px-2.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--secondary)] hover:text-[var(--fg)] hover:border-[var(--faint)] flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="切换其他用户名或创建新用户"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--muted)]" />
+                <span className="hidden md:inline">切换用户</span>
+              </button>
+            )}
 
             <button
               type="button"

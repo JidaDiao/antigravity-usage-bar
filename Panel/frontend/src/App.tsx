@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { api, ApiError } from './lib/api';
 import { useTheme } from './lib/theme';
@@ -9,9 +9,13 @@ import type {
   RangeKey,
   Role,
   SourceFilter,
+  ViewerPersonalDashboardResponse,
+  ViewerUserIdentity,
   ViewMode,
 } from './types/api';
 import { LoginGate } from './components/LoginGate';
+import { ViewerIdentityGate } from './components/ViewerIdentityGate';
+import { ViewerDashboard } from './components/ViewerDashboard';
 import { HeaderBar } from './components/HeaderBar';
 import { OverviewHero } from './components/OverviewHero';
 import { MemberLeaderboard } from './components/MemberLeaderboard';
@@ -50,7 +54,7 @@ export default function App() {
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
-  const [range, setRange] = useState<RangeKey>('today');
+  const [range, setRange] = useState<RangeKey>('week');
   const [customFrom, setCustomFrom] = useState<string>(weekAgoDateShanghai);
   const [customTo, setCustomTo] = useState<string>(todayDateShanghai);
   const [source, setSource] = useState<SourceFilter>('all');
@@ -58,6 +62,7 @@ export default function App() {
   const [compact, setCompact] = useState<boolean>(true);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [myDashboard, setMyDashboard] = useState<ViewerPersonalDashboardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -67,6 +72,9 @@ export default function App() {
   const [setupOpen, setSetupOpen] = useState<boolean>(false);
   const [adminOpen, setAdminOpen] = useState<boolean>(false);
   const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('devices');
+
+  const overviewReqIdRef = useRef(0);
+  const myReqIdRef = useRef(0);
 
   const openAdminTab = (tab: AdminTab) => {
     setAdminInitialTab(tab);
@@ -88,40 +96,98 @@ export default function App() {
     checkAuth();
   }, [checkAuth]);
 
+  const isAdminAuthenticated = Boolean(auth?.authenticated && auth.role === 'admin');
+  const isViewerWithUser = Boolean(auth?.authenticated && auth.role === 'viewer' && auth.viewer_user);
+  const viewerUserId = auth?.viewer_user?.id ?? null;
+
   const fetchOverview = useCallback(
     async (silent = false) => {
-      if (!auth?.authenticated) return;
+      if (!isAdminAuthenticated) return;
+      const reqId = ++overviewReqIdRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await api.getOverview({ range, source, from: customFrom, to: customTo });
+        if (reqId !== overviewReqIdRef.current) return;
         setOverview(res);
         setLoadError(null);
         document.title = res.group.name;
       } catch (err) {
+        if (reqId !== overviewReqIdRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
-          setAuth((prev) => (prev ? { ...prev, authenticated: false, role: null } : prev));
+          setAuth((prev) =>
+            prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
+          );
           setOverview(null);
           return;
         }
         setLoadError(err instanceof ApiError ? err.message : '拉取看板数据失败');
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && reqId === overviewReqIdRef.current) setLoading(false);
       }
     },
-    [auth?.authenticated, range, source, customFrom, customTo]
+    [isAdminAuthenticated, range, source, customFrom, customTo]
+  );
+
+  const fetchMyDashboard = useCallback(
+    async (silent = false) => {
+      if (!isViewerWithUser || viewerUserId === null) return;
+      const reqId = ++myReqIdRef.current;
+      if (!silent) setLoading(true);
+      try {
+        const res = await api.getMyDashboard({ range, source, from: customFrom, to: customTo });
+        if (reqId !== myReqIdRef.current) return;
+        setMyDashboard(res);
+        setLoadError(null);
+        document.title = `${res.user.name} · ${res.group_name}`;
+      } catch (err) {
+        if (reqId !== myReqIdRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setAuth((prev) =>
+            prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
+          );
+          setMyDashboard(null);
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          setAuth((prev) => (prev ? { ...prev, viewer_user: null } : prev));
+          setMyDashboard(null);
+          setLoadError(null);
+          return;
+        }
+        setLoadError(err instanceof ApiError ? err.message : '拉取个人订阅数据失败');
+      } finally {
+        if (!silent && reqId === myReqIdRef.current) setLoading(false);
+      }
+    },
+    [isViewerWithUser, viewerUserId, range, source, customFrom, customTo]
+  );
+
+  const fetchActiveData = useCallback(
+    (silent = false) => {
+      if (isAdminAuthenticated) {
+        return fetchOverview(silent);
+      }
+      if (isViewerWithUser) {
+        return fetchMyDashboard(silent);
+      }
+      return Promise.resolve();
+    },
+    [isAdminAuthenticated, isViewerWithUser, fetchOverview, fetchMyDashboard]
   );
 
   useEffect(() => {
-    if (auth?.authenticated) {
+    if (isAdminAuthenticated) {
       fetchOverview(false);
+    } else if (isViewerWithUser) {
+      fetchMyDashboard(false);
     }
-  }, [auth?.authenticated, fetchOverview]);
+  }, [isAdminAuthenticated, isViewerWithUser, fetchOverview, fetchMyDashboard]);
 
   useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (!isAdminAuthenticated && !isViewerWithUser) return;
     const refreshId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        fetchOverview(true);
+        fetchActiveData(true);
       }
     }, AUTO_REFRESH_MS);
     const clockId = window.setInterval(() => setNowMs(Date.now()), 15_000);
@@ -129,10 +195,10 @@ export default function App() {
       window.clearInterval(refreshId);
       window.clearInterval(clockId);
     };
-  }, [auth?.authenticated, fetchOverview]);
+  }, [isAdminAuthenticated, isViewerWithUser, fetchActiveData]);
 
   useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (!isAdminAuthenticated && !isViewerWithUser) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -140,34 +206,72 @@ export default function App() {
       if (e.key === 'u' || e.key === 'U') {
         setCompact((c) => !c);
       } else if (e.key === 'r' || e.key === 'R') {
-        fetchOverview(false);
+        fetchActiveData(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [auth?.authenticated, fetchOverview]);
+  }, [isAdminAuthenticated, isViewerWithUser, fetchActiveData]);
 
-  const handleLoginSuccess = (role: Role, groupName: string) => {
+  const handleLoginSuccess = (role: Role, groupName: string, viewerUser: ViewerUserIdentity | null) => {
+    overviewReqIdRef.current += 1;
+    myReqIdRef.current += 1;
+    setLoading(false);
+    setLoadError(null);
+    setOverview(null);
+    setMyDashboard(null);
     setAuth((prev) => ({
       authenticated: true,
       role,
+      viewer_user: viewerUser,
       group_name: groupName,
       version: prev?.version ?? '1.3.0',
     }));
   };
 
-  const handleLogout = async () => {
+  const handleViewerSelected = (user: ViewerUserIdentity) => {
+    myReqIdRef.current += 1;
+    setLoading(false);
+    setLoadError(null);
+    setMyDashboard(null);
+    setAuth((prev) => (prev ? { ...prev, viewer_user: user } : prev));
+  };
+
+  const handleSwitchViewerUser = async () => {
+    myReqIdRef.current += 1;
+    try {
+      await api.clearViewerUser();
+    } finally {
+      myReqIdRef.current += 1;
+      setLoading(false);
+      setSetupOpen(false);
+      setMyDashboard(null);
+      setLoadError(null);
+      setAuth((prev) => (prev ? { ...prev, viewer_user: null } : prev));
+    }
+  };
+
+  const handleLogout = useCallback(async () => {
+    overviewReqIdRef.current += 1;
+    myReqIdRef.current += 1;
     try {
       await api.logout();
     } finally {
+      overviewReqIdRef.current += 1;
+      myReqIdRef.current += 1;
+      setLoading(false);
       setSelectedUserId(null);
       setSelectedPoolId(null);
       setSetupOpen(false);
       setAdminOpen(false);
       setOverview(null);
-      setAuth((prev) => (prev ? { ...prev, authenticated: false, role: null } : prev));
+      setMyDashboard(null);
+      setLoadError(null);
+      setAuth((prev) =>
+        prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
+      );
     }
-  };
+  }, []);
 
   if (bootError) {
     return (
@@ -206,13 +310,94 @@ export default function App() {
     );
   }
 
+  // Regular viewer logged in with password -> select existing username or create new username.
+  if (auth.role === 'viewer' && !auth.viewer_user) {
+    return (
+      <ViewerIdentityGate
+        groupName={auth.group_name}
+        version={auth.version}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onSelected={handleViewerSelected}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // Regular viewer personal view: ONLY sees own participated subscriptions, own usage, co-sharers & shares %.
+  if (auth.role === 'viewer' && auth.viewer_user) {
+    return (
+      <div className="min-h-screen flex flex-col">
+        <HeaderBar
+          groupName={myDashboard?.group_name ?? auth.group_name}
+          role="viewer"
+          viewerUser={auth.viewer_user}
+          range={range}
+          customFrom={customFrom}
+          customTo={customTo}
+          source={source}
+          compact={compact}
+          theme={theme}
+          loading={loading}
+          lastUpdatedAt={myDashboard?.generated_at ?? null}
+          nowMs={nowMs}
+          onRangeChange={setRange}
+          onCustomRangeApply={(from, to) => {
+            setCustomFrom(from);
+            setCustomTo(to);
+            setRange('custom');
+          }}
+          onSourceChange={setSource}
+          onToggleCompact={() => setCompact((c) => !c)}
+          onRefresh={() => fetchMyDashboard(false)}
+          onOpenSetup={() => setSetupOpen(true)}
+          onSwitchViewerUser={handleSwitchViewerUser}
+          onToggleTheme={toggleTheme}
+          onLogout={handleLogout}
+        />
+
+        <main className="flex-1 max-w-[1120px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
+          {loadError && (
+            <div className="rounded-xl border border-[var(--red)]/30 bg-[var(--red-soft)] px-4 py-2.5 text-[12.5px] text-[var(--red)] flex items-center justify-between gap-2">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                onClick={() => fetchMyDashboard(false)}
+                className="underline cursor-pointer shrink-0"
+              >
+                重试
+              </button>
+            </div>
+          )}
+
+          {myDashboard ? (
+            <ViewerDashboard
+              data={myDashboard}
+              compact={compact}
+              nowMs={nowMs}
+              onToggleCompact={() => setCompact((c) => !c)}
+              onOpenSetup={() => setSetupOpen(true)}
+            />
+          ) : (
+            <div className="panel-card p-12 text-center text-[13px] text-[var(--muted)]">
+              加载中…
+            </div>
+          )}
+        </main>
+
+        <SetupGuideModal open={setupOpen} onClose={() => setSetupOpen(false)} />
+      </div>
+    );
+  }
+
   const showCost =
     overview !== null &&
-    overview.group.monthly_plan_cost !== null &&
-    overview.group.monthly_plan_cost > 0;
+    ((overview.group.monthly_plan_cost !== null && overview.group.monthly_plan_cost > 0) ||
+      overview.group.cost_source === 'mixed_currency');
 
   const unassignedDevicesCount = overview?.fleet.unassigned_device_count ?? 0;
   const unassignedAccountsCount = overview?.fleet.unassigned_account_count ?? 0;
+  const tierMismatchCount = overview?.fleet.tier_mismatch_count ?? 0;
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -261,16 +446,18 @@ export default function App() {
           </div>
         )}
 
-        {/* Unassigned Devices / Accounts Banner */}
-        {overview && (unassignedDevicesCount > 0 || unassignedAccountsCount > 0) && (
+        {/* Unassigned Devices / Accounts / Tier Mismatch Banner */}
+        {overview && (unassignedDevicesCount > 0 || unassignedAccountsCount > 0 || tierMismatchCount > 0) && (
           <div className="rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/50 px-4 py-2.5 text-[12.5px] text-[var(--amber)] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>
-                待配置归属：
+                待核对配置：
                 {unassignedDevicesCount > 0 && <strong> {unassignedDevicesCount} 台设备待认领使用人</strong>}
-                {unassignedDevicesCount > 0 && unassignedAccountsCount > 0 && '，'}
+                {unassignedDevicesCount > 0 && (unassignedAccountsCount > 0 || tierMismatchCount > 0) && '，'}
                 {unassignedAccountsCount > 0 && <strong> {unassignedAccountsCount} 个账号待归入主账号池</strong>}
+                {unassignedAccountsCount > 0 && tierMismatchCount > 0 && '，'}
+                {tierMismatchCount > 0 && <strong> {tierMismatchCount} 个账号实测套餐与池档位不符</strong>}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -283,13 +470,13 @@ export default function App() {
                   认领设备
                 </button>
               )}
-              {unassignedAccountsCount > 0 && (
+              {(unassignedAccountsCount > 0 || tierMismatchCount > 0) && (
                 <button
                   type="button"
                   onClick={() => openAdminTab('accounts')}
                   className="px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--amber)]/40 text-[11.5px] font-medium hover:bg-[var(--hover)] cursor-pointer"
                 >
-                  配置账号归池
+                  {tierMismatchCount > 0 && unassignedAccountsCount === 0 ? '核对套餐档位' : '配置账号归池'}
                 </button>
               )}
             </div>
@@ -317,6 +504,7 @@ export default function App() {
                 nowMs={nowMs}
                 onViewModeChange={setViewMode}
                 onSelectUser={setSelectedUserId}
+                onSelectPool={setSelectedPoolId}
                 onOpenSetup={() => setSetupOpen(true)}
                 onOpenAdminDevices={() => openAdminTab('devices')}
               />
@@ -330,6 +518,7 @@ export default function App() {
                 nowMs={nowMs}
                 onViewModeChange={setViewMode}
                 onSelectPool={setSelectedPoolId}
+                onSelectUser={setSelectedUserId}
                 onOpenAdminTab={openAdminTab}
               />
             )}
@@ -346,15 +535,10 @@ export default function App() {
           </>
         ) : (
           <div className="panel-card p-12 text-center text-[13px] text-[var(--muted)]">
-            正在拉取全组用量数据…
+            加载中…
           </div>
         )}
       </main>
-
-      <footer className="max-w-[1220px] w-full mx-auto px-4 sm:px-6 py-5 text-[11.5px] text-[var(--faint)] flex flex-wrap items-center justify-between gap-2">
-        <span>Antigravity Usage Panel v{auth.version} · 账号 / 设备 / 使用人 / 主账号池解耦统计</span>
-        <span>快捷键：U 切换 K/M 与精确值 · R 刷新</span>
-      </footer>
 
       <MemberDrawer
         memberId={selectedUserId}
@@ -380,6 +564,10 @@ export default function App() {
         compact={compact}
         nowMs={nowMs}
         onClose={() => setSelectedPoolId(null)}
+        onSelectUser={(uid) => {
+          setSelectedPoolId(null);
+          setSelectedUserId(uid);
+        }}
       />
 
       <SetupGuideModal open={setupOpen} onClose={() => setSetupOpen(false)} />

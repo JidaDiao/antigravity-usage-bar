@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MEMBER_COLOR_TOKENS,
   accountRoleLabel,
   detectModelFamily,
   formatCompact,
@@ -7,8 +8,11 @@ import {
   formatCountdown,
   formatCurrency,
   formatExact,
+  formatMultiCurrency,
   formatPercent,
+  memberColorVar,
   planTypeLabel,
+  planTypeShortLabel,
   quotaWindowLabel,
 } from './format';
 
@@ -36,6 +40,10 @@ describe('TokenFormatter parity with Usage/TokenFormatter.swift', () => {
     expect(formatCurrency(33.33, 'USD')).toBe('$33.33');
     expect(formatCurrency(66.5, 'CNY')).toBe('¥66.50');
     expect(detectModelFamily('MODEL_GOOGLE_GEMINI_2_5_PRO')).toBe('gemini');
+    expect(detectModelFamily('orchestrator_argon')).toBe('gemini');
+    expect(detectModelFamily('carbon-v1')).toBe('gemini');
+    expect(detectModelFamily('neon-fast')).toBe('gemini');
+    expect(detectModelFamily('hydrogen-preview')).toBe('gemini');
     expect(detectModelFamily('claude-opus-4-5-thinking')).toBe('claude');
     expect(detectModelFamily('gpt-5-codex')).toBe('gpt');
     expect(detectModelFamily(null, '未知模型')).toBe('other');
@@ -49,8 +57,18 @@ describe('TokenFormatter parity with Usage/TokenFormatter.swift', () => {
     expect(accountRoleLabel('primary')).toBe('主账号');
     expect(accountRoleLabel('family_member')).toBe('家庭子账号');
     expect(accountRoleLabel('standalone')).toBe('独立账号');
+    expect(planTypeLabel('ultra_20x')).toBe('Ultra 20x');
+    expect(planTypeLabel('ultra_5x')).toBe('Ultra 5x');
     expect(planTypeLabel('ultra')).toBe('Ultra');
     expect(planTypeLabel('pro')).toBe('Pro');
+    expect(planTypeShortLabel('ultra_20x')).toBe('20x');
+    expect(planTypeShortLabel('ultra_5x')).toBe('5x');
+    expect(planTypeShortLabel('ultra')).toBe('Ultra');
+    expect(formatMultiCurrency({ USD: 120, CNY: 288.5 })).toBe('¥288.50 + $120.00');
+    expect(formatMultiCurrency({})).toBe('—');
+    expect(MEMBER_COLOR_TOKENS).toHaveLength(16);
+    expect(memberColorVar('cyan')).toBe('var(--mc-cyan)');
+    expect(memberColorVar('unknown-color')).toBe('var(--mc-indigo)');
     expect(quotaWindowLabel('5h')).toBe('5h');
     expect(quotaWindowLabel('weekly')).toBe('周');
     expect(quotaWindowLabel('daily')).toBe('日');

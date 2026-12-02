@@ -90,10 +90,19 @@ export function formatPercent(ratio: number | null | undefined, digits = 1): str
   return `${pct.toFixed(digits)}%`;
 }
 
-export function formatCurrency(amount: number | null | undefined, currency: CostCurrency): string {
+export function formatCurrency(amount: number | null | undefined, currency: CostCurrency | string): string {
   if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
   const symbol = currency === 'CNY' ? '¥' : '$';
   return `${symbol}${amount.toFixed(2)}`;
+}
+
+export function formatMultiCurrency(amountsByCurrency: Record<string, number> | null | undefined): string {
+  if (!amountsByCurrency) return '—';
+  const entries = Object.entries(amountsByCurrency)
+    .filter(([, val]) => Number.isFinite(val) && val > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return '—';
+  return entries.map(([curr, amt]) => formatCurrency(amt, curr)).join(' + ');
 }
 
 export function relativeTime(isoString: string | null | undefined, nowMs: number = Date.now()): string {
@@ -113,7 +122,16 @@ export type ModelFamily = 'gemini' | 'claude' | 'gpt' | 'other';
 /** Matches Usage/ModelDisplayName.swift family classification. */
 export function detectModelFamily(modelId: string | null | undefined, displayName?: string): ModelFamily {
   const probe = `${modelId ?? ''} ${displayName ?? ''}`.toLowerCase();
-  if (probe.includes('gemini')) return 'gemini';
+  if (
+    probe.includes('gemini') ||
+    probe.includes('argon') ||
+    probe.includes('carbon') ||
+    probe.includes('neon') ||
+    probe.includes('hydrogen') ||
+    probe.includes('orchestrator')
+  ) {
+    return 'gemini';
+  }
   if (probe.includes('claude')) return 'claude';
   if (
     probe.includes('gpt') ||
@@ -152,6 +170,12 @@ export const MEMBER_COLOR_TOKENS = [
   'teal',
   'blue',
   'orange',
+  'cyan',
+  'lime',
+  'fuchsia',
+  'slate',
+  'pink',
+  'yellow',
 ] as const;
 
 export function memberColorVar(token: string | null | undefined): string {
@@ -195,6 +219,10 @@ export function accountRoleLabel(role: string | null | undefined): string {
 
 export function planTypeLabel(planType: string | null | undefined): string {
   switch (planType) {
+    case 'ultra_20x':
+      return 'Ultra 20x';
+    case 'ultra_5x':
+      return 'Ultra 5x';
     case 'ultra':
       return 'Ultra';
     case 'pro':
@@ -205,6 +233,25 @@ export function planTypeLabel(planType: string | null | undefined): string {
       return '自定义';
     default:
       return '订阅池';
+  }
+}
+
+export function planTypeShortLabel(planType: string | null | undefined): string {
+  switch (planType) {
+    case 'ultra_20x':
+      return '20x';
+    case 'ultra_5x':
+      return '5x';
+    case 'ultra':
+      return 'Ultra';
+    case 'pro':
+      return 'Pro';
+    case 'free':
+      return 'Free';
+    case 'custom':
+      return '自定义';
+    default:
+      return '订阅';
   }
 }
 

@@ -6,11 +6,14 @@ import {
   accountRoleLabel,
   detectModelFamily,
   familyColorVar,
+  formatCurrency,
   formatExact,
+  formatMultiCurrency,
   formatPercent,
   formatTokens,
   memberColorVar,
   memberInitial,
+  planTypeLabel,
   relativeTime,
 } from '../lib/format';
 import { TrendChart } from './TrendChart';
@@ -77,6 +80,9 @@ export function MemberDrawer({
 
   if (memberId === null) return null;
 
+  const hasCosts =
+    detail !== null && Object.keys(detail.user.estimated_costs_by_currency ?? {}).length > 0;
+
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div
@@ -99,7 +105,14 @@ export function MemberDrawer({
                 {memberInitial(detail.user.name)}
               </div>
               <div className="min-w-0">
-                <h3 className="text-[15px] font-semibold truncate">{detail.user.name}</h3>
+                <div className="flex items-center gap-1.5">
+                  <h3 className="text-[15px] font-semibold truncate">{detail.user.name}</h3>
+                  {detail.user.subscribed_pool_count > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium shrink-0">
+                      拼了 {detail.user.subscribed_pool_count} 个订阅
+                    </span>
+                  )}
+                </div>
                 <p className="text-[12px] text-[var(--muted)] truncate">
                   {detail.devices.length} 台设备 · {detail.user.account_count} 个账号 · {detail.range.from} ~ {detail.range.to}
                 </p>
@@ -128,16 +141,23 @@ export function MemberDrawer({
             <>
               {/* Hero Totals */}
               <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/60 p-4 space-y-3">
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline justify-between gap-2 flex-wrap">
                   <span
                     className="text-[28px] font-semibold tracking-tight tabular-nums"
                     title={formatExact(detail.overall.total_tokens)}
                   >
                     {formatTokens(detail.overall.total_tokens, compact)}
                   </span>
-                  <span className="text-[12px] text-[var(--muted)] tabular-nums">
-                    缓存命中 {formatPercent(detail.overall.cache_share)}
-                  </span>
+                  <div className="flex items-center gap-3 tabular-nums text-[12px]">
+                    {hasCosts && (
+                      <span className="font-semibold text-[var(--accent)]">
+                        预计 AA {formatMultiCurrency(detail.user.estimated_costs_by_currency)}
+                      </span>
+                    )}
+                    <span className="text-[var(--muted)]">
+                      缓存命中 {formatPercent(detail.overall.cache_share)}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
                   <span>输入 {formatTokens(detail.overall.input_tokens, compact)}</span>
@@ -221,6 +241,98 @@ export function MemberDrawer({
                 )}
               </div>
 
+              {/* My Subscribed Pools & Share Inside Each Pool */}
+              {detail.pools.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      参与的订阅与池内占比（共 {detail.user.subscribed_pool_count} 个订阅）
+                    </h4>
+                    <span className="text-[11px] text-[var(--faint)]">百分比 = 本人 ÷ 该订阅池总消耗</span>
+                  </div>
+                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                    {detail.pools.map((p) => {
+                      const poolShare = p.pool_share ?? p.share;
+                      const pColor = memberColorVar(p.pool_color);
+                      const showWeighted =
+                        p.cost_split_mode === 'weighted_usage' &&
+                        Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
+                      return (
+                        <div key={p.pool_id ?? 'unassigned'} className="px-3.5 py-3 space-y-2 text-[12.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: pColor }}
+                              />
+                              {p.pool_id !== null && onSelectPool ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectPool(p.pool_id!)}
+                                  className="font-semibold text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
+                                >
+                                  {p.pool_name}
+                                </button>
+                              ) : (
+                                <span className="font-semibold text-[var(--fg)] truncate">{p.pool_name}</span>
+                              )}
+                              {p.plan_type && (
+                                <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium uppercase shrink-0">
+                                  {planTypeLabel(p.plan_type)}
+                                </span>
+                              )}
+                              {p.pool_member_count > 0 && (
+                                <span className="text-[11px] text-[var(--faint)] shrink-0">
+                                  {p.pool_member_count}人拼
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2.5 tabular-nums shrink-0">
+                              <span className="text-[14px] font-semibold text-[var(--fg)]">
+                                {p.pool_id !== null ? formatPercent(poolShare) : '待归池'}
+                              </span>
+                              {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                                <span className="text-[12px] font-medium text-[var(--accent)]">
+                                  {formatCurrency(p.estimated_cost, p.cost_currency)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {p.pool_id !== null && (
+                            <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{
+                                  width: `${Math.min(Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0), 100)}%`,
+                                  backgroundColor: pColor,
+                                }}
+                              />
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--faint)] tabular-nums">
+                            <span>
+                              本人 {formatTokens(p.usage.total_tokens, compact)}
+                              {p.pool_id !== null && ` / 全池 ${formatTokens(p.pool_total_tokens, compact)}`}
+                            </span>
+                            <span className="flex items-center gap-2">
+                              {showWeighted && (
+                                <span>加权 AA 占 {formatPercent(p.pool_cost_share)}</span>
+                              )}
+                              {p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                                <span>池月费 {formatCurrency(p.pool_monthly_cost, p.cost_currency)}</span>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Trend Chart */}
               <TrendChart
                 series={detail.series}
@@ -236,48 +348,6 @@ export function MemberDrawer({
                 height={136}
               />
 
-              {/* Pools Consumed by this User */}
-              {detail.pools.length > 0 && (
-                <div className="space-y-2.5">
-                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
-                    消耗的主账号订阅池分布
-                  </h4>
-                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
-                    {detail.pools.map((p) => (
-                      <div
-                        key={p.pool_id ?? 'unassigned'}
-                        className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12.5px]"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{ backgroundColor: memberColorVar(p.pool_color) }}
-                          />
-                          {p.pool_id !== null && onSelectPool ? (
-                            <button
-                              type="button"
-                              onClick={() => onSelectPool(p.pool_id!)}
-                              className="font-medium text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
-                            >
-                              {p.pool_name}
-                            </button>
-                          ) : (
-                            <span className="font-medium text-[var(--fg)] truncate">{p.pool_name}</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 tabular-nums shrink-0">
-                          <span className="font-semibold">{formatTokens(p.usage.total_tokens, compact)}</span>
-                          <span className="text-[11px] text-[var(--muted)] w-11 text-right">
-                            {formatPercent(p.share)}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               {/* Accounts Used by this User */}
               {detail.accounts.length > 0 && (
                 <div className="space-y-2.5">
@@ -290,11 +360,16 @@ export function MemberDrawer({
                         key={acc.account_id}
                         className="px-3.5 py-2 flex items-center justify-between gap-2 text-[12px]"
                       >
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                           <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--muted)] shrink-0">
                             {accountRoleLabel(acc.role)}
                           </span>
                           <span className="font-medium text-[var(--fg)] truncate">{acc.display_name}</span>
+                          {acc.detected_tier_name && (
+                            <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10px] text-[var(--secondary)] shrink-0">
+                              {acc.detected_tier_name}
+                            </span>
+                          )}
                           {acc.pool_name && (
                             <span className="text-[11px] text-[var(--faint)] truncate">· {acc.pool_name}</span>
                           )}

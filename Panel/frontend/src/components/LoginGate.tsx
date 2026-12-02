@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Eye, EyeOff, Lock, Moon, Sun } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import type { Role } from '../types/api';
+import type { Role, ViewerUserIdentity } from '../types/api';
 import type { ThemeMode } from '../lib/theme';
 import { GaugeLogo } from './GaugeLogo';
 
@@ -10,12 +10,11 @@ interface LoginGateProps {
   version: string;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  onSuccess: (role: Role, groupName: string) => void;
+  onSuccess: (role: Role, groupName: string, viewerUser: ViewerUserIdentity | null) => void;
 }
 
 export function LoginGate({
   groupName,
-  version,
   theme,
   onToggleTheme,
   onSuccess,
@@ -32,7 +31,7 @@ export function LoginGate({
     setError(null);
     try {
       const res = await api.login(password.trim(), false);
-      onSuccess(res.role, res.group_name);
+      onSuccess(res.role, res.group_name, res.viewer_user ?? null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '登录失败，请检查网络后重试');
     } finally {
@@ -95,9 +94,6 @@ export function LoginGate({
                 {reveal ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
-            <p className="text-[11.5px] text-[var(--faint)]">
-              输入管理员密码可直接解锁车主管理权限，登录状态默认保持 30 天。
-            </p>
           </div>
 
           {error && (
@@ -115,10 +111,6 @@ export function LoginGate({
           </button>
         </form>
       </div>
-
-      <p className="mt-5 text-[11.5px] text-[var(--faint)] tabular-nums">
-        Antigravity Usage Panel v{version} · Asia/Shanghai
-      </p>
     </div>
   );
 }
