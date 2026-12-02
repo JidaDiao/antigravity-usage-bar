@@ -9,7 +9,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.db import get_app_settings
+from app.pricing import classify_quota_family, estimate_api_cost_usd, quota_bucket_family
 from app.security import mask_email
+from app.tiers import check_tier_mismatch, infer_account_plan_type
 
 
 VALID_RANGES = ("5h", "today", "week", "7d", "30d", "month", "all", "custom")
@@ -170,14 +172,21 @@ def _parse_account_live_quota(
         return None
 
     buckets.sort(key=lambda b: (window_rank.get(b["window"], 9), b["label"], b["bucket_id"]))
+    active_fracs = [b["remaining_fraction"] for b in buckets if not b["is_expired"]]
+    min_remaining = round(min(active_fracs), 4) if active_fracs else None
     raw_email = str(acc["email"])
+    source_name = str(parsed.get("source") or "live")
+    has_weekly = any(b["window"] == "weekly" for b in buckets)
     return {
         "observed_at": observed_at or None,
         "age_seconds": age_seconds,
-        "observed_from_account_id": int(acc["id"]),
-        "observed_from_email": raw_email if is_admin else mask_email(raw_email),
-        "observed_from_device_id": acc["quota_observed_device_id"],
+        "source": source_name,
+        "has_weekly_bucket": has_weekly,
+        "observed_from_account_id": int(acc["id"]) if is_admin else None,
+        "observed_from_email": raw_email if is_admin else None,
+        "observed_from_device_id": acc["quota_observed_device_id"] if is_admin else None,
         "buckets": buckets,
+        "min_remaining_fraction": min_remaining,
         "mismatch_warning": False,
     }
 
@@ -189,43 +198,590 @@ def _select_pool_live_quota(
     tz: ZoneInfo,
     is_admin: bool,
 ) -> dict[str, Any] | None:
-    parsed_list: list[tuple[datetime, dict[str, Any]]] = []
+    parsed_list: list[tuple[datetime, int, dict[str, Any]]] = []
     for acc in pool_accounts:
         snap = _parse_account_live_quota(acc, current=current, tz=tz, is_admin=is_admin)
         if snap is None:
             continue
         obs_dt = _parse_iso(snap["observed_at"], tz) or datetime.min.replace(tzinfo=tz)
-        parsed_list.append((obs_dt, snap))
+        parsed_list.append((obs_dt, int(acc["id"]), snap))
 
     if not parsed_list:
         return None
 
-    parsed_list.sort(key=lambda pair: pair[0], reverse=True)
-    latest_dt, latest_snap = parsed_list[0]
+    # Prefer canonical RetrieveUserQuotaSummary (or weekly buckets) over legacy fallback snapshots
+    # ONLY when canonical snapshots still have an active bucket or were observed within the last 24h.
+    canonical_list = [
+        item
+        for item in parsed_list
+        if item[2].get("source") == "quota_summary" or item[2].get("has_weekly_bucket")
+    ]
+    has_fresh_canonical = any(
+        any(not b["is_expired"] for b in item[2]["buckets"])
+        or (current - item[0]) <= timedelta(hours=24)
+        for item in canonical_list
+    )
+    effective_list = canonical_list if has_fresh_canonical else parsed_list
 
-    # Flag potential misconfiguration if two accounts in the same pool reported
-    # divergent non-expired remaining fractions within 30 minutes of each other.
-    latest_by_key = {
-        (b["label"], b["window"]): b
-        for b in latest_snap["buckets"]
-        if not b["is_expired"]
-    }
+    effective_list.sort(key=lambda item: item[0], reverse=True)
+    _, _, latest_snap = effective_list[0]
+
+    # Merge buckets across accounts by (label, window):
+    # - Prefer non-expired buckets over expired ones even if the expired observation is slightly newer.
+    # - Only flag mismatch_warning across DIFFERENT accounts (acc_id != ref_acc_id).
+    merged_by_key: dict[tuple[str, str], tuple[datetime, int, dict[str, Any]]] = {}
     mismatch = False
-    for other_dt, other_snap in parsed_list[1:]:
-        if abs((latest_dt - other_dt).total_seconds()) > 1800:
-            continue
-        for b in other_snap["buckets"]:
-            if b["is_expired"]:
-                continue
-            ref = latest_by_key.get((b["label"], b["window"]))
-            if ref is not None and abs(ref["remaining_fraction"] - b["remaining_fraction"]) > 0.25:
-                mismatch = True
-                break
-        if mismatch:
-            break
+    for obs_dt, acc_id, snap in effective_list:
+        for b in snap["buckets"]:
+            key = (str(b["label"]), str(b["window"]))
+            if key not in merged_by_key:
+                merged_by_key[key] = (obs_dt, acc_id, dict(b))
+            else:
+                ref_dt, ref_acc_id, ref_bucket = merged_by_key[key]
+                if ref_bucket["is_expired"] and not b["is_expired"]:
+                    merged_by_key[key] = (obs_dt, acc_id, dict(b))
+                elif (
+                    not ref_bucket["is_expired"]
+                    and not b["is_expired"]
+                    and acc_id != ref_acc_id
+                    and abs((ref_dt - obs_dt).total_seconds()) <= 1800
+                    and abs(ref_bucket["remaining_fraction"] - b["remaining_fraction"]) > 0.25
+                ):
+                    mismatch = True
 
-    latest_snap["mismatch_warning"] = mismatch
-    return latest_snap
+    window_rank = {"5h": 0, "weekly": 1, "daily": 2, "model": 3, "unknown": 4}
+    merged_buckets = [item[2] for item in merged_by_key.values()]
+    merged_buckets.sort(key=lambda b: (window_rank.get(b["window"], 9), b["label"], b["bucket_id"]))
+
+    active_fracs = [b["remaining_fraction"] for b in merged_buckets if not b["is_expired"]]
+    min_remaining = round(min(active_fracs), 4) if active_fracs else None
+
+    return {
+        **latest_snap,
+        "has_weekly_bucket": any(b["window"] == "weekly" for b in merged_buckets),
+        "buckets": merged_buckets,
+        "min_remaining_fraction": min_remaining,
+        "mismatch_warning": mismatch,
+    }
+
+
+def _fetch_pool_cycle_rows(
+    conn: sqlite3.Connection,
+    *,
+    cycle_start: datetime,
+    current: datetime,
+    allowed_devices: list[str],
+    pool_account_ids: list[int],
+    source_filter: str,
+) -> list[dict[str, Any]]:
+    """
+    Fetch logged usage rows for a pool over [cycle_start, current] without double-counting or
+    dropping multi-device boundary-day usage:
+      - On cycle_start's date, devices that have hourly rows use hourly >= cycle_start_hour, while
+        devices without hourly rows on that date fall back to daily rows for that date.
+      - For subsequent dates (cycle_start_date < date <= today), all allowed devices use daily rows.
+    """
+    if not allowed_devices or not pool_account_ids:
+        return []
+
+    dev_ph = ",".join("?" for _ in allowed_devices)
+    acc_ph = ",".join("?" for _ in pool_account_ids)
+    source_clause = "" if source_filter == "all" else " AND source = ?"
+    source_params: list[Any] = [] if source_filter == "all" else [source_filter]
+
+    start_date_str = cycle_start.date().isoformat()
+    today_str = current.date().isoformat()
+    start_hour_iso = cycle_start.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+
+    # Identify per-device hourly precision availability on the boundary date.
+    hourly_device_rows = conn.execute(
+        f"""
+        SELECT DISTINCT device_id FROM account_usage_hourly
+        WHERE date_key = ? AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph}){source_clause}
+        """,
+        [start_date_str, *allowed_devices, *pool_account_ids, *source_params],
+    ).fetchall()
+    hourly_device_ids = [str(r["device_id"]) for r in hourly_device_rows]
+    hourly_device_set = set(hourly_device_ids)
+    daily_only_start_devices = [did for did in allowed_devices if did not in hourly_device_set]
+
+    out_rows: list[dict[str, Any]] = []
+
+    if hourly_device_ids:
+        h_dev_ph = ",".join("?" for _ in hourly_device_ids)
+        hourly_rows = conn.execute(
+            f"""
+            SELECT device_id, model, display_name,
+                   SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                   SUM(cache_read_tokens) AS cache, SUM(total_tokens) AS tot
+            FROM account_usage_hourly
+            WHERE date_key = ? AND bucket_start >= ?
+              AND device_id IN ({h_dev_ph}) AND account_id IN ({acc_ph}){source_clause}
+            GROUP BY device_id, model_key
+            """,
+            [start_date_str, start_hour_iso, *hourly_device_ids, *pool_account_ids, *source_params],
+        ).fetchall()
+        for r in hourly_rows:
+            out_rows.append(
+                {
+                    "device_id": str(r["device_id"]),
+                    "model": r["model"],
+                    "display_name": str(r["display_name"]),
+                    "inp": int(r["inp"] or 0),
+                    "outp": int(r["outp"] or 0),
+                    "cache": int(r["cache"] or 0),
+                    "tot": int(r["tot"] or 0),
+                }
+            )
+
+    if daily_only_start_devices and start_date_str <= today_str:
+        d_dev_ph = ",".join("?" for _ in daily_only_start_devices)
+        start_daily_rows = conn.execute(
+            f"""
+            SELECT device_id, model, display_name,
+                   SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                   SUM(cache_read_tokens) AS cache, SUM(total_tokens) AS tot
+            FROM account_usage_daily
+            WHERE date = ?
+              AND device_id IN ({d_dev_ph}) AND account_id IN ({acc_ph}){source_clause}
+            GROUP BY device_id, model_key
+            """,
+            [start_date_str, *daily_only_start_devices, *pool_account_ids, *source_params],
+        ).fetchall()
+        for r in start_daily_rows:
+            out_rows.append(
+                {
+                    "device_id": str(r["device_id"]),
+                    "model": r["model"],
+                    "display_name": str(r["display_name"]),
+                    "inp": int(r["inp"] or 0),
+                    "outp": int(r["outp"] or 0),
+                    "cache": int(r["cache"] or 0),
+                    "tot": int(r["tot"] or 0),
+                }
+            )
+
+    if start_date_str < today_str:
+        daily_rows = conn.execute(
+            f"""
+            SELECT device_id, model, display_name,
+                   SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                   SUM(cache_read_tokens) AS cache, SUM(total_tokens) AS tot
+            FROM account_usage_daily
+            WHERE date > ? AND date <= ?
+              AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph}){source_clause}
+            GROUP BY device_id, model_key
+            """,
+            [start_date_str, today_str, *allowed_devices, *pool_account_ids, *source_params],
+        ).fetchall()
+        for r in daily_rows:
+            out_rows.append(
+                {
+                    "device_id": str(r["device_id"]),
+                    "model": r["model"],
+                    "display_name": str(r["display_name"]),
+                    "inp": int(r["inp"] or 0),
+                    "outp": int(r["outp"] or 0),
+                    "cache": int(r["cache"] or 0),
+                    "tot": int(r["tot"] or 0),
+                }
+            )
+    return out_rows
+
+
+def _build_pool_weekly_breakdown(
+    conn: sqlite3.Connection,
+    *,
+    pool_row: sqlite3.Row,
+    pool_account_ids: list[int],
+    live_quota: dict[str, Any] | None,
+    allowed_devices: list[str],
+    device_to_user_id: dict[str, int | None],
+    user_by_id: dict[int, sqlite3.Row],
+    participant_user_ids: set[int],
+    viewer_user_id: int | None,
+    source_filter: str = "all",
+    current: datetime,
+    tz: ZoneInfo,
+) -> dict[str, Any]:
+    """
+    Combine scraped Weekly quota limits with per-user, per-family logged consumption over each
+    weekly quota cycle to produce:
+      - Used-vs-remaining weekly bars segmented by user share of used quota
+      - Full-week (100%) extrapolated Token capacity and equivalent public API USD cost
+      - Separated 5h buckets for optional expandable inspection
+    Always queries source_filter="all" because scraped account weekly quotas reflect App + CLI combined.
+    """
+    _ = source_filter  # Weekly quota denominator is account-wide (App + CLI); always use all sources.
+    monthly_cost = float(pool_row["monthly_cost"]) if pool_row["monthly_cost"] is not None else None
+    cost_currency = str(pool_row["cost_currency"] or "USD")
+    cost_split_mode = str(pool_row["cost_split_mode"] or "total_tokens")
+    weekly_sub_cost = (
+        round(monthly_cost * (7.0 / 30.0), 2)
+        if (monthly_cost is not None and monthly_cost > 0)
+        else None
+    )
+
+    group_order = {"Gemini Models": 0, "Claude and GPT models": 1}
+    raw_buckets = list(live_quota["buckets"]) if live_quota else []
+    raw_weekly_all = sorted(
+        [b for b in raw_buckets if b.get("window") == "weekly"],
+        key=lambda b: (group_order.get(str(b.get("label")), 9), str(b.get("label")), str(b.get("bucket_id"))),
+    )
+
+    # Deduplicate canonical family weekly buckets so duplicate labels never double-count.
+    raw_weekly: list[dict[str, Any]] = []
+    family_index: dict[str, int] = {}
+    for b in raw_weekly_all:
+        fam = quota_bucket_family(str(b.get("label") or ""), str(b.get("bucket_id") or ""))
+        if fam in ("gemini", "claude_gpt"):
+            if fam not in family_index:
+                family_index[fam] = len(raw_weekly)
+                raw_weekly.append(b)
+            else:
+                prev_idx = family_index[fam]
+                prev_b = raw_weekly[prev_idx]
+                prev_exp = bool(prev_b.get("is_expired"))
+                cur_exp = bool(b.get("is_expired"))
+                if prev_exp and not cur_exp:
+                    raw_weekly[prev_idx] = b
+                elif not prev_exp and not cur_exp:
+                    prev_canon = str(prev_b.get("label")) in group_order
+                    cur_canon = str(b.get("label")) in group_order
+                    if (cur_canon and not prev_canon) or (
+                        cur_canon == prev_canon
+                        and float(b["remaining_fraction"]) < float(prev_b["remaining_fraction"])
+                    ):
+                        raw_weekly[prev_idx] = b
+        else:
+            raw_weekly.append(b)
+
+    raw_5h = sorted(
+        [b for b in raw_buckets if b.get("window") == "5h"],
+        key=lambda b: (group_order.get(str(b.get("label")), 9), str(b.get("label")), str(b.get("bucket_id"))),
+    )
+
+    five_hour_items = [
+        {
+            "bucket_id": str(b["bucket_id"]),
+            "label": str(b["label"]),
+            "family": quota_bucket_family(str(b.get("label") or ""), str(b.get("bucket_id") or "")),
+            "window": "5h",
+            "remaining_fraction": float(b["remaining_fraction"]),
+            "used_fraction": 0.0
+            if bool(b.get("is_expired"))
+            else round(max(0.0, min(1.0, 1.0 - float(b["remaining_fraction"]))), 4),
+            "reset_time": b.get("reset_time"),
+            "is_expired": bool(b.get("is_expired")),
+            "reset_in_seconds": b.get("reset_in_seconds"),
+        }
+        for b in raw_5h
+    ]
+
+    # Cache cycle queries by normalized cycle_start ISO so identical cycles execute only once.
+    cycle_rows_cache: dict[str, list[dict[str, Any]]] = {}
+
+    def _get_rows_for_start(c_start: datetime) -> list[dict[str, Any]]:
+        key = c_start.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        if key not in cycle_rows_cache:
+            cycle_rows_cache[key] = _fetch_pool_cycle_rows(
+                conn,
+                cycle_start=c_start,
+                current=current,
+                allowed_devices=allowed_devices,
+                pool_account_ids=pool_account_ids,
+                source_filter="all",
+            )
+        return cycle_rows_cache[key]
+
+    weekly_families = {
+        quota_bucket_family(str(b.get("label") or ""), str(b.get("bucket_id") or ""))
+        for b in raw_weekly
+    }
+    has_canonical_family_bucket = bool(weekly_families & {"gemini", "claude_gpt"})
+
+    default_cycle_start = current - timedelta(days=7)
+    weekly_bucket_items: list[dict[str, Any]] = []
+    active_cycle_starts: list[datetime] = []
+    user_family_stats: dict[int | None, dict[str, dict[str, Any]]] = defaultdict(dict)
+
+    summary_user_agg: dict[int | None, _AggTotals] = defaultdict(_AggTotals)
+    summary_user_api_usd: dict[int | None, float] = defaultdict(float)
+    summary_total_tokens = 0
+    summary_total_api_usd = 0.0
+    other_claimed_by_active_bucket = False
+
+    for b in raw_weekly:
+        label = str(b["label"])
+        bucket_id = str(b["bucket_id"])
+        family = quota_bucket_family(label, bucket_id)
+        is_expired = bool(b.get("is_expired"))
+        remaining_frac = float(b["remaining_fraction"])
+        used_frac = 0.0 if is_expired else round(max(0.0, min(1.0, 1.0 - remaining_frac)), 4)
+
+        reset_dt = _parse_iso(b.get("reset_time"), tz)
+        if reset_dt is not None and not is_expired:
+            c_start = reset_dt - timedelta(days=7)
+            if c_start > current:
+                c_start = current - timedelta(days=7)
+        else:
+            c_start = default_cycle_start
+        if not is_expired:
+            active_cycle_starts.append(c_start)
+
+        rows = _get_rows_for_start(c_start)
+        per_user_tokens: dict[int | None, int] = defaultdict(int)
+        per_user_api_usd: dict[int | None, float] = defaultdict(float)
+        family_tokens = 0
+        family_api_usd = 0.0
+
+        include_in_active_summary = not is_expired and (
+            family in ("gemini", "claude_gpt") or not other_claimed_by_active_bucket
+        )
+        if include_in_active_summary and family == "other":
+            other_claimed_by_active_bucket = True
+
+        for r in rows:
+            row_family = classify_quota_family(r["model"], r["display_name"])
+            if family in ("gemini", "claude_gpt"):
+                if row_family != family:
+                    continue
+            elif family == "other" and has_canonical_family_bucket:
+                if row_family != "other":
+                    continue
+            uid = device_to_user_id.get(r["device_id"])
+            inp, outp, cache, tot = int(r["inp"]), int(r["outp"]), int(r["cache"]), int(r["tot"])
+            if tot <= 0:
+                continue
+            api_usd = estimate_api_cost_usd(
+                r["model"],
+                r["display_name"],
+                input_tokens=inp,
+                output_tokens=outp,
+                cache_read_tokens=cache,
+            )
+            per_user_tokens[uid] += tot
+            per_user_api_usd[uid] += api_usd
+            family_tokens += tot
+            family_api_usd += api_usd
+            if include_in_active_summary:
+                summary_user_agg[uid].add_usage(inp, outp, cache, tot, 0, 0)
+                summary_user_api_usd[uid] += api_usd
+                summary_total_tokens += tot
+                summary_total_api_usd += api_usd
+
+        segments: list[dict[str, Any]] = []
+        if family_tokens > 0:
+            for uid, u_tok in per_user_tokens.items():
+                if u_tok <= 0:
+                    continue
+                urow = user_by_id.get(uid) if uid is not None else None
+                share_of_used = round(u_tok / family_tokens, 6)
+                share_of_quota = round(used_frac * share_of_used, 6)
+                u_api = round(per_user_api_usd[uid], 4)
+                segments.append(
+                    {
+                        "user_id": uid,
+                        "user_name": str(urow["name"]) if urow is not None else "待分配设备",
+                        "user_color": str(urow["color"]) if urow is not None else "amber",
+                        "is_self": viewer_user_id is not None and uid == viewer_user_id,
+                        "tokens": u_tok,
+                        "api_cost_usd": round(u_api, 2),
+                        "share_of_used": share_of_used,
+                        "share_of_quota": share_of_quota,
+                    }
+                )
+                user_family_stats[uid][family] = {
+                    "tokens": u_tok,
+                    "api_cost_usd": round(u_api, 2),
+                    "share_of_used": share_of_used,
+                    "share_of_quota": share_of_quota,
+                }
+            segments.sort(key=lambda s: (-s["tokens"], not s["is_self"], s["user_name"]))
+
+        unattributed_used_frac = used_frac if (used_frac > 0 and family_tokens == 0) else 0.0
+        est_full_tokens: int | None = None
+        est_full_api_usd: float | None = None
+        low_confidence = False
+        if not is_expired and used_frac > 0 and family_tokens > 0:
+            est_full_tokens = int(round(family_tokens / used_frac))
+            est_full_api_usd = round(family_api_usd / used_frac, 2)
+            low_confidence = used_frac < 0.05
+
+        weekly_bucket_items.append(
+            {
+                "bucket_id": bucket_id,
+                "label": label,
+                "family": family,
+                "remaining_fraction": round(remaining_frac, 4),
+                "used_fraction": used_frac,
+                "reset_time": b.get("reset_time"),
+                "is_expired": is_expired,
+                "reset_in_seconds": b.get("reset_in_seconds"),
+                "cycle_start": c_start.isoformat(timespec="seconds"),
+                "cycle_tokens": family_tokens,
+                "cycle_api_cost_usd": round(family_api_usd, 2),
+                "estimated_full_week_tokens": est_full_tokens,
+                "estimated_full_week_api_cost_usd": est_full_api_usd,
+                "low_confidence": low_confidence,
+                "unattributed_used_fraction": round(unattributed_used_frac, 4),
+                "segments": segments,
+            }
+        )
+
+    active_weekly = [b for b in weekly_bucket_items if not b["is_expired"]]
+    estimated_buckets = [b for b in active_weekly if b["estimated_full_week_tokens"] is not None]
+    has_weekly_quota = len(weekly_bucket_items) > 0
+
+    # Pool-level weekly cycle totals:
+    # - When active weekly buckets exist, sum ONLY their per-family filtered active-cycle usage
+    #   (plus any unclaimed 'other'-family rows in default_cycle_start) so differing reset days
+    #   never pull pre-reset tokens from another family into the summary.
+    # - Otherwise (all weekly buckets expired or no weekly quota), fall back cleanly to default 7d window.
+    if has_weekly_quota and active_weekly:
+        summary_cycle_start = min(active_cycle_starts) if active_cycle_starts else default_cycle_start
+        if not other_claimed_by_active_bucket:
+            for r in _get_rows_for_start(default_cycle_start):
+                if classify_quota_family(r["model"], r["display_name"]) != "other":
+                    continue
+                uid = device_to_user_id.get(r["device_id"])
+                inp, outp, cache, tot = int(r["inp"]), int(r["outp"]), int(r["cache"]), int(r["tot"])
+                if tot <= 0:
+                    continue
+                api_usd = estimate_api_cost_usd(
+                    r["model"],
+                    r["display_name"],
+                    input_tokens=inp,
+                    output_tokens=outp,
+                    cache_read_tokens=cache,
+                )
+                summary_user_agg[uid].add_usage(inp, outp, cache, tot, 0, 0)
+                summary_user_api_usd[uid] += api_usd
+                summary_total_tokens += tot
+                summary_total_api_usd += api_usd
+    else:
+        summary_cycle_start = default_cycle_start
+        for r in _get_rows_for_start(default_cycle_start):
+            uid = device_to_user_id.get(r["device_id"])
+            inp, outp, cache, tot = int(r["inp"]), int(r["outp"]), int(r["cache"]), int(r["tot"])
+            if tot <= 0:
+                continue
+            api_usd = estimate_api_cost_usd(
+                r["model"],
+                r["display_name"],
+                input_tokens=inp,
+                output_tokens=outp,
+                cache_read_tokens=cache,
+            )
+            summary_user_agg[uid].add_usage(inp, outp, cache, tot, 0, 0)
+            summary_user_api_usd[uid] += api_usd
+            summary_total_tokens += tot
+            summary_total_api_usd += api_usd
+
+    est_total_tokens: int | None = None
+    est_total_api_usd: float | None = None
+    is_partial_estimate = False
+    summary_low_confidence = False
+
+    if estimated_buckets:
+        est_total_tokens = sum(int(b["estimated_full_week_tokens"]) for b in estimated_buckets)
+        est_total_api_usd = round(
+            sum(float(b["estimated_full_week_api_cost_usd"] or 0.0) for b in estimated_buckets),
+            2,
+        )
+        is_partial_estimate = len(estimated_buckets) < len(active_weekly)
+        summary_low_confidence = any(bool(b["low_confidence"]) for b in estimated_buckets)
+
+    overall_used_frac: float | None = None
+    overall_rem_frac: float | None = None
+    if active_weekly:
+        if len(estimated_buckets) == len(active_weekly) and est_total_tokens and est_total_tokens > 0:
+            used_in_est = sum(int(b["cycle_tokens"]) for b in estimated_buckets)
+            overall_used_frac = round(max(0.0, min(1.0, used_in_est / est_total_tokens)), 4)
+        else:
+            overall_used_frac = round(
+                sum(float(b["used_fraction"]) for b in active_weekly) / len(active_weekly),
+                4,
+            )
+        overall_rem_frac = round(max(0.0, min(1.0, 1.0 - overall_used_frac)), 4)
+
+    eff_cost_per_m: float | None = None
+    if (
+        not is_partial_estimate
+        and weekly_sub_cost is not None
+        and est_total_tokens is not None
+        and est_total_tokens > 0
+    ):
+        eff_cost_per_m = round(weekly_sub_cost / (est_total_tokens / 1_000_000.0), 2)
+
+    # Weekly AA cost distribution across participants based on weekly cycle usage.
+    weekly_weights = {
+        uid: agg.weight(cost_split_mode)
+        for uid, agg in summary_user_agg.items()
+        if agg.total_tokens > 0
+    }
+    weekly_aa_map = (
+        _distribute_cost(weekly_sub_cost, weekly_weights)
+        if (weekly_sub_cost is not None and weekly_sub_cost > 0 and summary_total_tokens > 0)
+        else {}
+    )
+
+    all_p_uids: list[int | None] = sorted(
+        participant_user_ids | {uid for uid in summary_user_agg if uid is not None and summary_user_agg[uid].total_tokens > 0}
+    )
+    if summary_user_agg[None].total_tokens > 0:
+        all_p_uids.append(None)
+
+    participant_rows: list[dict[str, Any]] = []
+    for uid in all_p_uids:
+        agg = summary_user_agg.get(uid, _AggTotals())
+        urow = user_by_id.get(uid) if uid is not None else None
+        share_of_used = round(agg.total_tokens / summary_total_tokens, 6) if summary_total_tokens > 0 else 0.0
+        share_of_weekly_quota = (
+            round(overall_used_frac * share_of_used, 6)
+            if overall_used_frac is not None
+            else None
+        )
+        participant_rows.append(
+            {
+                "user_id": uid,
+                "user_name": str(urow["name"]) if urow is not None else "待分配设备",
+                "user_color": str(urow["color"]) if urow is not None else "amber",
+                "is_self": viewer_user_id is not None and uid == viewer_user_id,
+                "cycle_tokens": agg.total_tokens,
+                "cycle_api_cost_usd": round(summary_user_api_usd.get(uid, 0.0), 2),
+                "share_of_used": share_of_used,
+                "share_of_weekly_quota": share_of_weekly_quota,
+                "estimated_weekly_aa_cost": weekly_aa_map.get(uid)
+                if (weekly_sub_cost is not None and summary_total_tokens > 0)
+                else None,
+                "by_family": user_family_stats.get(uid, {}),
+            }
+        )
+    participant_rows.sort(key=lambda x: (-x["cycle_tokens"], not x["is_self"], x["user_name"]))
+
+    return {
+        "has_weekly_quota": has_weekly_quota,
+        "observed_at": live_quota["observed_at"] if live_quota else None,
+        "observed_from_email": live_quota["observed_from_email"] if live_quota else None,
+        "mismatch_warning": bool(live_quota["mismatch_warning"]) if live_quota else False,
+        "cycle_start": summary_cycle_start.isoformat(timespec="seconds"),
+        "cycle_end": current.isoformat(timespec="seconds"),
+        "cycle_total_tokens": summary_total_tokens,
+        "cycle_api_cost_usd": round(summary_total_api_usd, 2),
+        "overall_used_fraction": overall_used_frac,
+        "overall_remaining_fraction": overall_rem_frac,
+        "estimated_full_week_tokens": est_total_tokens,
+        "estimated_full_week_api_cost_usd": est_total_api_usd,
+        "is_partial_estimate": is_partial_estimate,
+        "low_confidence": summary_low_confidence,
+        "weekly_subscription_cost": weekly_sub_cost,
+        "cost_currency": cost_currency,
+        "effective_cost_per_million_tokens": eff_cost_per_m,
+        "buckets": weekly_bucket_items,
+        "five_hour_buckets": five_hour_items,
+        "participants": participant_rows,
+    }
 
 
 @dataclass
@@ -280,6 +836,7 @@ def _resolve_range_spec(
     from_date: str | None,
     to_date: str | None,
     current: datetime,
+    allowed_devices: list[str] | None = None,
 ) -> dict[str, Any]:
     today = current.date()
     if range_key == "5h":
@@ -364,7 +921,17 @@ def _resolve_range_spec(
         }
 
     # range_key == "all"
-    row = conn.execute("SELECT MIN(date) AS min_date, MAX(date) AS max_date FROM usage_daily").fetchone()
+    if allowed_devices is not None:
+        if not allowed_devices:
+            row = None
+        else:
+            dev_ph = ",".join("?" for _ in allowed_devices)
+            row = conn.execute(
+                f"SELECT MIN(date) AS min_date, MAX(date) AS max_date FROM usage_daily WHERE device_id IN ({dev_ph})",
+                allowed_devices,
+            ).fetchone()
+    else:
+        row = conn.execute("SELECT MIN(date) AS min_date, MAX(date) AS max_date FROM usage_daily").fetchone()
     if row and row["min_date"]:
         start = date.fromisoformat(str(row["min_date"]))
         max_existing = date.fromisoformat(str(row["max_date"]))
@@ -858,14 +1425,6 @@ def build_overview(
     online_minutes = int(settings_row["online_threshold_minutes"] or 15)
     online_cutoff = current - timedelta(minutes=online_minutes)
 
-    range_spec = _resolve_range_spec(
-        conn,
-        range_key=range_key,
-        from_date=from_date,
-        to_date=to_date,
-        current=current,
-    )
-
     all_user_rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
     visible_user_rows = [u for u in all_user_rows if not bool(u["is_hidden"])]
     visible_user_ids = {int(u["id"]) for u in visible_user_rows}
@@ -910,6 +1469,14 @@ def build_overview(
         devices_by_effective_account[eff_aid].append(d)
 
     allowed_devices = list(device_to_user_id.keys())
+    range_spec = _resolve_range_spec(
+        conn,
+        range_key=range_key,
+        from_date=from_date,
+        to_date=to_date,
+        current=current,
+        allowed_devices=allowed_devices,
+    )
 
     # Fetch range-filtered ledger rows.
     usage_rows, prompt_rows = _fetch_ledger_rows(
@@ -1053,25 +1620,53 @@ def build_overview(
             pool_week_tokens[pid] += w_tot
             pool_month_tokens[pid] += m_tot
 
-    # Compute per-pool AA cost splits first.
+    # Link visible users <-> visible pools via devices, default_user_id accounts, and active range usage
+    # so users always see every subscription pool they belong to (even at 0% in short windows like 'today').
+    user_linked_pools: dict[int, set[int]] = defaultdict(set)
+    pool_linked_users: dict[int, set[int]] = defaultdict(set)
+    for d in visible_devices:
+        uid = int(d["user_id"]) if d["user_id"] is not None else None
+        if uid is None or uid not in visible_user_ids:
+            continue
+        eff_aid = _effective_account_id(d)
+        acc_row = account_by_id.get(eff_aid) if eff_aid else None
+        raw_pid = int(acc_row["pool_id"]) if (acc_row is not None and acc_row["pool_id"] is not None) else None
+        if raw_pid is not None and raw_pid in pool_totals:
+            user_linked_pools[uid].add(raw_pid)
+            pool_linked_users[raw_pid].add(uid)
+    for a in account_rows:
+        duid = int(a["default_user_id"]) if a["default_user_id"] is not None else None
+        raw_pid = int(a["pool_id"]) if a["pool_id"] is not None else None
+        if duid is not None and duid in visible_user_ids and raw_pid is not None and raw_pid in pool_totals:
+            user_linked_pools[duid].add(raw_pid)
+            pool_linked_users[raw_pid].add(duid)
+    for uid, pm in user_pool_totals.items():
+        if uid is None or uid not in visible_user_ids:
+            continue
+        for pid, p_agg in pm.items():
+            if pid is not None and pid in pool_totals and p_agg.total_tokens > 0:
+                user_linked_pools[uid].add(pid)
+                pool_linked_users[pid].add(uid)
+
+    # Compute per-pool weights & AA cost splits first.
     pool_cost_maps: dict[int, dict[int | None, float]] = {}
+    pool_total_weights: dict[int, float] = {}
     priced_pools: list[sqlite3.Row] = []
     for p in visible_pool_rows:
         pid = int(p["id"])
+        split_mode = str(p["cost_split_mode"] or "total_tokens")
+        weights = {
+            uid: agg.weight(split_mode)
+            for uid, agg in pool_user_totals[pid].items()
+            if agg.total_tokens > 0
+        }
+        pool_total_weights[pid] = sum(weights.values())
         m_cost = p["monthly_cost"]
         if m_cost is not None and float(m_cost) > 0:
             priced_pools.append(p)
-            split_mode = str(p["cost_split_mode"] or "total_tokens")
-            weights = {
-                uid: agg.weight(split_mode)
-                for uid, agg in pool_user_totals[pid].items()
-                if agg.total_tokens > 0
-            }
             pool_cost_maps[pid] = _distribute_cost(float(m_cost), weights)
 
-    # Determine top-level user estimated_cost:
-    # If any subscription pools have monthly_cost configured with a single currency, sum per-pool AA costs.
-    # Otherwise fall back to global app_settings.monthly_plan_cost.
+    # Determine top-level user estimated_cost + per-currency breakdowns (works even with mixed USD/CNY pools).
     global_monthly_cost = settings_row["monthly_plan_cost"]
     global_currency = str(settings_row["cost_currency"])
     global_split_mode = str(settings_row["cost_split_mode"] or "total_tokens")
@@ -1080,20 +1675,42 @@ def build_overview(
     effective_total_plan_cost: float | None = None
     allocated_pool_cost = 0.0
     user_estimated_costs: dict[int | None, float] = {}
+    user_costs_by_currency: dict[int | None, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    group_costs_by_currency: dict[str, dict[str, Any]] = {}
     cost_source = "none"
 
     if priced_pools:
         currencies = {str(p["cost_currency"] or "USD") for p in priced_pools}
+        for p in priced_pools:
+            pid = int(p["id"])
+            curr = str(p["cost_currency"] or "USD")
+            m_cost = float(p["monthly_cost"])
+            cmap = pool_cost_maps.get(pid, {})
+            pool_alloc = round(sum(cmap.values()), 2)
+            is_idle = pool_totals[pid].total_tokens <= 0
+            entry = group_costs_by_currency.setdefault(
+                curr,
+                {"total": 0.0, "allocated": 0.0, "unallocated": 0.0, "pool_count": 0, "idle_pool_count": 0},
+            )
+            entry["total"] = round(entry["total"] + m_cost, 2)
+            entry["allocated"] = round(entry["allocated"] + pool_alloc, 2)
+            entry["unallocated"] = round(max(0.0, entry["total"] - entry["allocated"]), 2)
+            entry["pool_count"] += 1
+            if is_idle:
+                entry["idle_pool_count"] += 1
+            for uid, amt in cmap.items():
+                if amt > 0:
+                    user_costs_by_currency[uid][curr] = round(user_costs_by_currency[uid][curr] + amt, 2)
+
         if len(currencies) == 1:
             effective_cost_currency = next(iter(currencies))
-            effective_total_plan_cost = round(sum(float(p["monthly_cost"]) for p in priced_pools), 2)
+            effective_total_plan_cost = group_costs_by_currency[effective_cost_currency]["total"]
+            allocated_pool_cost = group_costs_by_currency[effective_cost_currency]["allocated"]
             cost_source = "pools"
-            agg_costs: dict[int | None, float] = defaultdict(float)
-            for pid, cmap in pool_cost_maps.items():
-                for uid, amt in cmap.items():
-                    agg_costs[uid] = round(agg_costs[uid] + amt, 2)
-            user_estimated_costs = dict(agg_costs)
-            allocated_pool_cost = round(sum(user_estimated_costs.values()), 2)
+            user_estimated_costs = {
+                uid: round(curr_map.get(effective_cost_currency, 0.0), 2)
+                for uid, curr_map in user_costs_by_currency.items()
+            }
         else:
             cost_source = "mixed_currency"
     elif global_monthly_cost is not None and float(global_monthly_cost) > 0:
@@ -1101,11 +1718,24 @@ def build_overview(
         cost_source = "global"
         weights = {uid: agg.weight(global_split_mode) for uid, agg in user_totals.items() if uid is not None or agg.total_tokens > 0}
         user_estimated_costs = _distribute_cost(float(global_monthly_cost), weights)
+        allocated_pool_cost = round(sum(user_estimated_costs.values()), 2)
+        group_costs_by_currency[global_currency] = {
+            "total": round(effective_total_plan_cost, 2),
+            "allocated": allocated_pool_cost,
+            "unallocated": round(max(0.0, effective_total_plan_cost - allocated_pool_cost), 2),
+            "pool_count": 0,
+            "idle_pool_count": 0,
+        }
+        for uid, amt in user_estimated_costs.items():
+            if amt > 0:
+                user_costs_by_currency[uid][global_currency] = amt
 
     # Format Subscription Pools list.
     pool_items: list[dict[str, Any]] = []
     for p in visible_pool_rows:
         pid = int(p["id"])
+        plan_type = str(p["plan_type"])
+        split_mode = str(p["cost_split_mode"] or "total_tokens")
         p_accounts = accounts_by_pool.get(pid, [])
         p_agg = pool_totals[pid]
 
@@ -1118,6 +1748,7 @@ def build_overview(
         pool_device_ids: set[str] = set()
         pool_online_ids: set[str] = set()
         account_items = []
+        tier_mismatch_count = 0
         for a in p_accounts:
             aid = int(a["id"])
             a_agg = account_totals.get(aid, _AggTotals())
@@ -1131,6 +1762,10 @@ def build_overview(
                     a_online += 1
                     pool_online_ids.add(did)
             raw_email = str(a["email"])
+            inferred_plan = infer_account_plan_type(a["detected_tier_id"], a["detected_tier_name"])
+            tier_mismatch = check_tier_mismatch(plan_type, a["detected_tier_id"], a["detected_tier_name"])
+            if tier_mismatch:
+                tier_mismatch_count += 1
             account_items.append(
                 {
                     "id": aid,
@@ -1139,7 +1774,10 @@ def build_overview(
                     "account_name": a["account_name"],
                     "display_name": _account_display_name(a, is_admin=is_admin),
                     "role": str(a["role"]),
+                    "detected_tier_id": a["detected_tier_id"],
                     "detected_tier_name": a["detected_tier_name"],
+                    "inferred_plan_type": inferred_plan,
+                    "tier_mismatch": tier_mismatch,
                     "device_count": len(a_devs),
                     "online_device_count": a_online,
                     "tokens_5h": account_5h_tokens[aid],
@@ -1152,50 +1790,81 @@ def build_overview(
         role_order = {"primary": 0, "family_member": 1, "standalone": 2, "unknown": 3}
         account_items.sort(key=lambda x: (role_order.get(x["role"], 9), -x["usage"]["total_tokens"], x["display_name"]))
 
-        # Per-user breakdown inside this pool
+        # Per-user breakdown inside this pool (includes bound zero-usage participants so carpool seats stay visible)
         p_cost_map = pool_cost_maps.get(pid, {})
+        p_tot_weight = pool_total_weights.get(pid, 0.0)
+        participant_uids: list[int | None] = sorted(pool_linked_users.get(pid, set()))
+        if pool_user_totals[pid][None].total_tokens > 0:
+            participant_uids.append(None)
+
         p_user_rows = []
-        for uid, u_agg in pool_user_totals[pid].items():
-            if u_agg.total_tokens <= 0:
-                continue
+        for uid in participant_uids:
+            u_agg = pool_user_totals[pid].get(uid, _AggTotals())
             urow = user_by_id.get(uid) if uid is not None else None
+            u_cost_share = (
+                round(u_agg.weight(split_mode) / p_tot_weight, 6)
+                if (p_tot_weight > 0 and u_agg.total_tokens > 0)
+                else 0.0
+            )
             p_user_rows.append(
                 {
                     "user_id": uid,
                     "user_name": str(urow["name"]) if urow is not None else "待分配设备",
                     "user_color": str(urow["color"]) if urow is not None else "amber",
                     "share": round(u_agg.total_tokens / p_agg.total_tokens, 6) if p_agg.total_tokens > 0 else 0.0,
-                    "estimated_cost": p_cost_map.get(uid),
+                    "cost_share": u_cost_share,
+                    "estimated_cost": p_cost_map.get(uid)
+                    if p_agg.total_tokens > 0
+                    else None,
                     "usage": u_agg.to_dict(),
                 }
             )
         p_user_rows.sort(key=lambda x: (-x["usage"]["total_tokens"], x["user_name"]))
 
         prim_email_raw = str(primary_acc["email"]) if primary_acc is not None else None
+        p_live_quota = _select_pool_live_quota(p_accounts, current=current, tz=tz, is_admin=is_admin)
+        p_weekly_quota = _build_pool_weekly_breakdown(
+            conn,
+            pool_row=p,
+            pool_account_ids=[int(a["id"]) for a in p_accounts],
+            live_quota=p_live_quota,
+            allowed_devices=allowed_devices,
+            device_to_user_id=device_to_user_id,
+            user_by_id=user_by_id,
+            participant_user_ids=pool_linked_users.get(pid, set()),
+            viewer_user_id=None,
+            source_filter="all",
+            current=current,
+            tz=tz,
+        )
         pool_items.append(
             {
                 "id": pid,
                 "name": str(p["name"]),
-                "plan_type": str(p["plan_type"]),
+                "plan_type": plan_type,
                 "color": str(p["color"]),
                 "note": p["note"],
                 "primary_account_id": primary_acc_id,
                 "primary_account_email": prim_email_raw if is_admin else mask_email(prim_email_raw),
                 "account_count": len(p_accounts),
                 "active_account_count": sum(1 for a in account_items if a["usage"]["total_tokens"] > 0),
+                "participant_count": len(p_user_rows),
+                "active_participant_count": sum(1 for u in p_user_rows if u["usage"]["total_tokens"] > 0),
+                "tier_mismatch_count": tier_mismatch_count,
                 "device_count": len(pool_device_ids),
                 "online_device_count": len(pool_online_ids),
                 "share": round(p_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0,
                 "monthly_cost": float(p["monthly_cost"]) if p["monthly_cost"] is not None else None,
                 "cost_currency": str(p["cost_currency"]),
-                "cost_split_mode": str(p["cost_split_mode"]),
+                "cost_split_mode": split_mode,
                 "tokens_5h": pool_5h_tokens[pid],
                 "tokens_week": pool_week_tokens[pid],
                 "tokens_month": pool_month_tokens[pid],
                 "quota_5h": _quota_status(pool_5h_tokens[pid], p["window_5h_token_limit"]),
                 "quota_weekly": _quota_status(pool_week_tokens[pid], p["weekly_token_limit"]),
                 "quota_monthly": _quota_status(pool_month_tokens[pid], p["monthly_token_limit"]),
-                "live_quota": _select_pool_live_quota(p_accounts, current=current, tz=tz, is_admin=is_admin),
+                "live_quota": p_live_quota,
+                "weekly_quota": p_weekly_quota,
                 "accounts": account_items,
                 "user_breakdown": p_user_rows,
                 "usage": p_agg.to_dict(),
@@ -1225,7 +1894,10 @@ def build_overview(
                 "account_name": a["account_name"],
                 "display_name": _account_display_name(a, is_admin=is_admin),
                 "role": str(a["role"]),
+                "detected_tier_id": a["detected_tier_id"],
                 "detected_tier_name": a["detected_tier_name"],
+                "inferred_plan_type": infer_account_plan_type(a["detected_tier_id"], a["detected_tier_name"]),
+                "tier_mismatch": False,
                 "device_count": len(a_devs),
                 "online_device_count": sum(
                     1 for d in a_devs
@@ -1256,7 +1928,10 @@ def build_overview(
                 "account_name": None,
                 "display_name": "已隐藏订阅池",
                 "role": "unknown",
+                "detected_tier_id": None,
                 "detected_tier_name": None,
+                "inferred_plan_type": None,
+                "tier_mismatch": False,
                 "device_count": 0,
                 "online_device_count": 0,
                 "tokens_5h": hidden_pool_5h,
@@ -1278,7 +1953,10 @@ def build_overview(
                 "account_name": None,
                 "display_name": "未观测账号",
                 "role": "unknown",
+                "detected_tier_id": None,
                 "detected_tier_name": None,
+                "inferred_plan_type": None,
+                "tier_mismatch": False,
                 "device_count": len(zero_devs),
                 "online_device_count": sum(
                     1 for d in zero_devs
@@ -1312,6 +1990,14 @@ def build_overview(
         user_totals[uid].weight(global_split_mode)
         for uid in visible_user_ids
     ) + (user_totals[None].weight(global_split_mode) if user_totals[None].total_tokens > 0 else 0.0)
+
+    pool_member_counts = {
+        int(p["id"]): (
+            len(pool_linked_users.get(int(p["id"]), set()))
+            + (1 if pool_user_totals[int(p["id"])][None].total_tokens > 0 else 0)
+        )
+        for p in visible_pool_rows
+    }
 
     user_items: list[dict[str, Any]] = []
     for u in visible_user_rows:
@@ -1351,22 +2037,72 @@ def build_overview(
             else (int(settings_row["monthly_member_token_limit"]) if settings_row["monthly_member_token_limit"] is not None else None)
         )
 
-        # Summary of pools consumed by this user
-        u_pools = []
-        for pid, p_agg in user_pool_totals.get(uid, {}).items():
-            if p_agg.total_tokens <= 0:
-                continue
-            prow = pool_by_id.get(pid) if pid is not None else None
+        # Subscriptions this user participates in + their exact share INSIDE each subscription pool.
+        u_pools: list[dict[str, Any]] = []
+        linked_pids = sorted(user_linked_pools.get(uid, set()))
+        for pid in linked_pids:
+            prow = pool_by_id[pid]
+            p_agg = user_pool_totals[uid].get(pid, _AggTotals())
+            pool_tot = pool_totals[pid].total_tokens
+            split_mode = str(prow["cost_split_mode"] or "total_tokens")
+            p_tot_w = pool_total_weights.get(pid, 0.0)
+            pool_share = round(p_agg.total_tokens / pool_tot, 6) if pool_tot > 0 else 0.0
+            pool_cost_share = (
+                round(p_agg.weight(split_mode) / p_tot_w, 6)
+                if (p_tot_w > 0 and p_agg.total_tokens > 0)
+                else 0.0
+            )
+            share_of_user = round(p_agg.total_tokens / u_agg.total_tokens, 6) if u_agg.total_tokens > 0 else 0.0
+            m_cost = float(prow["monthly_cost"]) if prow["monthly_cost"] is not None else None
+            p_est_cost: float | None = None
+            if m_cost is not None and m_cost > 0 and pool_tot > 0:
+                p_est_cost = pool_cost_maps.get(pid, {}).get(uid, 0.0)
             u_pools.append(
                 {
                     "pool_id": pid,
-                    "pool_name": str(prow["name"]) if prow is not None else "待归池账号",
-                    "pool_color": str(prow["color"]) if prow is not None else "amber",
+                    "pool_name": str(prow["name"]),
+                    "pool_color": str(prow["color"]),
+                    "plan_type": str(prow["plan_type"]),
                     "total_tokens": p_agg.total_tokens,
-                    "share": round(p_agg.total_tokens / u_agg.total_tokens, 6) if u_agg.total_tokens > 0 else 0.0,
+                    "pool_total_tokens": pool_tot,
+                    "share": pool_share,
+                    "pool_share": pool_share,
+                    "pool_cost_share": pool_cost_share,
+                    "share_of_user": share_of_user,
+                    "estimated_cost": p_est_cost,
+                    "cost_currency": str(prow["cost_currency"]),
+                    "cost_split_mode": split_mode,
+                    "pool_monthly_cost": m_cost,
+                    "pool_member_count": pool_member_counts.get(pid, 0),
+                    "usage": p_agg.to_dict(),
                 }
             )
-        u_pools.sort(key=lambda x: (-x["total_tokens"], x["pool_name"]))
+        unassigned_u_agg = user_pool_totals[uid].get(None, _AggTotals())
+        if unassigned_u_agg.total_tokens > 0:
+            un_pool_tot = pool_totals[None].total_tokens
+            un_pool_share = round(unassigned_u_agg.total_tokens / un_pool_tot, 6) if un_pool_tot > 0 else 0.0
+            u_pools.append(
+                {
+                    "pool_id": None,
+                    "pool_name": "待归池账号",
+                    "pool_color": "amber",
+                    "plan_type": None,
+                    "total_tokens": unassigned_u_agg.total_tokens,
+                    "pool_total_tokens": un_pool_tot,
+                    "share": un_pool_share,
+                    "pool_share": un_pool_share,
+                    "pool_cost_share": un_pool_share,
+                    "share_of_user": round(unassigned_u_agg.total_tokens / u_agg.total_tokens, 6)
+                    if u_agg.total_tokens > 0 else 0.0,
+                    "estimated_cost": None,
+                    "cost_currency": effective_cost_currency,
+                    "cost_split_mode": global_split_mode,
+                    "pool_monthly_cost": None,
+                    "pool_member_count": 0,
+                    "usage": unassigned_u_agg.to_dict(),
+                }
+            )
+        u_pools.sort(key=lambda x: (x["pool_id"] is None, -x["pool_share"], -x["total_tokens"], x["pool_name"]))
 
         share = (u_agg.total_tokens / overall.total_tokens) if overall.total_tokens > 0 else 0.0
         est_cost = user_estimated_costs.get(uid)
@@ -1378,6 +2114,8 @@ def build_overview(
         else:
             cost_ratio = (u_agg.weight(global_split_mode) / total_user_weight) if total_user_weight > 0 else 0.0
 
+        costs_by_curr = {k: round(v, 2) for k, v in sorted(user_costs_by_currency.get(uid, {}).items()) if v > 0}
+
         user_items.append(
             {
                 "id": uid,
@@ -1387,11 +2125,13 @@ def build_overview(
                 "device_count": len(u_devs),
                 "online_device_count": online_count,
                 "account_count": len(dev_account_ids),
+                "subscribed_pool_count": len(linked_pids),
                 "is_online": online_count > 0,
                 "last_seen_at": last_seen_iso,
                 "share": round(share, 6),
                 "cost_share": round(cost_ratio, 6),
                 "estimated_cost": est_cost,
+                "estimated_costs_by_currency": costs_by_curr,
                 "pools": u_pools,
                 "top_models": top_models,
                 "daily_quota": _quota_status(user_today_tokens[uid], daily_limit),
@@ -1424,6 +2164,9 @@ def build_overview(
             "last_seen_at": un_last_seen,
             "share": round(un_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0,
             "estimated_cost": user_estimated_costs.get(None),
+            "estimated_costs_by_currency": {
+                k: round(v, 2) for k, v in sorted(user_costs_by_currency.get(None, {}).items()) if v > 0
+            },
             "usage": un_agg.to_dict(),
         }
 
@@ -1479,6 +2222,7 @@ def build_overview(
     unassigned_account_count = sum(
         1 for a in account_rows if a["pool_id"] is None and str(a["role"]) != "standalone"
     )
+    tier_mismatch_total = sum(int(p["tier_mismatch_count"]) for p in pool_items)
     group_monthly_limit = (
         int(settings_row["group_monthly_token_limit"])
         if settings_row["group_monthly_token_limit"] is not None
@@ -1498,6 +2242,8 @@ def build_overview(
         "group": {
             "name": str(settings_row["group_name"]),
             "monthly_plan_cost": effective_total_plan_cost,
+            "allocated_plan_cost": allocated_pool_cost if effective_total_plan_cost is not None else None,
+            "costs_by_currency": group_costs_by_currency,
             "global_monthly_plan_cost": float(global_monthly_cost) if global_monthly_cost is not None else None,
             "cost_currency": effective_cost_currency,
             "cost_split_mode": global_split_mode,
@@ -1520,6 +2266,7 @@ def build_overview(
             "online_device_count": online_devices_count,
             "unassigned_device_count": len(unassigned_devs),
             "unassigned_account_count": unassigned_account_count,
+            "tier_mismatch_count": tier_mismatch_total,
         },
         "overall": overall.to_dict(),
         "series": series,
@@ -1565,9 +2312,6 @@ def build_user_detail(
     settings_row = get_app_settings(conn)
     online_minutes = int(settings_row["online_threshold_minutes"] or 15)
     online_cutoff = current - timedelta(minutes=online_minutes)
-    range_spec = _resolve_range_spec(
-        conn, range_key=range_key, from_date=from_date, to_date=to_date, current=current
-    )
 
     all_pool_rows = conn.execute("SELECT * FROM subscription_pools").fetchall()
     pool_by_id = {int(p["id"]): p for p in all_pool_rows}
@@ -1584,6 +2328,14 @@ def build_user_detail(
     ).fetchall()
     allowed_devices = [str(d["device_id"]) for d in u_devices]
     device_to_user_key = {did: str(user_id) for did in allowed_devices}
+    range_spec = _resolve_range_spec(
+        conn,
+        range_key=range_key,
+        from_date=from_date,
+        to_date=to_date,
+        current=current,
+        allowed_devices=allowed_devices,
+    )
 
     usage_rows, prompt_rows = _fetch_ledger_rows(
         conn,
@@ -1688,22 +2440,161 @@ def build_user_detail(
     ]
     devices_list.sort(key=lambda x: (not x["is_online"], -x["usage"]["total_tokens"], x["display_name"]))
 
-    pool_breakdown = []
+    # Compute per-pool full totals & AA split across all visible users for pools this user belongs to,
+    # so the user detail drawer shows exact "my % inside each subscription pool" matching overview.
+    linked_pool_ids: set[int] = set()
+    for d in u_devices:
+        eff_aid = _effective_account_id(d)
+        acc = account_by_id.get(eff_aid) if eff_aid else None
+        raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+        if raw_pid is not None and raw_pid in visible_pool_ids:
+            linked_pool_ids.add(raw_pid)
+    for acc in account_by_id.values():
+        duid = int(acc["default_user_id"]) if acc["default_user_id"] is not None else None
+        raw_pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
+        if duid == user_id and raw_pid is not None and raw_pid in visible_pool_ids:
+            linked_pool_ids.add(raw_pid)
     for pid, p_agg in pool_totals.items():
-        if p_agg.total_tokens <= 0:
-            continue
-        prow = pool_by_id.get(pid) if pid is not None else None
+        if pid is not None and pid in visible_pool_ids and p_agg.total_tokens > 0:
+            linked_pool_ids.add(pid)
+
+    full_pool_totals: dict[int, _AggTotals] = {pid: _AggTotals() for pid in linked_pool_ids}
+    full_pool_user_totals: dict[int, dict[int | None, _AggTotals]] = defaultdict(lambda: defaultdict(_AggTotals))
+    full_pool_participants: dict[int, set[int | None]] = {pid: set() for pid in linked_pool_ids}
+
+    if linked_pool_ids:
+        all_users_map = {int(u["id"]): u for u in conn.execute("SELECT id, is_hidden FROM users").fetchall()}
+        visible_uids_for_pool = {uid for uid, u in all_users_map.items() if not bool(u["is_hidden"])}
+        visible_uids_for_pool.add(user_id)
+        all_devs_for_pool = conn.execute(
+            "SELECT device_id, user_id, observed_account_id, manual_account_id FROM devices"
+        ).fetchall()
+        pool_allowed_devs: list[str] = []
+        pool_dev_to_uid: dict[str, int | None] = {}
+        for d in all_devs_for_pool:
+            du = int(d["user_id"]) if d["user_id"] is not None else None
+            if du is not None and du not in visible_uids_for_pool:
+                continue
+            did = str(d["device_id"])
+            pool_allowed_devs.append(did)
+            pool_dev_to_uid[did] = du
+            eff_aid = _effective_account_id(d)
+            acc = account_by_id.get(eff_aid) if eff_aid else None
+            raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+            if du is not None and raw_pid is not None and raw_pid in linked_pool_ids:
+                full_pool_participants[raw_pid].add(du)
+        for acc in account_by_id.values():
+            duid = int(acc["default_user_id"]) if acc["default_user_id"] is not None else None
+            raw_pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
+            if duid is not None and duid in visible_uids_for_pool and raw_pid is not None and raw_pid in linked_pool_ids:
+                full_pool_participants[raw_pid].add(duid)
+
+        linked_pool_acc_ids = [
+            aid
+            for aid, acc in account_by_id.items()
+            if acc["pool_id"] is not None and int(acc["pool_id"]) in linked_pool_ids
+        ]
+        if pool_allowed_devs and linked_pool_acc_ids:
+            p_usage_rows, _ = _fetch_ledger_rows(
+                conn,
+                range_spec=range_spec,
+                allowed_devices=pool_allowed_devs,
+                source_filter=source_filter,
+                filter_account_ids=linked_pool_acc_ids,
+            )
+            for r in p_usage_rows:
+                did = str(r["device_id"])
+                aid = int(r["account_id"])
+                acc = account_by_id.get(aid)
+                if acc is None or acc["pool_id"] is None:
+                    continue
+                pid = int(acc["pool_id"])
+                if pid not in linked_pool_ids:
+                    continue
+                du = pool_dev_to_uid[did]
+                inp, outp, cache, tot, resp, tools = (
+                    int(r["inp"]), int(r["outp"]), int(r["cache"]),
+                    int(r["tot"]), int(r["resp"]), int(r["tools"]),
+                )
+                full_pool_totals[pid].add_usage(inp, outp, cache, tot, resp, tools)
+                full_pool_user_totals[pid][du].add_usage(inp, outp, cache, tot, resp, tools)
+                if tot > 0:
+                    full_pool_participants[pid].add(du)
+
+    user_costs_by_currency: dict[str, float] = defaultdict(float)
+    pool_breakdown = []
+    for pid in sorted(linked_pool_ids):
+        prow = pool_by_id[pid]
+        p_agg = pool_totals.get(pid, _AggTotals())
+        pool_tot = full_pool_totals[pid].total_tokens
+        split_mode = str(prow["cost_split_mode"] or "total_tokens")
+        weights = {
+            uid_k: agg_k.weight(split_mode)
+            for uid_k, agg_k in full_pool_user_totals[pid].items()
+            if agg_k.total_tokens > 0
+        }
+        tot_w = sum(weights.values())
+        pool_share = round(p_agg.total_tokens / pool_tot, 6) if pool_tot > 0 else 0.0
+        pool_cost_share = (
+            round(p_agg.weight(split_mode) / tot_w, 6)
+            if (tot_w > 0 and p_agg.total_tokens > 0)
+            else 0.0
+        )
+        share_of_user = round(p_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0
+        m_cost = float(prow["monthly_cost"]) if prow["monthly_cost"] is not None else None
+        curr = str(prow["cost_currency"])
+        est_cost: float | None = None
+        if m_cost is not None and m_cost > 0 and pool_tot > 0:
+            cmap = _distribute_cost(m_cost, weights)
+            est_cost = cmap.get(user_id, 0.0)
+            if est_cost > 0:
+                user_costs_by_currency[curr] = round(user_costs_by_currency[curr] + est_cost, 2)
+
         pool_breakdown.append(
             {
                 "pool_id": pid,
-                "pool_name": str(prow["name"]) if prow is not None else "待归池 / 未识别账号",
-                "pool_color": str(prow["color"]) if prow is not None else "amber",
-                "plan_type": str(prow["plan_type"]) if prow is not None else None,
-                "share": round(p_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0,
+                "pool_name": str(prow["name"]),
+                "pool_color": str(prow["color"]),
+                "plan_type": str(prow["plan_type"]),
+                "total_tokens": p_agg.total_tokens,
+                "pool_total_tokens": pool_tot,
+                "share": pool_share,
+                "pool_share": pool_share,
+                "pool_cost_share": pool_cost_share,
+                "share_of_user": share_of_user,
+                "estimated_cost": est_cost,
+                "cost_currency": curr,
+                "cost_split_mode": split_mode,
+                "pool_monthly_cost": m_cost,
+                "pool_member_count": len(full_pool_participants[pid]),
                 "usage": p_agg.to_dict(),
             }
         )
-    pool_breakdown.sort(key=lambda x: (-x["usage"]["total_tokens"], x["pool_name"]))
+
+    unassigned_agg = pool_totals.get(None, _AggTotals())
+    if unassigned_agg.total_tokens > 0:
+        share_of_user = round(unassigned_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0
+        pool_breakdown.append(
+            {
+                "pool_id": None,
+                "pool_name": "待归池 / 未识别账号",
+                "pool_color": "amber",
+                "plan_type": None,
+                "total_tokens": unassigned_agg.total_tokens,
+                "pool_total_tokens": unassigned_agg.total_tokens,
+                "share": share_of_user,
+                "pool_share": share_of_user,
+                "pool_cost_share": share_of_user,
+                "share_of_user": share_of_user,
+                "estimated_cost": None,
+                "cost_currency": str(settings_row["cost_currency"]),
+                "cost_split_mode": str(settings_row["cost_split_mode"] or "total_tokens"),
+                "pool_monthly_cost": None,
+                "pool_member_count": 0,
+                "usage": unassigned_agg.to_dict(),
+            }
+        )
+    pool_breakdown.sort(key=lambda x: (x["pool_id"] is None, -x["pool_share"], -x["usage"]["total_tokens"], x["pool_name"]))
 
     account_breakdown = []
     for aid, a_agg in account_totals.items():
@@ -1720,6 +2611,7 @@ def build_user_detail(
                 "email": raw_email if is_admin else mask_email(raw_email),
                 "display_name": _account_display_name(acc, is_admin=is_admin) if acc is not None else "未观测账号",
                 "role": str(acc["role"]) if acc is not None else "unknown",
+                "detected_tier_name": acc["detected_tier_name"] if acc is not None else None,
                 "pool_id": pid,
                 "pool_name": str(prow["name"]) if prow is not None else None,
                 "share": round(a_agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0,
@@ -1775,6 +2667,8 @@ def build_user_detail(
         "note": urow["note"],
         "is_hidden": bool(urow["is_hidden"]),
         "account_count": len(known_user_account_ids),
+        "subscribed_pool_count": len(linked_pool_ids),
+        "estimated_costs_by_currency": {k: round(v, 2) for k, v in sorted(user_costs_by_currency.items()) if v > 0},
         "daily_token_limit": urow["daily_token_limit"],
         "monthly_token_limit": urow["monthly_token_limit"],
         "daily_quota": _quota_status(today_tokens, daily_limit),
@@ -1812,6 +2706,7 @@ def build_pool_detail(
     is_admin: bool,
     tz: ZoneInfo,
     now: datetime | None = None,
+    viewer_user_id: int | None = None,
 ) -> dict[str, Any] | None:
     if range_key not in VALID_RANGES:
         raise ValueError(f"unsupported range: {range_key}")
@@ -1834,9 +2729,6 @@ def build_pool_detail(
     settings_row = get_app_settings(conn)
     online_minutes = int(settings_row["online_threshold_minutes"] or 15)
     online_cutoff = current - timedelta(minutes=online_minutes)
-    range_spec = _resolve_range_spec(
-        conn, range_key=range_key, from_date=from_date, to_date=to_date, current=current
-    )
 
     user_by_id = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
     # Match build_overview: hidden users are always excluded from pool totals so overview & drawer stay identical.
@@ -1866,6 +2758,14 @@ def build_pool_detail(
         did: (str(uid) if uid is not None else "unassigned")
         for did, uid in device_to_user_id.items()
     }
+    range_spec = _resolve_range_spec(
+        conn,
+        range_key=range_key,
+        from_date=from_date,
+        to_date=to_date,
+        current=current,
+        allowed_devices=allowed_devices,
+    )
 
     usage_rows, prompt_rows = _fetch_ledger_rows(
         conn,
@@ -1956,38 +2856,59 @@ def build_pool_detail(
             tokens_month += m
 
     # Per-user AA cost distribution for this pool
+    plan_type = str(prow["plan_type"])
     monthly_cost = float(prow["monthly_cost"]) if prow["monthly_cost"] is not None else None
     cost_split_mode = str(prow["cost_split_mode"] or "total_tokens")
+    weights = {uid: agg.weight(cost_split_mode) for uid, agg in user_totals.items() if agg.total_tokens > 0}
+    total_pool_weight = sum(weights.values())
     cost_map: dict[int | None, float] = {}
     if monthly_cost is not None and monthly_cost > 0:
-        weights = {uid: agg.weight(cost_split_mode) for uid, agg in user_totals.items() if agg.total_tokens > 0}
         cost_map = _distribute_cost(monthly_cost, weights)
 
-    user_breakdown = []
+    # Devices & bound visible participants associated with this pool
+    related_device_ids: set[str] = {did for did, agg in device_totals.items() if agg.total_tokens > 0}
+    devs_by_acc: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    bound_participant_uids: set[int] = set()
+    for d in visible_devices:
+        eff_aid = _effective_account_id(d)
+        if eff_aid in account_by_id:
+            related_device_ids.add(str(d["device_id"]))
+            devs_by_acc[eff_aid].append(d)
+            if d["user_id"] is not None and int(d["user_id"]) in visible_user_ids:
+                bound_participant_uids.add(int(d["user_id"]))
+    for a in pool_accounts:
+        duid = int(a["default_user_id"]) if a["default_user_id"] is not None else None
+        if duid is not None and duid in visible_user_ids:
+            bound_participant_uids.add(duid)
     for uid, agg in user_totals.items():
-        if agg.total_tokens <= 0:
-            continue
+        if uid is not None and uid in visible_user_ids and agg.total_tokens > 0:
+            bound_participant_uids.add(uid)
+
+    participant_uids: list[int | None] = sorted(bound_participant_uids)
+    if user_totals[None].total_tokens > 0:
+        participant_uids.append(None)
+
+    user_breakdown = []
+    for uid in participant_uids:
+        agg = user_totals.get(uid, _AggTotals())
         urow = user_by_id.get(uid) if uid is not None else None
+        u_cost_share = (
+            round(agg.weight(cost_split_mode) / total_pool_weight, 6)
+            if (total_pool_weight > 0 and agg.total_tokens > 0)
+            else 0.0
+        )
         user_breakdown.append(
             {
                 "user_id": uid,
                 "user_name": str(urow["name"]) if urow is not None else "待分配设备",
                 "user_color": str(urow["color"]) if urow is not None else "amber",
                 "share": round(agg.total_tokens / overall.total_tokens, 6) if overall.total_tokens > 0 else 0.0,
-                "estimated_cost": cost_map.get(uid),
+                "cost_share": u_cost_share,
+                "estimated_cost": cost_map.get(uid) if overall.total_tokens > 0 else None,
                 "usage": agg.to_dict(),
             }
         )
     user_breakdown.sort(key=lambda x: (-x["usage"]["total_tokens"], x["user_name"]))
-
-    # Devices associated with this pool (either currently logged into a pool account OR contributed tokens in range)
-    related_device_ids: set[str] = {did for did, agg in device_totals.items() if agg.total_tokens > 0}
-    devs_by_acc: dict[int, list[sqlite3.Row]] = defaultdict(list)
-    for d in visible_devices:
-        eff_aid = _effective_account_id(d)
-        if eff_aid in account_by_id:
-            related_device_ids.add(str(d["device_id"]))
-            devs_by_acc[eff_aid].append(d)
 
     all_accounts_map = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
     devices_list = [
@@ -2007,11 +2928,16 @@ def build_pool_detail(
     devices_list.sort(key=lambda x: (not x["is_online"], -x["usage"]["total_tokens"], x["display_name"]))
 
     account_items = []
+    tier_mismatch_count = 0
     for a in pool_accounts:
         aid = int(a["id"])
         a_agg = account_totals[aid]
         a_devs = devs_by_acc.get(aid, [])
         raw_email = str(a["email"])
+        inferred_plan = infer_account_plan_type(a["detected_tier_id"], a["detected_tier_name"])
+        tier_mismatch = check_tier_mismatch(plan_type, a["detected_tier_id"], a["detected_tier_name"])
+        if tier_mismatch:
+            tier_mismatch_count += 1
         account_items.append(
             {
                 "id": aid,
@@ -2020,7 +2946,10 @@ def build_pool_detail(
                 "account_name": a["account_name"],
                 "display_name": _account_display_name(a, is_admin=is_admin),
                 "role": str(a["role"]),
+                "detected_tier_id": a["detected_tier_id"],
                 "detected_tier_name": a["detected_tier_name"],
+                "inferred_plan_type": inferred_plan,
+                "tier_mismatch": tier_mismatch,
                 "device_count": len(a_devs),
                 "online_device_count": sum(
                     1 for d in a_devs
@@ -2076,16 +3005,35 @@ def build_pool_detail(
         primary_acc_id = None
     prim_email_raw = str(primary_acc["email"]) if primary_acc is not None else None
 
+    detail_live_quota = _select_pool_live_quota(pool_accounts, current=current, tz=tz, is_admin=is_admin)
+    detail_weekly_quota = _build_pool_weekly_breakdown(
+        conn,
+        pool_row=prow,
+        pool_account_ids=pool_account_ids,
+        live_quota=detail_live_quota,
+        allowed_devices=allowed_devices,
+        device_to_user_id=device_to_user_id,
+        user_by_id=user_by_id,
+        participant_user_ids=bound_participant_uids,
+        viewer_user_id=viewer_user_id,
+        source_filter="all",
+        current=current,
+        tz=tz,
+    )
+
     return {
         "pool": {
             "id": pool_id,
             "name": str(prow["name"]),
-            "plan_type": str(prow["plan_type"]),
+            "plan_type": plan_type,
             "color": str(prow["color"]),
             "note": prow["note"],
             "is_hidden": bool(prow["is_hidden"]),
             "primary_account_id": primary_acc_id,
             "primary_account_email": prim_email_raw if is_admin else mask_email(prim_email_raw),
+            "participant_count": len(user_breakdown),
+            "active_participant_count": sum(1 for u in user_breakdown if u["usage"]["total_tokens"] > 0),
+            "tier_mismatch_count": tier_mismatch_count,
             "monthly_cost": monthly_cost,
             "cost_currency": str(prow["cost_currency"]),
             "cost_split_mode": cost_split_mode,
@@ -2098,7 +3046,8 @@ def build_pool_detail(
             "quota_5h": _quota_status(tokens_5h, prow["window_5h_token_limit"]),
             "quota_weekly": _quota_status(tokens_week, prow["weekly_token_limit"]),
             "quota_monthly": _quota_status(tokens_month, prow["monthly_token_limit"]),
-            "live_quota": _select_pool_live_quota(pool_accounts, current=current, tz=tz, is_admin=is_admin),
+            "live_quota": detail_live_quota,
+            "weekly_quota": detail_weekly_quota,
         },
         "range": {
             "key": range_key,
@@ -2114,6 +3063,553 @@ def build_pool_detail(
         "devices": devices_list,
         "models": models_list,
         "sources": sources_list,
+    }
+
+
+def _collect_user_linked_pool_ids(
+    conn: sqlite3.Connection,
+    *,
+    user_id: int,
+    visible_pool_ids: set[int],
+    account_by_id: dict[int, sqlite3.Row],
+    user_devices: list[sqlite3.Row],
+) -> set[int]:
+    """
+    Collect all visible subscription pools a user participates in:
+      1) Pools of accounts currently active on the user's devices
+      2) Pools of accounts whose default_user_id == user_id
+      3) Pools of accounts where the user's devices have any recorded ledger usage
+    """
+    linked: set[int] = set()
+    for d in user_devices:
+        eff_aid = _effective_account_id(d)
+        acc = account_by_id.get(eff_aid) if eff_aid else None
+        raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+        if raw_pid is not None and raw_pid in visible_pool_ids:
+            linked.add(raw_pid)
+    for acc in account_by_id.values():
+        duid = int(acc["default_user_id"]) if acc["default_user_id"] is not None else None
+        raw_pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
+        if duid == user_id and raw_pid is not None and raw_pid in visible_pool_ids:
+            linked.add(raw_pid)
+
+    dev_ids = [str(d["device_id"]) for d in user_devices]
+    if dev_ids:
+        dev_ph = ",".join("?" for _ in dev_ids)
+        for table in ("account_usage_daily", "account_usage_hourly"):
+            for r in conn.execute(
+                f"SELECT DISTINCT account_id FROM {table} WHERE device_id IN ({dev_ph}) AND account_id > 0 AND total_tokens > 0",
+                dev_ids,
+            ).fetchall():
+                acc = account_by_id.get(int(r["account_id"]))
+                raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+                if raw_pid is not None and raw_pid in visible_pool_ids:
+                    linked.add(raw_pid)
+    return linked
+
+
+def user_participates_in_pool(conn: sqlite3.Connection, *, user_id: int, pool_id: int) -> bool:
+    urow = conn.execute("SELECT id, is_hidden FROM users WHERE id = ?", (user_id,)).fetchone()
+    if urow is None or bool(urow["is_hidden"]):
+        return False
+    prow = conn.execute("SELECT id, is_hidden FROM subscription_pools WHERE id = ?", (pool_id,)).fetchone()
+    if prow is None or bool(prow["is_hidden"]):
+        return False
+    account_by_id = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
+    user_devices = conn.execute("SELECT * FROM devices WHERE user_id = ?", (user_id,)).fetchall()
+    linked = _collect_user_linked_pool_ids(
+        conn,
+        user_id=user_id,
+        visible_pool_ids={pool_id},
+        account_by_id=account_by_id,
+        user_devices=user_devices,
+    )
+    return pool_id in linked
+
+
+def build_viewer_personal_dashboard(
+    conn: sqlite3.Connection,
+    *,
+    user_id: int,
+    range_key: str,
+    source_filter: str,
+    from_date: str | None,
+    to_date: str | None,
+    tz: ZoneInfo,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    Privacy-scoped personal dashboard for a regular viewer user:
+      - Shows ONLY this user's own usage, own devices, own models
+      - Shows ONLY subscription pools this user participates in
+      - Inside each participated pool, shows who else shares the subscription and each participant's share %
+      - Never exposes unrelated pools, other users' overall totals/devices, or unmasked emails
+    """
+    if range_key not in VALID_RANGES:
+        raise ValueError(f"unsupported range: {range_key}")
+    if source_filter not in VALID_SOURCES:
+        raise ValueError(f"unsupported source: {source_filter}")
+
+    urow = conn.execute("SELECT * FROM users WHERE id = ? AND is_hidden = 0", (user_id,)).fetchone()
+    if urow is None:
+        return None
+
+    current = (now or datetime.now(tz)).astimezone(tz)
+    today = current.date()
+    today_str = today.isoformat()
+    week_start_str = _week_start(today).isoformat()
+    month_start_str = today.replace(day=1).isoformat()
+    five_h_slot_keys = [dt.isoformat(timespec="seconds") for dt in _five_hour_slot_keys(current)]
+
+    settings_row = get_app_settings(conn)
+    online_minutes = int(settings_row["online_threshold_minutes"] or 15)
+    online_cutoff = current - timedelta(minutes=online_minutes)
+
+    all_users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    user_by_id = {int(u["id"]): u for u in all_users}
+    visible_user_ids = {int(u["id"]) for u in all_users if not bool(u["is_hidden"])}
+
+    all_pools = conn.execute("SELECT * FROM subscription_pools ORDER BY id ASC").fetchall()
+    pool_by_id = {int(p["id"]): p for p in all_pools}
+    visible_pool_ids = {int(p["id"]) for p in all_pools if not bool(p["is_hidden"])}
+
+    all_accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+    account_by_id = {int(a["id"]): a for a in all_accounts}
+    accounts_by_pool: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    account_to_pool_key: dict[int, str] = {0: "unassigned"}
+    for acc in all_accounts:
+        aid = int(acc["id"])
+        pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
+        if pid is not None and pid in visible_pool_ids:
+            accounts_by_pool[pid].append(acc)
+            account_to_pool_key[aid] = str(pid)
+        else:
+            account_to_pool_key[aid] = "unassigned"
+
+    u_devices = conn.execute(
+        "SELECT * FROM devices WHERE user_id = ? ORDER BY last_received_at DESC",
+        (user_id,),
+    ).fetchall()
+    my_device_ids = [str(d["device_id"]) for d in u_devices]
+    my_dev_to_user_key = {did: str(user_id) for did in my_device_ids}
+    range_spec = _resolve_range_spec(
+        conn,
+        range_key=range_key,
+        from_date=from_date,
+        to_date=to_date,
+        current=current,
+        allowed_devices=my_device_ids,
+    )
+
+    linked_pool_ids = _collect_user_linked_pool_ids(
+        conn,
+        user_id=user_id,
+        visible_pool_ids=visible_pool_ids,
+        account_by_id=account_by_id,
+        user_devices=u_devices,
+    )
+
+    # 1. Compute this user's own usage, devices, models, sources, and personal series.
+    my_usage_rows, my_prompt_rows = _fetch_ledger_rows(
+        conn,
+        range_spec=range_spec,
+        allowed_devices=my_device_ids,
+        source_filter=source_filter,
+    )
+
+    my_overall = _AggTotals()
+    my_device_totals = {did: _AggTotals() for did in my_device_ids}
+    my_pool_totals: dict[int | None, _AggTotals] = defaultdict(_AggTotals)
+    my_model_totals: dict[str, dict[str, Any]] = {}
+    my_source_totals: dict[str, _AggTotals] = {}
+
+    for r in my_usage_rows:
+        did = str(r["device_id"])
+        aid = int(r["account_id"])
+        src = str(r["source"])
+        mkey = str(r["model_key"])
+        inp, outp, cache, tot, resp, tools = (
+            int(r["inp"]), int(r["outp"]), int(r["cache"]),
+            int(r["tot"]), int(r["resp"]), int(r["tools"]),
+        )
+        acc = account_by_id.get(aid) if aid > 0 else None
+        raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+        pid = raw_pid if (raw_pid is not None and raw_pid in linked_pool_ids) else None
+
+        my_overall.add_usage(inp, outp, cache, tot, resp, tools)
+        my_device_totals[did].add_usage(inp, outp, cache, tot, resp, tools)
+        my_pool_totals[pid].add_usage(inp, outp, cache, tot, resp, tools)
+        my_source_totals.setdefault(src, _AggTotals()).add_usage(inp, outp, cache, tot, resp, tools)
+        if mkey not in my_model_totals:
+            my_model_totals[mkey] = {"model": r["model"], "display_name": str(r["display_name"]), "agg": _AggTotals()}
+        my_model_totals[mkey]["agg"].add_usage(inp, outp, cache, tot, resp, tools)
+
+    for r in my_prompt_rows:
+        did = str(r["device_id"])
+        aid = int(r["account_id"])
+        src = str(r["source"])
+        prompts = int(r["prompts"])
+        acc = account_by_id.get(aid) if aid > 0 else None
+        raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+        pid = raw_pid if (raw_pid is not None and raw_pid in linked_pool_ids) else None
+
+        my_overall.user_prompts += prompts
+        my_device_totals[did].user_prompts += prompts
+        my_pool_totals[pid].user_prompts += prompts
+        my_source_totals.setdefault(src, _AggTotals()).user_prompts += prompts
+
+    today_tokens = 0
+    month_tokens = 0
+    if my_device_ids:
+        dev_ph = ",".join("?" for _ in my_device_ids)
+        qrow = conn.execute(
+            f"""
+            SELECT SUM(CASE WHEN date = ? THEN total_tokens ELSE 0 END) AS today_tot,
+                   SUM(total_tokens) AS month_tot
+            FROM usage_daily
+            WHERE date >= ? AND date <= ? AND device_id IN ({dev_ph})
+            """,
+            [today_str, month_start_str, today_str, *my_device_ids],
+        ).fetchone()
+        if qrow:
+            today_tokens = int(qrow["today_tot"] or 0)
+            month_tokens = int(qrow["month_tot"] or 0)
+
+    daily_limit = (
+        int(urow["daily_token_limit"])
+        if urow["daily_token_limit"] is not None
+        else (int(settings_row["daily_member_token_limit"]) if settings_row["daily_member_token_limit"] is not None else None)
+    )
+    monthly_limit = (
+        int(urow["monthly_token_limit"])
+        if urow["monthly_token_limit"] is not None
+        else (int(settings_row["monthly_member_token_limit"]) if settings_row["monthly_member_token_limit"] is not None else None)
+    )
+
+    # 2. For each subscription pool this user participates in, compute full pool totals,
+    #    co-sharers ("who else is sharing this subscription"), and exact % shares.
+    pool_full_totals: dict[int, _AggTotals] = {pid: _AggTotals() for pid in linked_pool_ids}
+    pool_user_totals: dict[int, dict[int | None, _AggTotals]] = defaultdict(lambda: defaultdict(_AggTotals))
+    pool_participants: dict[int, set[int]] = {pid: {user_id} for pid in linked_pool_ids}
+    pool_5h_tokens: dict[int, int] = defaultdict(int)
+    pool_week_tokens: dict[int, int] = defaultdict(int)
+    pool_month_tokens: dict[int, int] = defaultdict(int)
+    pool_allowed_devs: list[str] = []
+    pool_dev_to_uid: dict[str, int | None] = {}
+
+    if linked_pool_ids:
+        all_devs = conn.execute(
+            "SELECT device_id, user_id, observed_account_id, manual_account_id FROM devices"
+        ).fetchall()
+        for d in all_devs:
+            du = int(d["user_id"]) if d["user_id"] is not None else None
+            if du is not None and du not in visible_user_ids:
+                continue
+            did = str(d["device_id"])
+            pool_allowed_devs.append(did)
+            pool_dev_to_uid[did] = du
+            eff_aid = _effective_account_id(d)
+            acc = account_by_id.get(eff_aid) if eff_aid else None
+            raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+            if du is not None and raw_pid is not None and raw_pid in linked_pool_ids:
+                pool_participants[raw_pid].add(du)
+
+        for acc in all_accounts:
+            duid = int(acc["default_user_id"]) if acc["default_user_id"] is not None else None
+            raw_pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
+            if duid is not None and duid in visible_user_ids and raw_pid is not None and raw_pid in linked_pool_ids:
+                pool_participants[raw_pid].add(duid)
+
+        linked_pool_acc_ids = [
+            int(a["id"])
+            for pid in linked_pool_ids
+            for a in accounts_by_pool.get(pid, [])
+        ]
+
+        if pool_allowed_devs and linked_pool_acc_ids:
+            dev_ph = ",".join("?" for _ in pool_allowed_devs)
+            acc_ph = ",".join("?" for _ in linked_pool_acc_ids)
+
+            # Historical co-sharers who have ever used these pools (so co-sharers stay visible on quiet days).
+            for r in conn.execute(
+                f"""
+                SELECT DISTINCT device_id, account_id
+                FROM account_usage_daily
+                WHERE device_id IN ({dev_ph}) AND account_id IN ({acc_ph}) AND total_tokens > 0
+                """,
+                [*pool_allowed_devs, *linked_pool_acc_ids],
+            ).fetchall():
+                du = pool_dev_to_uid.get(str(r["device_id"]))
+                acc = account_by_id.get(int(r["account_id"]))
+                raw_pid = int(acc["pool_id"]) if (acc is not None and acc["pool_id"] is not None) else None
+                if du is not None and du in visible_user_ids and raw_pid is not None and raw_pid in linked_pool_ids:
+                    pool_participants[raw_pid].add(du)
+
+            p_usage_rows, p_prompt_rows = _fetch_ledger_rows(
+                conn,
+                range_spec=range_spec,
+                allowed_devices=pool_allowed_devs,
+                source_filter=source_filter,
+                filter_account_ids=linked_pool_acc_ids,
+            )
+            for r in p_usage_rows:
+                did = str(r["device_id"])
+                aid = int(r["account_id"])
+                acc = account_by_id.get(aid)
+                if acc is None or acc["pool_id"] is None:
+                    continue
+                pid = int(acc["pool_id"])
+                if pid not in linked_pool_ids:
+                    continue
+                du = pool_dev_to_uid[did]
+                inp, outp, cache, tot, resp, tools = (
+                    int(r["inp"]), int(r["outp"]), int(r["cache"]),
+                    int(r["tot"]), int(r["resp"]), int(r["tools"]),
+                )
+                pool_full_totals[pid].add_usage(inp, outp, cache, tot, resp, tools)
+                pool_user_totals[pid][du].add_usage(inp, outp, cache, tot, resp, tools)
+                if du is not None and tot > 0:
+                    pool_participants[pid].add(du)
+
+            for r in p_prompt_rows:
+                did = str(r["device_id"])
+                aid = int(r["account_id"])
+                acc = account_by_id.get(aid)
+                if acc is None or acc["pool_id"] is None:
+                    continue
+                pid = int(acc["pool_id"])
+                if pid not in linked_pool_ids:
+                    continue
+                du = pool_dev_to_uid[did]
+                prompts = int(r["prompts"])
+                pool_full_totals[pid].user_prompts += prompts
+                pool_user_totals[pid][du].user_prompts += prompts
+
+            # Fixed 5h / week / month totals for each participated pool.
+            slot_ph = ",".join("?" for _ in five_h_slot_keys)
+            for r in conn.execute(
+                f"""
+                SELECT account_id, SUM(total_tokens) AS tot
+                FROM account_usage_hourly
+                WHERE bucket_start IN ({slot_ph}) AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph})
+                GROUP BY account_id
+                """,
+                [*five_h_slot_keys, *pool_allowed_devs, *linked_pool_acc_ids],
+            ).fetchall():
+                acc = account_by_id.get(int(r["account_id"]))
+                if acc is not None and acc["pool_id"] is not None:
+                    pool_5h_tokens[int(acc["pool_id"])] += int(r["tot"] or 0)
+
+            min_start = min(week_start_str, month_start_str)
+            for r in conn.execute(
+                f"""
+                SELECT account_id,
+                       SUM(CASE WHEN date >= ? THEN total_tokens ELSE 0 END) AS week_tot,
+                       SUM(CASE WHEN date >= ? THEN total_tokens ELSE 0 END) AS month_tot
+                FROM account_usage_daily
+                WHERE date >= ? AND date <= ? AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph})
+                GROUP BY account_id
+                """,
+                [week_start_str, month_start_str, min_start, today_str, *pool_allowed_devs, *linked_pool_acc_ids],
+            ).fetchall():
+                acc = account_by_id.get(int(r["account_id"]))
+                if acc is not None and acc["pool_id"] is not None:
+                    pid = int(acc["pool_id"])
+                    pool_week_tokens[pid] += int(r["week_tot"] or 0)
+                    pool_month_tokens[pid] += int(r["month_tot"] or 0)
+
+    my_costs_by_currency: dict[str, float] = defaultdict(float)
+    subscriptions: list[dict[str, Any]] = []
+    for pid in sorted(linked_pool_ids):
+        prow = pool_by_id[pid]
+        p_agg = pool_full_totals[pid]
+        my_p_agg = pool_user_totals[pid].get(user_id, _AggTotals())
+        split_mode = str(prow["cost_split_mode"] or "total_tokens")
+        m_cost = float(prow["monthly_cost"]) if prow["monthly_cost"] is not None else None
+        curr = str(prow["cost_currency"])
+
+        weights = {
+            uid_k: agg_k.weight(split_mode)
+            for uid_k, agg_k in pool_user_totals[pid].items()
+            if agg_k.total_tokens > 0
+        }
+        tot_w = sum(weights.values())
+        cost_map = _distribute_cost(m_cost, weights) if (m_cost is not None and m_cost > 0 and p_agg.total_tokens > 0) else {}
+
+        participant_uids: list[int | None] = sorted(pool_participants[pid])
+        if pool_user_totals[pid][None].total_tokens > 0:
+            participant_uids.append(None)
+
+        participant_items = []
+        for uid_k in participant_uids:
+            agg_k = pool_user_totals[pid].get(uid_k, _AggTotals())
+            row_k = user_by_id.get(uid_k) if uid_k is not None else None
+            share_k = round(agg_k.total_tokens / p_agg.total_tokens, 6) if p_agg.total_tokens > 0 else 0.0
+            cost_share_k = (
+                round(agg_k.weight(split_mode) / tot_w, 6)
+                if (tot_w > 0 and agg_k.total_tokens > 0)
+                else 0.0
+            )
+            est_k = cost_map.get(uid_k) if (m_cost is not None and m_cost > 0 and p_agg.total_tokens > 0) else None
+            participant_items.append(
+                {
+                    "user_id": uid_k,
+                    "user_name": str(row_k["name"]) if row_k is not None else "待分配设备",
+                    "user_color": str(row_k["color"]) if row_k is not None else "amber",
+                    "is_self": uid_k == user_id,
+                    "share": share_k,
+                    "cost_share": cost_share_k,
+                    "estimated_cost": est_k,
+                    "usage": agg_k.to_dict(),
+                }
+            )
+        participant_items.sort(key=lambda x: (-x["usage"]["total_tokens"], not x["is_self"], x["user_name"]))
+
+        my_share = round(my_p_agg.total_tokens / p_agg.total_tokens, 6) if p_agg.total_tokens > 0 else 0.0
+        my_cost_share = (
+            round(my_p_agg.weight(split_mode) / tot_w, 6)
+            if (tot_w > 0 and my_p_agg.total_tokens > 0)
+            else 0.0
+        )
+        my_est_cost = cost_map.get(user_id, 0.0) if (m_cost is not None and m_cost > 0 and p_agg.total_tokens > 0) else None
+        if my_est_cost is not None and my_est_cost > 0:
+            my_costs_by_currency[curr] = round(my_costs_by_currency[curr] + my_est_cost, 2)
+
+        sub_accounts = accounts_by_pool.get(pid, [])
+        sub_live_quota = _select_pool_live_quota(
+            sub_accounts,
+            current=current,
+            tz=tz,
+            is_admin=False,
+        )
+        sub_weekly_quota = _build_pool_weekly_breakdown(
+            conn,
+            pool_row=prow,
+            pool_account_ids=[int(a["id"]) for a in sub_accounts],
+            live_quota=sub_live_quota,
+            allowed_devices=pool_allowed_devs,
+            device_to_user_id=pool_dev_to_uid,
+            user_by_id=user_by_id,
+            participant_user_ids=pool_participants[pid],
+            viewer_user_id=user_id,
+            source_filter="all",
+            current=current,
+            tz=tz,
+        )
+
+        subscriptions.append(
+            {
+                "pool_id": pid,
+                "pool_name": str(prow["name"]),
+                "pool_color": str(prow["color"]),
+                "plan_type": str(prow["plan_type"]),
+                "note": prow["note"],
+                "participant_count": len(participant_items),
+                "active_participant_count": sum(1 for item in participant_items if item["usage"]["total_tokens"] > 0),
+                "monthly_cost": m_cost,
+                "cost_currency": curr,
+                "cost_split_mode": split_mode,
+                "pool_total_tokens": p_agg.total_tokens,
+                "pool_usage": p_agg.to_dict(),
+                "tokens_5h": pool_5h_tokens[pid],
+                "tokens_week": pool_week_tokens[pid],
+                "tokens_month": pool_month_tokens[pid],
+                "quota_5h": _quota_status(pool_5h_tokens[pid], prow["window_5h_token_limit"]),
+                "quota_weekly": _quota_status(pool_week_tokens[pid], prow["weekly_token_limit"]),
+                "quota_monthly": _quota_status(pool_month_tokens[pid], prow["monthly_token_limit"]),
+                "live_quota": sub_live_quota,
+                "weekly_quota": sub_weekly_quota,
+                "my_usage": my_p_agg.to_dict(),
+                "my_share": my_share,
+                "my_cost_share": my_cost_share,
+                "my_estimated_cost": my_est_cost,
+                "participants": participant_items,
+            }
+        )
+    subscriptions.sort(key=lambda s: (-s["my_usage"]["total_tokens"], -s["pool_total_tokens"], s["pool_name"]))
+
+    my_devices = [
+        _format_device_item(
+            d,
+            usage=my_device_totals[str(d["device_id"])],
+            user_row=urow,
+            account_by_id=account_by_id,
+            pool_by_id=pool_by_id,
+            online_cutoff=online_cutoff,
+            is_admin=False,
+            tz=tz,
+        )
+        for d in u_devices
+    ]
+    my_devices.sort(key=lambda x: (not x["is_online"], -x["usage"]["total_tokens"], x["display_name"]))
+
+    my_models = [
+        {
+            "model": entry["model"],
+            "display_name": entry["display_name"],
+            "share": round(entry["agg"].total_tokens / my_overall.total_tokens, 6) if my_overall.total_tokens > 0 else 0.0,
+            **entry["agg"].to_dict(),
+        }
+        for entry in my_model_totals.values()
+    ]
+    my_models.sort(key=lambda x: (-x["total_tokens"], x["display_name"]))
+
+    my_sources = [
+        {
+            "source": src,
+            "share": round(agg.total_tokens / my_overall.total_tokens, 6) if my_overall.total_tokens > 0 else 0.0,
+            **agg.to_dict(),
+        }
+        for src, agg in my_source_totals.items()
+    ]
+    my_sources.sort(key=lambda x: (-x["total_tokens"], x["source"]))
+
+    series = _build_series(
+        conn,
+        range_spec=range_spec,
+        source_filter=source_filter,
+        allowed_devices=my_device_ids,
+        device_to_user_key=my_dev_to_user_key,
+        account_to_pool_key=account_to_pool_key,
+        filter_account_ids=None,
+        now=current,
+        tz=tz,
+    )
+
+    unassigned_agg = my_pool_totals.get(None, _AggTotals())
+    unassigned_usage = unassigned_agg.to_dict() if unassigned_agg.total_tokens > 0 else None
+
+    return {
+        "generated_at": current.isoformat(timespec="seconds"),
+        "timezone": str(tz),
+        "group_name": str(settings_row["group_name"]),
+        "range": {
+            "key": range_key,
+            "from": range_spec["from_label"],
+            "to": range_spec["to_label"],
+            "chart_unit": range_spec["chart_unit"],
+        },
+        "source": source_filter,
+        "user": {
+            "id": int(urow["id"]),
+            "name": str(urow["name"]),
+            "color": str(urow["color"]),
+            "subscribed_pool_count": len(subscriptions),
+            "device_count": len(my_devices),
+            "online_device_count": sum(1 for d in my_devices if d["is_online"]),
+            "estimated_costs_by_currency": {
+                k: round(v, 2) for k, v in sorted(my_costs_by_currency.items()) if v > 0
+            },
+            "daily_quota": _quota_status(today_tokens, daily_limit),
+            "monthly_quota": _quota_status(month_tokens, monthly_limit),
+        },
+        "overall": my_overall.to_dict(),
+        "series": series,
+        "subscriptions": subscriptions,
+        "unassigned_usage": unassigned_usage,
+        "devices": my_devices,
+        "models": my_models,
+        "sources": my_sources,
     }
 
 

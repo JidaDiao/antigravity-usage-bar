@@ -448,7 +448,7 @@ def test_history_preservation_policy_for_older_days_vs_recent_days(client: TestC
     )
     assert client.post("/api/v1/usage/push", json=p2, headers=AUTH_HEADER).status_code == 200
 
-    assert client.post("/api/auth/login", json={"password": "viewer-pass-123"}).status_code == 200
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456"}).status_code == 200
     overview = client.get("/api/dashboard/overview?range=7d").json()
     assert overview["overall"]["total_tokens"] == 170_000
     assert (
@@ -853,8 +853,8 @@ def test_malformed_optional_quota_and_out_of_order_timestamps_never_break_ingest
     assert r2.status_code == 200
 
     # 2. Out-of-order stale quota (and cross-timezone Z vs +08:00) must NOT overwrite fresher quota!
-    t_newer_utc = (now + timedelta(minutes=10)).astimezone(ZoneInfo("UTC")).isoformat(timespec="seconds").replace("+00:00", "Z")
-    t_older_sh = (now + timedelta(minutes=5)).isoformat(timespec="seconds")
+    t_newer_utc = (now - timedelta(minutes=1)).astimezone(ZoneInfo("UTC")).isoformat(timespec="seconds").replace("+00:00", "Z")
+    t_older_sh = (now - timedelta(minutes=5)).isoformat(timespec="seconds")
     p_newer = make_payload(
         device_id="dev-q1",
         email="shared@example.com",
@@ -1001,3 +1001,306 @@ def test_v1_to_v2_migration_rolls_back_atomically_on_fk_violation(tmp_path):
     assert "users" not in tables
     assert check_conn.execute("PRAGMA user_version").fetchone()[0] == 0
     check_conn.close()
+
+
+def test_one_account_per_device_auto_claim_backfill_and_anomaly_counter(client: TestClient):
+    today = date_offset(0)
+    hour_iso = datetime.now(TZ).replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+
+    u1 = client.post("/api/admin/users", json={"name": "小李", "color": "indigo"}).json()["id"]
+    u2 = client.post("/api/admin/users", json={"name": "小王", "color": "coral"}).json()["id"]
+
+    # 1. Pre-bound account default_user_id auto-claims a brand-new device on its first push.
+    client.post(
+        "/api/admin/accounts",
+        json={"email": "li-auto@gmail.com", "role": "standalone", "default_user_id": u1},
+    )
+    r_auto = client.post(
+        "/api/v1/usage/push",
+        json=make_payload(device_id="dev-li-auto", email="li-auto@gmail.com", daily_buckets=[], hourly_buckets=[]),
+        headers=AUTH_HEADER,
+    )
+    assert r_auto.status_code == 200
+    assert r_auto.json()["user_id"] == u1
+
+    # 2. Device pushes initially with email=None (30k tokens land in account_id=0),
+    # then observes its first real account wang@gmail.com (+20k -> total 50k).
+    # One-account-per-device automation must automatically backfill the prior 30k onto wang@gmail.com!
+    def make_bucket(total: int) -> dict:
+        return {
+            "date": today,
+            "model": "gemini-2.5-pro",
+            "display_name": "Gemini 2.5 Pro",
+            "source": "App",
+            "input_tokens": total // 2,
+            "output_tokens": total // 4,
+            "cache_read_tokens": total - (total // 2) - (total // 4),
+            "total_tokens": total,
+            "cache_share": 0.33,
+            "responses": 5,
+            "tool_calls": 5,
+        }
+
+    def make_hour_bucket(total: int) -> dict:
+        b = make_bucket(total)
+        b.pop("date")
+        b["bucket_start"] = hour_iso
+        return b
+
+    assert client.post(
+        "/api/v1/usage/push",
+        json=make_payload(
+            device_id="dev-wang-mac",
+            email=None,
+            daily_buckets=[make_bucket(30_000)],
+            hourly_buckets=[make_hour_bucket(30_000)],
+        ),
+        headers=AUTH_HEADER,
+    ).status_code == 200
+
+    # Before observing any real account, 30k sits in account_id=0
+    ov0 = client.get("/api/dashboard/overview?range=today").json()
+    accs0 = {a["id"]: a["usage"]["total_tokens"] for a in ov0["unassigned_pool"]["accounts"]}
+    assert accs0.get(0) == 30_000
+
+    # Now the device observes its first real account wang@gmail.com with cumulative 50k
+    r_first = client.post(
+        "/api/v1/usage/push",
+        json=make_payload(
+            device_id="dev-wang-mac",
+            email="wang@gmail.com",
+            daily_buckets=[make_bucket(50_000)],
+            hourly_buckets=[make_hour_bucket(50_000)],
+        ),
+        headers=AUTH_HEADER,
+    )
+    assert r_first.status_code == 200
+    wang_acc_id = r_first.json()["account_id"]
+
+    ov1 = client.get("/api/dashboard/overview?range=today").json()
+    accs1 = {a["id"]: a["usage"]["total_tokens"] for a in ov1["unassigned_pool"]["accounts"]}
+    assert accs1.get(wang_acc_id) == 50_000
+    assert 0 not in accs1
+
+    # 3. Setting default_user_id on wang@gmail.com automatically claims unassigned dev-wang-mac!
+    patch_acc = client.patch(f"/api/admin/accounts/{wang_acc_id}", json={"default_user_id": u2})
+    assert patch_acc.status_code == 200
+    assert patch_acc.json()["auto_claimed_devices"] == 1
+
+    admin_dev = next(d for d in client.get("/api/admin/devices").json()["devices"] if d["device_id"] == "dev-wang-mac")
+    assert admin_dev["user_id"] == u2
+    assert admin_dev["distinct_account_count"] == 1
+
+    # 4. If dev-wang-mac unexpectedly switches to a second account (+10k -> 60k), distinct_account_count flags 2!
+    assert client.post(
+        "/api/v1/usage/push",
+        json=make_payload(
+            device_id="dev-wang-mac",
+            email="wang-other@gmail.com",
+            daily_buckets=[make_bucket(60_000)],
+            hourly_buckets=[make_hour_bucket(60_000)],
+        ),
+        headers=AUTH_HEADER,
+    ).status_code == 200
+
+    admin_dev_after = next(d for d in client.get("/api/admin/devices").json()["devices"] if d["device_id"] == "dev-wang-mac")
+    assert admin_dev_after["distinct_account_count"] == 2
+    ov2 = client.get("/api/dashboard/overview?range=today").json()
+    by_email = {a["email"]: a["usage"]["total_tokens"] for a in ov2["unassigned_pool"]["accounts"]}
+    assert by_email["wang@gmail.com"] == 50_000
+    assert by_email["wang-other@gmail.com"] == 10_000
+
+
+def test_canonical_weekly_quota_snapshot_not_downgraded_by_legacy_5h_client(client: TestClient):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Shanghai")
+    now = datetime.now(tz)
+    t0 = (now - timedelta(minutes=3)).isoformat(timespec="seconds")
+    t1 = (now - timedelta(minutes=1)).isoformat(timespec="seconds")
+    reset_5h = (now + timedelta(hours=4, minutes=30)).isoformat(timespec="seconds")
+    reset_wk = (now + timedelta(days=3, hours=22)).isoformat(timespec="seconds")
+
+    # 1. Upgraded client pushes canonical RetrieveUserQuotaSummary (weekly + 5h).
+    canonical_quota = {
+        "observed_at": t0,
+        "source": "quota_summary",
+        "buckets": [
+            {
+                "bucket_id": "gemini:weekly",
+                "label": "Gemini Models",
+                "window": "weekly",
+                "remaining_fraction": 0.67,
+                "reset_time": reset_wk,
+            },
+            {
+                "bucket_id": "gemini:5h",
+                "label": "Gemini Models",
+                "window": "5h",
+                "remaining_fraction": 0.98,
+                "reset_time": reset_5h,
+            },
+            {
+                "bucket_id": "claude_gpt:weekly",
+                "label": "Claude and GPT models",
+                "window": "weekly",
+                "remaining_fraction": 0.64,
+                "reset_time": reset_wk,
+            },
+        ],
+    }
+    p_new = make_payload(device_id="dev-upgraded", email="shared@example.com")
+    p_new["member"]["primary_account"]["quota"] = canonical_quota
+    p_new["member"]["accounts"][0]["quota"] = canonical_quota
+    assert client.post("/api/v1/usage/push", json=p_new, headers=AUTH_HEADER).status_code == 200
+
+    # 2. Legacy 5h-only client pushes 2 minutes later for the SAME account email.
+    legacy_quota = {
+        "observed_at": t1,
+        "buckets": [
+            {
+                "bucket_id": "gemini_pro",
+                "label": "Gemini Pro",
+                "window": "5h",
+                "remaining_fraction": 0.99,
+                "reset_time": reset_5h,
+            },
+            {
+                "bucket_id": "orchestrator_argon",
+                "label": "Orchestrator (Argon)",
+                "window": "5h",
+                "remaining_fraction": 0.99,
+                "reset_time": reset_5h,
+            },
+        ],
+    }
+    p_old = make_payload(device_id="dev-legacy", email="shared@example.com")
+    p_old["member"]["primary_account"]["quota"] = legacy_quota
+    p_old["member"]["accounts"][0]["quota"] = legacy_quota
+    assert client.post("/api/v1/usage/push", json=p_old, headers=AUTH_HEADER).status_code == 200
+
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456"}).status_code == 200
+    acc_list = client.get("/api/admin/accounts").json()["accounts"]
+    acc = next(a for a in acc_list if a["email"] == "shared@example.com")
+    pool_id = client.post("/api/admin/pools", json={"name": "Shared Pool"}).json()["id"]
+    assert client.patch(f"/api/admin/accounts/{acc['id']}", json={"pool_id": pool_id}).status_code == 200
+
+    detail = client.get(f"/api/dashboard/pools/{pool_id}?range=today").json()
+    live_quota = detail["pool"]["live_quota"]
+    assert live_quota is not None
+    assert live_quota["source"] == "quota_summary"
+    assert live_quota["has_weekly_bucket"] is True
+    windows = {(b["label"], b["window"]): b["remaining_fraction"] for b in live_quota["buckets"]}
+    assert windows[("Gemini Models", "weekly")] == 0.67
+    assert windows[("Claude and GPT models", "weekly")] == 0.64
+
+
+def test_quota_merge_preserves_unexpired_weekly_across_long_gaps_and_5h_only_summary_and_clamps_skew(client: TestClient):
+    """
+    Regression coverage for P1-5:
+      1. Legacy 5h-only client pushing > 2 hours after an upgraded client still preserves unexpired
+         weekly buckets while refreshing 5h buckets!
+      2. source="quota_summary" with ONLY 5h buckets does NOT wipe out existing unexpired weekly buckets!
+      3. Far-future clock-skewed client timestamp gets clamped to <= now + 5m so it cannot lock out updates.
+    """
+    now = datetime.now(TZ)
+    t_initial = (now - timedelta(hours=3)).isoformat(timespec="seconds")
+    t_legacy_later = (now - timedelta(minutes=20)).isoformat(timespec="seconds")  # > 2 hours after t_initial!
+    t_summary_5h_only = (now - timedelta(minutes=5)).isoformat(timespec="seconds")
+    reset_5h_old = (now - timedelta(minutes=30)).isoformat(timespec="seconds")
+    reset_5h_new = (now + timedelta(hours=4)).isoformat(timespec="seconds")
+    reset_5h_newest = (now + timedelta(hours=4, minutes=30)).isoformat(timespec="seconds")
+    reset_wk = (now + timedelta(days=4)).isoformat(timespec="seconds")
+
+    # 1. Upgraded client pushes canonical weekly + 5h 3 hours ago
+    p_init = make_payload(
+        device_id="dev-wk-merge-1",
+        email="merge-test@example.com",
+        quota={
+            "observed_at": t_initial,
+            "source": "quota_summary",
+            "buckets": [
+                {"bucket_id": "gemini:weekly", "label": "Gemini Models", "window": "weekly", "remaining_fraction": 0.65, "reset_time": reset_wk},
+                {"bucket_id": "gemini:5h", "label": "Gemini Models", "window": "5h", "remaining_fraction": 0.90, "reset_time": reset_5h_old},
+                {"bucket_id": "claude:weekly", "label": "Claude and GPT models", "window": "weekly", "remaining_fraction": 0.70, "reset_time": reset_wk},
+            ],
+        },
+        daily_buckets=[],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=p_init, headers=AUTH_HEADER).status_code == 200
+
+    # 2. Legacy 5h-only client pushes 2h40m later -> must KEEP unexpired weekly buckets AND refresh 5h!
+    p_legacy = make_payload(
+        device_id="dev-wk-merge-legacy",
+        email="merge-test@example.com",
+        quota={
+            "observed_at": t_legacy_later,
+            "source": "model_configs_fallback",
+            "buckets": [
+                {"bucket_id": "gemini-pro", "label": "Gemini Pro", "window": "5h", "remaining_fraction": 0.55, "reset_time": reset_5h_new},
+                {"bucket_id": "orch-argon", "label": "Orchestrator (Argon)", "window": "5h", "remaining_fraction": 0.80, "reset_time": reset_5h_new},
+            ],
+        },
+        daily_buckets=[],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=p_legacy, headers=AUTH_HEADER).status_code == 200
+
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    acc1 = next(a for a in client.get("/api/admin/accounts").json()["accounts"] if a["email"] == "merge-test@example.com")
+    lq1 = acc1["live_quota"]
+    assert lq1["source"] == "quota_summary"
+    assert lq1["has_weekly_bucket"] is True
+    win1 = {(b["label"], b["window"]): b["remaining_fraction"] for b in lq1["buckets"]}
+    assert win1[("Gemini Models", "weekly")] == 0.65
+    assert win1[("Claude and GPT models", "weekly")] == 0.70
+    assert win1[("Gemini Models", "5h")] == 0.55
+
+    # 3. source="quota_summary" with ONLY 5h buckets must STILL preserve existing unexpired weekly buckets!
+    p_sum_5h = make_payload(
+        device_id="dev-wk-merge-sum5h",
+        email="merge-test@example.com",
+        quota={
+            "observed_at": t_summary_5h_only,
+            "source": "quota_summary",
+            "buckets": [
+                {"bucket_id": "gemini:5h", "label": "Gemini Models", "window": "5h", "remaining_fraction": 0.42, "reset_time": reset_5h_newest},
+            ],
+        },
+        daily_buckets=[],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=p_sum_5h, headers=AUTH_HEADER).status_code == 200
+
+    acc2 = next(a for a in client.get("/api/admin/accounts").json()["accounts"] if a["email"] == "merge-test@example.com")
+    lq2 = acc2["live_quota"]
+    assert lq2["has_weekly_bucket"] is True
+    win2 = {(b["label"], b["window"]): b["remaining_fraction"] for b in lq2["buckets"]}
+    assert win2[("Gemini Models", "weekly")] == 0.65
+    assert win2[("Claude and GPT models", "weekly")] == 0.70
+    assert win2[("Gemini Models", "5h")] == 0.42
+
+    # 4. Far-future clock-skewed client timestamp (+3h) gets clamped to <= now + 5m.
+    p_skew = make_payload(
+        device_id="dev-clock-skew",
+        email="skew@example.com",
+        quota={
+            "observed_at": (now + timedelta(hours=3)).isoformat(timespec="seconds"),
+            "source": "quota_summary",
+            "buckets": [
+                {"bucket_id": "gemini:5h", "label": "Gemini Models", "window": "5h", "remaining_fraction": 0.88, "reset_time": reset_5h_newest},
+            ],
+        },
+        daily_buckets=[],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=p_skew, headers=AUTH_HEADER).status_code == 200
+    acc_skew = next(a for a in client.get("/api/admin/accounts").json()["accounts"] if a["email"] == "skew@example.com")
+    clamped_dt = datetime.fromisoformat(acc_skew["live_quota"]["observed_at"])
+    assert clamped_dt <= datetime.now(TZ) + timedelta(minutes=5, seconds=5)
+
+
+

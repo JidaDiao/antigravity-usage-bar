@@ -61,8 +61,11 @@ def test_viewer_cannot_access_admin_and_password_change_invalidates_old_sessions
     admin_client = TestClient(app)
 
     assert viewer_client.post("/api/auth/login", json={"password": "viewer-pass-123"}).status_code == 200
-    assert viewer_client.get("/api/dashboard/overview").status_code == 200
+    # Regular viewers cannot access admin overview or settings, and must pick/create a username first.
+    assert viewer_client.get("/api/dashboard/overview").status_code == 403
+    assert viewer_client.get("/api/dashboard/my").status_code == 403
     assert viewer_client.get("/api/admin/settings").status_code == 403
+    assert viewer_client.get("/api/auth/viewer-users").status_code == 200
 
     assert admin_client.post("/api/auth/login", json={"password": "admin-pass-456"}).status_code == 200
     assert admin_client.get("/api/admin/settings").status_code == 200
@@ -70,10 +73,80 @@ def test_viewer_cannot_access_admin_and_password_change_invalidates_old_sessions
     patch = admin_client.patch("/api/admin/settings", json={"new_viewer_password": "new-viewer-999"})
     assert patch.status_code == 200
     assert admin_client.get("/api/admin/settings").status_code == 200
-    assert viewer_client.get("/api/dashboard/overview").status_code == 401
+    assert viewer_client.get("/api/auth/viewer-users").status_code == 401
 
     assert viewer_client.post("/api/auth/login", json={"password": "new-viewer-999"}).status_code == 200
-    assert viewer_client.get("/api/dashboard/overview").status_code == 200
+    assert viewer_client.get("/api/auth/viewer-users").status_code == 200
+
+
+def test_viewer_self_create_select_switch_and_strict_privacy_isolation(app):
+    admin_client = TestClient(app)
+    viewer_client = TestClient(app)
+
+    assert admin_client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    alice_id = admin_client.post("/api/admin/users", json={"name": "Alice", "color": "indigo"}).json()["id"]
+    hidden_id = admin_client.post("/api/admin/users", json={"name": "SecretAdmin", "color": "slate"}).json()["id"]
+    assert admin_client.patch(f"/api/admin/users/{hidden_id}", json={"is_hidden": True}).status_code == 200
+
+    # 1. Viewer logs in with shared password -> no viewer_user bound yet
+    login_res = viewer_client.post("/api/auth/login", json={"password": "viewer-pass-123"})
+    assert login_res.status_code == 200
+    assert login_res.json()["role"] == "viewer"
+    assert login_res.json()["viewer_user"] is None
+
+    # 2. Viewer directory returns only minimal non-hidden users (no emails/usage/devices)
+    directory = viewer_client.get("/api/auth/viewer-users").json()["users"]
+    assert [u["name"] for u in directory] == ["Alice"]
+    assert set(directory[0].keys()) == {"id", "name", "color"}
+
+    # 3. Hidden username cannot be selected or hijacked
+    assert viewer_client.post("/api/auth/viewer-select", json={"username": "secretadmin"}).status_code == 403
+    assert viewer_client.post("/api/auth/viewer-select", json={"user_id": hidden_id}).status_code == 404
+
+    # 4. Viewer self-creates a brand-new user with ONLY a username
+    created_res = viewer_client.post("/api/auth/viewer-select", json={"username": "  新拼友小李  "})
+    assert created_res.status_code == 200
+    created_body = created_res.json()
+    assert created_body["created"] is True
+    assert created_body["viewer_user"]["name"] == "新拼友小李"
+    li_id = created_body["viewer_user"]["id"]
+
+    # Session persists viewer_user across /api/auth/me and embeds member name in setup-guide
+    me = viewer_client.get("/api/auth/me").json()
+    assert me["authenticated"] is True
+    assert me["role"] == "viewer"
+    assert me["viewer_user"]["id"] == li_id
+    guide = viewer_client.get("/api/dashboard/setup-guide").json()
+    assert "member=" in guide["import_uri"]
+    assert "--member" in guide["linux_config_command"]
+
+    # Personal dashboard works for freshly created user (0 subscriptions, 0 tokens)
+    my = viewer_client.get("/api/dashboard/my?range=today").json()
+    assert my["user"]["id"] == li_id
+    assert my["user"]["name"] == "新拼友小李"
+    assert my["subscriptions"] == []
+    assert my["overall"]["total_tokens"] == 0
+
+    # Strict isolation: cannot access overview or Alice's user detail
+    assert viewer_client.get("/api/dashboard/overview").status_code == 403
+    assert viewer_client.get(f"/api/dashboard/users/{alice_id}").status_code == 403
+    assert viewer_client.get(f"/api/dashboard/users/{li_id}").status_code == 200
+
+    # 5. Re-entering an existing username (case-insensitive) logs into existing user without creating a duplicate
+    clear_res = viewer_client.post("/api/auth/viewer-clear")
+    assert clear_res.status_code == 200
+    assert viewer_client.get("/api/auth/me").json()["viewer_user"] is None
+    assert viewer_client.get("/api/dashboard/my").status_code == 403
+
+    reenter = viewer_client.post("/api/auth/viewer-select", json={"username": "alice"})
+    assert reenter.status_code == 200
+    assert reenter.json()["created"] is False
+    assert reenter.json()["viewer_user"]["id"] == alice_id
+
+    # 6. If admin hides the currently selected user, /api/auth/me gracefully clears viewer_user and /my returns 404
+    assert admin_client.patch(f"/api/admin/users/{alice_id}", json={"is_hidden": True}).status_code == 200
+    assert viewer_client.get("/api/auth/me").json()["viewer_user"] is None
+    assert viewer_client.get("/api/dashboard/my").status_code == 404
 
 
 def test_admin_user_pool_account_device_lifecycle_and_token_rotation(client: TestClient):
@@ -260,4 +333,72 @@ def test_import_commands_are_shell_safe_and_directly_runnable(client: TestClient
         "--interval",
         "5",
     ]
+
+
+def test_viewer_select_clear_preserves_ttl_self_create_cap_and_dash_member_flag(app, monkeypatch):
+    import time
+    from app.routers import auth as auth_router
+    from app.security import SESSION_COOKIE_NAME, create_session_cookie, parse_session_cookie
+
+    runtime = app.state.runtime
+    viewer_client = TestClient(app)
+
+    # 1. Mint a viewer session cookie with only 600s remaining TTL (far less than default 30d).
+    now_ts = int(time.time())
+    short_ttl = 600
+    original_exp = now_ts + short_ttl
+    cookie_val = create_session_cookie(
+        role="viewer",
+        auth_version=1,
+        secret=runtime.settings.session_secret,
+        ttl_seconds=short_ttl,
+        user_id=None,
+        now=now_ts,
+    )
+    viewer_client.cookies.set(SESSION_COOKIE_NAME, cookie_val, domain="testserver.local", path="/")
+
+    # Select / create a user whose name starts with '-' (regression for --member=... shell flag parsing).
+    sel = viewer_client.post(
+        "/api/auth/viewer-select",
+        json={"username": "-dash-member", "create_if_missing": True},
+    )
+    assert sel.status_code == 200
+    sel_cookie = sel.cookies.get(SESSION_COOKIE_NAME)
+    sel_claims = parse_session_cookie(
+        sel_cookie,
+        secret=runtime.settings.session_secret,
+        expected_auth_version=1,
+    )
+    assert sel_claims is not None
+    assert sel_claims.user_id == sel.json()["viewer_user"]["id"]
+    # TTL must stay close to original_exp (never reset back to +30 days!).
+    assert abs(sel_claims.exp - original_exp) <= 5
+
+    # Setup guide uses --member=... so dash-prefixed names are never parsed as separate CLI options.
+    guide = viewer_client.get("/api/dashboard/setup-guide").json()
+    assert "--member=-dash-member" in guide["linux_config_command"]
+    tokens = shlex.split(guide["linux_config_command"])
+    assert "--member=-dash-member" in tokens
+
+    # viewer-clear must also preserve original_exp without extending session TTL.
+    clr = viewer_client.post("/api/auth/viewer-clear")
+    assert clr.status_code == 200
+    clr_cookie = clr.cookies.get(SESSION_COOKIE_NAME)
+    clr_claims = parse_session_cookie(
+        clr_cookie,
+        secret=runtime.settings.session_secret,
+        expected_auth_version=1,
+    )
+    assert clr_claims is not None
+    assert clr_claims.user_id is None
+    assert abs(clr_claims.exp - original_exp) <= 5
+
+    # 2. Enforce MAX_SELF_CREATED_USERS cap on viewer self-creation (HTTP 403).
+    monkeypatch.setattr(auth_router, "MAX_SELF_CREATED_USERS", 1)
+    capped = viewer_client.post(
+        "/api/auth/viewer-select",
+        json={"username": "overflow-user", "create_if_missing": True},
+    )
+    assert capped.status_code == 403
+
 

@@ -86,6 +86,7 @@ class SessionClaims:
     role: str
     exp: int
     ver: int
+    user_id: int | None = None
 
 
 def create_session_cookie(
@@ -94,10 +95,13 @@ def create_session_cookie(
     auth_version: int,
     secret: str,
     ttl_seconds: int,
+    user_id: int | None = None,
     now: int | None = None,
 ) -> str:
     current = int(time.time()) if now is None else now
-    payload = {"role": role, "exp": current + ttl_seconds, "ver": auth_version}
+    payload: dict[str, object] = {"role": role, "exp": current + ttl_seconds, "ver": auth_version}
+    if user_id is not None:
+        payload["uid"] = int(user_id)
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64url_encode(signature)}"
@@ -130,12 +134,15 @@ def parse_session_cookie(
     role = raw.get("role")
     exp = raw.get("exp")
     ver = raw.get("ver")
+    raw_uid = raw.get("uid")
     if role not in ("viewer", "admin") or type(exp) is not int or type(ver) is not int:
+        return None
+    if raw_uid is not None and (type(raw_uid) is not int or raw_uid <= 0):
         return None
     current = int(time.time()) if now is None else now
     if exp <= current or ver != expected_auth_version:
         return None
-    return SessionClaims(role=role, exp=exp, ver=ver)
+    return SessionClaims(role=role, exp=exp, ver=ver, user_id=raw_uid)
 
 
 def mask_email(email: str | None) -> str | None:

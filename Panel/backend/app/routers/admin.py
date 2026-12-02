@@ -10,6 +10,7 @@ from app.db import ACCOUNT_ROLES, MEMBER_COLOR_TOKENS, POOL_PLAN_TYPES, get_app_
 from app.deps import get_runtime, is_https_request, require_admin
 from app.ingest import reattribute_device_account_history
 from app.queries import _account_display_name, _device_display_name, _effective_account_id, _parse_account_live_quota, _parse_iso
+from app.tiers import check_tier_mismatch, infer_account_plan_type
 from app.schemas import (
     CreateAccountRequest,
     CreatePoolRequest,
@@ -438,11 +439,17 @@ def list_admin_pools(
             p_accs = acc_by_pool.get(pid, [])
             prim_id = int(p["primary_account_id"]) if p["primary_account_id"] is not None else None
             prim_acc = acc_by_id.get(prim_id) if prim_id is not None else None
+            plan_type = str(p["plan_type"])
+            tier_mismatch_count = sum(
+                1
+                for a in p_accs
+                if check_tier_mismatch(plan_type, a["detected_tier_id"], a["detected_tier_name"])
+            )
             items.append(
                 {
                     "id": pid,
                     "name": str(p["name"]),
-                    "plan_type": str(p["plan_type"]),
+                    "plan_type": plan_type,
                     "primary_account_id": prim_id,
                     "primary_account_email": str(prim_acc["email"]) if prim_acc is not None else None,
                     "color": str(p["color"]),
@@ -455,6 +462,7 @@ def list_admin_pools(
                     "is_hidden": bool(p["is_hidden"]),
                     "note": p["note"],
                     "account_count": len(p_accs),
+                    "tier_mismatch_count": tier_mismatch_count,
                     "created_at": str(p["created_at"]),
                     "updated_at": str(p["updated_at"]),
                 }
@@ -659,6 +667,9 @@ def list_admin_accounts(
             prow = pools.get(pid) if pid is not None else None
             duid = int(a["default_user_id"]) if a["default_user_id"] is not None else None
             durow = users.get(duid) if duid is not None else None
+            pool_plan_type = str(prow["plan_type"]) if prow is not None else None
+            inferred_plan = infer_account_plan_type(a["detected_tier_id"], a["detected_tier_name"])
+            tier_mismatch = check_tier_mismatch(pool_plan_type, a["detected_tier_id"], a["detected_tier_name"])
             items.append(
                 {
                     "id": aid,
@@ -670,10 +681,13 @@ def list_admin_accounts(
                     "pool_id": pid,
                     "pool_name": str(prow["name"]) if prow is not None else None,
                     "pool_color": str(prow["color"]) if prow is not None else None,
+                    "pool_plan_type": pool_plan_type,
                     "default_user_id": duid,
                     "default_user_name": str(durow["name"]) if durow is not None else None,
                     "detected_tier_id": a["detected_tier_id"],
                     "detected_tier_name": a["detected_tier_name"],
+                    "inferred_plan_type": inferred_plan,
+                    "tier_mismatch": tier_mismatch,
                     "live_quota": _parse_account_live_quota(a, current=now, tz=tz, is_admin=True),
                     "device_count": dev_count_by_acc.get(aid, 0),
                     "first_seen_at": str(a["first_seen_at"]),
@@ -789,7 +803,26 @@ def update_admin_account(
                 now_iso=now_iso,
             )
 
-    return {"ok": True, "account_id": account_id, "role": next_role, "pool_id": next_pool_id}
+        auto_claimed_devices = 0
+        if body.default_user_id is not None and not body.clear_default_user:
+            # Automatically claim currently unassigned devices whose effective account is this account.
+            auto_claimed_devices = conn.execute(
+                """
+                UPDATE devices
+                SET user_id = ?
+                WHERE user_id IS NULL
+                  AND COALESCE(manual_account_id, observed_account_id) = ?
+                """,
+                (body.default_user_id, account_id),
+            ).rowcount
+
+    return {
+        "ok": True,
+        "account_id": account_id,
+        "role": next_role,
+        "pool_id": next_pool_id,
+        "auto_claimed_devices": max(0, auto_claimed_devices),
+    }
 
 
 @router.delete("/accounts/{account_id}")
@@ -912,6 +945,12 @@ def list_admin_devices(
                 "SELECT device_id, SUM(total_tokens) AS tot FROM account_usage_daily WHERE account_id = 0 GROUP BY device_id"
             ).fetchall()
         }
+        distinct_acc_by_dev = {
+            str(r["device_id"]): int(r["cnt"] or 0)
+            for r in conn.execute(
+                "SELECT device_id, COUNT(DISTINCT account_id) AS cnt FROM account_usage_daily WHERE account_id > 0 GROUP BY device_id"
+            ).fetchall()
+        }
 
         items = []
         for d in devices:
@@ -925,6 +964,12 @@ def list_admin_devices(
             eff_acc = accounts.get(eff_id) if eff_id is not None else None
             pid = int(eff_acc["pool_id"]) if (eff_acc is not None and eff_acc["pool_id"] is not None) else None
             prow = pools.get(pid) if pid is not None else None
+            pool_plan_type = str(prow["plan_type"]) if prow is not None else None
+            tier_mismatch = (
+                check_tier_mismatch(pool_plan_type, eff_acc["detected_tier_id"], eff_acc["detected_tier_name"])
+                if eff_acc is not None
+                else False
+            )
 
             last_dt = _parse_iso(d["last_received_at"], tz)
             items.append(
@@ -952,8 +997,12 @@ def list_admin_devices(
                     "account_email": str(eff_acc["email"]) if eff_acc is not None else None,
                     "account_role": str(eff_acc["role"]) if eff_acc is not None else "unknown",
                     "account_source": d["account_source"],
+                    "detected_tier_name": eff_acc["detected_tier_name"] if eff_acc is not None else None,
                     "pool_id": pid,
                     "pool_name": str(prow["name"]) if prow is not None else None,
+                    "pool_plan_type": pool_plan_type,
+                    "tier_mismatch": tier_mismatch,
+                    "distinct_account_count": distinct_acc_by_dev.get(did, 0),
                     "unassigned_account_tokens": unassigned_ledger_by_dev.get(did, 0),
                     "last_received_at": d["last_received_at"],
                     "last_trigger": d["last_trigger"],

@@ -434,6 +434,22 @@ class LoginRequest(BaseModel):
     require_admin: bool = False
 
 
+class ViewerSelectRequest(BaseModel):
+    user_id: int | None = Field(default=None, ge=1)
+    username: str | None = Field(default=None, max_length=80)
+    create_if_missing: bool = True
+
+    @field_validator("username")
+    @classmethod
+    def strip_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("用户名不能为空")
+        return cleaned
+
+
 class UpdateSettingsRequest(BaseModel):
     group_name: str | None = Field(default=None, min_length=1, max_length=80)
     monthly_plan_cost: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
@@ -497,9 +513,12 @@ class MergeUsersRequest(BaseModel):
         return src, dst
 
 
+PoolPlanTypeLiteral = Literal["ultra_20x", "ultra_5x", "ultra", "pro", "free", "custom"]
+
+
 class CreatePoolRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    plan_type: Literal["ultra", "pro", "free", "custom"] = "ultra"
+    plan_type: PoolPlanTypeLiteral = "ultra"
     primary_account_id: int | None = None
     color: str | None = Field(default=None, max_length=24)
     monthly_cost: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
@@ -521,7 +540,7 @@ class CreatePoolRequest(BaseModel):
 
 class UpdatePoolRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    plan_type: Literal["ultra", "pro", "free", "custom"] | None = None
+    plan_type: PoolPlanTypeLiteral | None = None
     primary_account_id: int | None = None
     clear_primary_account: bool = False
     color: str | None = Field(default=None, max_length=24)

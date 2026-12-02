@@ -24,10 +24,16 @@ MEMBER_COLOR_TOKENS = (
     "teal",
     "blue",
     "orange",
+    "cyan",
+    "lime",
+    "fuchsia",
+    "slate",
+    "pink",
+    "yellow",
 )
 
 ACCOUNT_ROLES = ("primary", "family_member", "standalone", "unknown")
-POOL_PLAN_TYPES = ("ultra", "pro", "free", "custom")
+POOL_PLAN_TYPES = ("ultra_20x", "ultra_5x", "ultra", "pro", "free", "custom")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS app_settings (

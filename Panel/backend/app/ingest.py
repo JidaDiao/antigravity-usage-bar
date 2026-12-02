@@ -40,6 +40,196 @@ def _normalize_iso_timestamp(raw_iso: str | None, tz: ZoneInfo) -> str | None:
     return parsed.astimezone(tz).isoformat(timespec="seconds")
 
 
+def _parse_iso_datetime(raw_iso: str | None, tz: ZoneInfo) -> datetime | None:
+    if not raw_iso:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed.astimezone(tz)
+
+
+def _quota_dict_has_weekly(raw_dict: object) -> bool:
+    if not isinstance(raw_dict, dict):
+        return False
+    buckets = raw_dict.get("buckets")
+    if isinstance(buckets, list):
+        return any(isinstance(b, dict) and b.get("window") == "weekly" for b in buckets)
+    return False
+
+
+def _canonicalize_legacy_bucket_label(raw_label: str) -> str:
+    low = raw_label.lower()
+    if any(tok in low for tok in ("gemini", "argon", "carbon", "neon", "hydrogen", "orchestrator")):
+        return "Gemini Models"
+    if any(tok in low for tok in ("claude", "gpt", "codex", "openai")):
+        return "Claude and GPT models"
+    return raw_label
+
+
+def _unexpired_weekly_buckets(
+    raw_dict: object,
+    *,
+    ref_dt: datetime,
+    observed_dt: datetime,
+    tz: ZoneInfo,
+) -> list[dict[str, object]]:
+    if not isinstance(raw_dict, dict):
+        return []
+    buckets = raw_dict.get("buckets")
+    if not isinstance(buckets, list):
+        return []
+    weekly_obs_dt = _parse_iso_datetime(
+        str(raw_dict.get("weekly_observed_at") or "") or None,
+        tz,
+    ) or observed_dt
+    kept: list[dict[str, object]] = []
+    for item in buckets:
+        if not isinstance(item, dict) or item.get("window") != "weekly":
+            continue
+        reset_raw = item.get("reset_time")
+        reset_dt = _parse_iso_datetime(reset_raw, tz) if isinstance(reset_raw, str) else None
+        if reset_dt is not None:
+            if reset_dt > ref_dt:
+                kept.append(dict(item))
+        elif (ref_dt - weekly_obs_dt) <= timedelta(hours=24):
+            kept.append(dict(item))
+    return kept
+
+
+def _merge_non_weekly_buckets(
+    incoming_buckets: list[dict[str, object]],
+    *,
+    normalize_legacy: bool,
+    tz: ZoneInfo,
+) -> list[dict[str, object]]:
+    """Extract and deduplicate non-weekly buckets from incoming snapshot (normalizing legacy labels if needed)."""
+    by_key: dict[tuple[str, str], tuple[dict[str, object], datetime | None]] = {}
+    for item in incoming_buckets:
+        if not isinstance(item, dict) or item.get("window") == "weekly":
+            continue
+        bucket = dict(item)
+        if normalize_legacy and isinstance(bucket.get("label"), str):
+            bucket["label"] = _canonicalize_legacy_bucket_label(str(bucket["label"]))
+        label = str(bucket.get("label") or "Models")
+        window = str(bucket.get("window") or "unknown")
+        reset_raw = bucket.get("reset_time")
+        reset_dt = _parse_iso_datetime(reset_raw, tz) if isinstance(reset_raw, str) else None
+        key = (label, window)
+        if key not in by_key:
+            by_key[key] = (bucket, reset_dt)
+        else:
+            prev_b, prev_dt = by_key[key]
+            prev_frac = prev_b.get("remaining_fraction")
+            cur_frac = bucket.get("remaining_fraction")
+            merged_b = dict(prev_b)
+            if isinstance(prev_frac, (int, float)) and isinstance(cur_frac, (int, float)):
+                merged_b["remaining_fraction"] = min(float(prev_frac), float(cur_frac))
+            merged_dt = prev_dt
+            if reset_dt is not None and (prev_dt is None or reset_dt < prev_dt):
+                merged_b["reset_time"] = bucket.get("reset_time")
+                merged_dt = reset_dt
+            by_key[key] = (merged_b, merged_dt)
+    return [pair[0] for pair in by_key.values()]
+
+
+def _resolve_account_quota_update(
+    *,
+    existing_json: str | None,
+    existing_observed_at: str | None,
+    incoming_dict: dict[str, object],
+    incoming_observed_at: str,
+    tz: ZoneInfo,
+) -> tuple[dict[str, object], str] | None:
+    """
+    Decide whether to accept, reject, or merge an incoming live quota snapshot.
+    - Returns `(final_quota_dict, final_observed_at)` when the stored quota should be updated.
+    - Returns `None` when the existing stored quota should be kept unchanged.
+    """
+    if not existing_json or not existing_observed_at:
+        return incoming_dict, incoming_observed_at
+
+    existing_dt = _parse_iso_datetime(existing_observed_at, tz)
+    incoming_dt = _parse_iso_datetime(incoming_observed_at, tz)
+    if existing_dt is None or incoming_dt is None:
+        return (incoming_dict, incoming_observed_at) if incoming_observed_at >= existing_observed_at else None
+
+    try:
+        existing_parsed = json.loads(existing_json)
+    except json.JSONDecodeError:
+        existing_parsed = None
+    if not isinstance(existing_parsed, dict):
+        return (incoming_dict, incoming_observed_at) if incoming_dt >= existing_dt else None
+
+    existing_weekly = _quota_dict_has_weekly(existing_parsed)
+    incoming_weekly = _quota_dict_has_weekly(incoming_dict)
+
+    if existing_weekly and not incoming_weekly:
+        unexpired_weekly = _unexpired_weekly_buckets(
+            existing_parsed,
+            ref_dt=incoming_dt,
+            observed_dt=existing_dt,
+            tz=tz,
+        )
+        if unexpired_weekly:
+            # Reject stale 5h-only snapshots older than existing observation.
+            if incoming_dt < existing_dt:
+                return None
+            # Merge: preserve unexpired weekly buckets while updating 5h / non-weekly buckets from incoming.
+            existing_source = str(existing_parsed.get("source") or "quota_summary")
+            incoming_source = str(incoming_dict.get("source") or "")
+            raw_incoming_buckets = incoming_dict.get("buckets")
+            incoming_list = raw_incoming_buckets if isinstance(raw_incoming_buckets, list) else []
+            merged_non_weekly = _merge_non_weekly_buckets(
+                incoming_list,
+                normalize_legacy=(existing_source == "quota_summary" and incoming_source != "quota_summary"),
+                tz=tz,
+            )
+            final_observed_at = incoming_observed_at if incoming_dt >= existing_dt else existing_observed_at
+            weekly_obs_at = str(existing_parsed.get("weekly_observed_at") or existing_observed_at)
+            merged_dict: dict[str, object] = {
+                "observed_at": final_observed_at,
+                "weekly_observed_at": weekly_obs_at,
+                "source": existing_source,
+                "buckets": [*unexpired_weekly, *merged_non_weekly],
+            }
+            return merged_dict, final_observed_at
+        # All existing weekly buckets have expired -> allow incoming snapshot if not older.
+        return (incoming_dict, incoming_observed_at) if incoming_dt >= existing_dt else None
+
+    if incoming_weekly and not existing_weekly:
+        # Upgrade legacy 5h-only snapshot as long as the weekly snapshot is not older than 1 hour behind it.
+        if (existing_dt - incoming_dt) <= timedelta(hours=1):
+            return incoming_dict, incoming_observed_at
+        return None
+
+    return (incoming_dict, incoming_observed_at) if incoming_dt >= existing_dt else None
+
+
+def _should_replace_account_quota(
+    *,
+    existing_json: str | None,
+    existing_observed_at: str | None,
+    incoming_dict: dict[str, object],
+    incoming_observed_at: str,
+    tz: ZoneInfo,
+) -> bool:
+    """Compatibility helper indicating whether an incoming snapshot updates the stored quota."""
+    return (
+        _resolve_account_quota_update(
+            existing_json=existing_json,
+            existing_observed_at=existing_observed_at,
+            incoming_dict=incoming_dict,
+            incoming_observed_at=incoming_observed_at,
+            tz=tz,
+        )
+        is not None
+    )
+
+
 def _upsert_observed_accounts(
     conn: sqlite3.Connection,
     *,
@@ -74,20 +264,50 @@ def _upsert_observed_accounts(
             candidates.append(acc)
             seen_emails.add(em)
 
+    now_dt = _parse_iso_datetime(now_iso, tz) or datetime.now(tz)
+    max_quota_obs_dt = now_dt + timedelta(minutes=5)
+
     primary_account_id: int | None = None
     for acc in candidates:
         em = acc.email.strip().lower()
         has_live_quota = is_live and acc.quota is not None and len(acc.quota.buckets) > 0
-        quota_observed_at = (
-            _normalize_iso_timestamp(acc.quota.observed_at, tz) or now_iso
-            if (has_live_quota and acc.quota is not None)
-            else None
-        )
+        if has_live_quota and acc.quota is not None:
+            parsed_obs_dt = _parse_iso_datetime(acc.quota.observed_at, tz)
+            clamped_obs_dt = min(parsed_obs_dt, max_quota_obs_dt) if parsed_obs_dt is not None else now_dt
+            quota_observed_at: str | None = clamped_obs_dt.isoformat(timespec="seconds")
+        else:
+            quota_observed_at = None
+
         if has_live_quota and acc.quota is not None and quota_observed_at is not None:
             quota_dict = acc.quota.model_dump()
             quota_dict["observed_at"] = quota_observed_at
-            quota_json = json.dumps(quota_dict, ensure_ascii=False, separators=(",", ":"))
-            quota_device_id: str | None = device_id
+            existing_row = conn.execute(
+                "SELECT last_quota_json, quota_observed_at FROM accounts WHERE email = ?",
+                (em,),
+            ).fetchone()
+            if existing_row is None:
+                resolved_update: tuple[dict[str, object], str] | None = (quota_dict, quota_observed_at)
+            else:
+                resolved_update = _resolve_account_quota_update(
+                    existing_json=str(existing_row["last_quota_json"])
+                    if existing_row["last_quota_json"] is not None
+                    else None,
+                    existing_observed_at=str(existing_row["quota_observed_at"])
+                    if existing_row["quota_observed_at"] is not None
+                    else None,
+                    incoming_dict=quota_dict,
+                    incoming_observed_at=quota_observed_at,
+                    tz=tz,
+                )
+            if resolved_update is not None:
+                final_quota_dict, final_obs_at = resolved_update
+                quota_json: str | None = json.dumps(final_quota_dict, ensure_ascii=False, separators=(",", ":"))
+                quota_observed_at = final_obs_at
+                quota_device_id: str | None = device_id
+            else:
+                quota_json = None
+                quota_observed_at = None
+                quota_device_id = None
         else:
             quota_json = None
             quota_observed_at = None
@@ -106,21 +326,15 @@ def _upsert_observed_accounts(
                 detected_tier_id = COALESCE(excluded.detected_tier_id, accounts.detected_tier_id),
                 detected_tier_name = COALESCE(excluded.detected_tier_name, accounts.detected_tier_name),
                 last_quota_json = CASE
-                    WHEN excluded.quota_observed_at IS NOT NULL
-                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
-                    THEN excluded.last_quota_json
+                    WHEN excluded.quota_observed_at IS NOT NULL THEN excluded.last_quota_json
                     ELSE accounts.last_quota_json
                 END,
                 quota_observed_at = CASE
-                    WHEN excluded.quota_observed_at IS NOT NULL
-                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
-                    THEN excluded.quota_observed_at
+                    WHEN excluded.quota_observed_at IS NOT NULL THEN excluded.quota_observed_at
                     ELSE accounts.quota_observed_at
                 END,
                 quota_observed_device_id = CASE
-                    WHEN excluded.quota_observed_at IS NOT NULL
-                         AND (accounts.quota_observed_at IS NULL OR excluded.quota_observed_at >= accounts.quota_observed_at)
-                    THEN excluded.quota_observed_device_id
+                    WHEN excluded.quota_observed_at IS NOT NULL THEN excluded.quota_observed_device_id
                     ELSE accounts.quota_observed_device_id
                 END,
                 last_seen_at = CASE
@@ -625,6 +839,7 @@ def ingest_usage_payload(
         if u_row is not None:
             resolved_bound_user_id = int(u_row["id"])
 
+    should_auto_backfill_unassigned = False
     if existing_device is not None:
         user_id = int(existing_device["user_id"]) if existing_device["user_id"] is not None else None
         # Only fill user_id if still unassigned AND a bound personal token was used.
@@ -642,12 +857,31 @@ def ingest_usage_payload(
         )
         # Keep previously observed account if current push has no account (e.g. daemon temporarily stopped).
         stored_observed_acc = observed_account_id if observed_account_id is not None else prev_obs_acc
+        # Under one-account-per-device usage, seamlessly backfill prior account_id=0 history
+        # when a device observes its first real account.
+        if prev_obs_acc is None and manual_acc is None and observed_account_id is not None:
+            should_auto_backfill_unassigned = True
     else:
         user_id = resolved_bound_user_id
         manual_acc = None
         stored_observed_acc = observed_account_id
 
     effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
+
+    # If the device is still unassigned and its effective account has a configured default_user_id,
+    # automatically bind the device to that user so pre-registered accounts need zero manual claiming.
+    if user_id is None and effective_account_id > 0:
+        acc_owner = conn.execute(
+            """
+            SELECT a.default_user_id
+            FROM accounts a
+            JOIN users u ON u.id = a.default_user_id
+            WHERE a.id = ?
+            """,
+            (effective_account_id,),
+        ).fetchone()
+        if acc_owner is not None and acc_owner["default_user_id"] is not None:
+            user_id = int(acc_owner["default_user_id"])
 
     summary_json = json.dumps(
         payload.usage.summary.model_dump(by_alias=True),
@@ -711,6 +945,14 @@ def ingest_usage_payload(
             summary_json,
         ),
     )
+
+    if should_auto_backfill_unassigned and effective_account_id > 0:
+        reattribute_device_account_history(
+            conn,
+            device_id=device.device_id,
+            target_account_id=effective_account_id,
+            history_mode="backfill_unassigned",
+        )
 
     # 3. Hourly usage snapshots + delta ledger attribution.
     hourly_count = 0
