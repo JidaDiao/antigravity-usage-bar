@@ -3,17 +3,73 @@ set -euo pipefail
 
 # Usage:
 #   PANEL_SSH_TARGET=root@your-server.example.com PANEL_DOMAIN=panel.example.com ./Panel/deploy/deploy.sh
+# Or store PANEL_SSH_TARGET, PANEL_DOMAIN (and optional PANEL_SSH_PASSWORD / PANEL_REMOTE_DIR)
+# in the gitignored project .env file, then simply run:
+#   ./Panel/deploy/deploy.sh
 # Optional:
 #   PANEL_REMOTE_DIR=/opt/antigravity-panel
+#   PANEL_SKIP_BUILD=1   # reuse existing Panel/frontend/dist
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PANEL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$PANEL_DIR/.." && pwd)"
+
+load_env_file() {
+  local env_file="$1"
+  [ -f "$env_file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|\#*) continue ;;
+    esac
+    [[ "$line" == *=* ]] || continue
+    local key="${line%%=*}"
+    local val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    # Strip matching single or double quotes around value.
+    if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    # Respect variables already explicitly set in the environment.
+    if [ -z "${!key+x}" ]; then
+      export "$key=$val"
+    fi
+  done < "$env_file"
+}
+
+load_env_file "$SCRIPT_DIR/.env"
+load_env_file "$PANEL_DIR/.env"
+load_env_file "$REPO_ROOT/.env"
+
 SSH_TARGET="${PANEL_SSH_TARGET:?Please set PANEL_SSH_TARGET, e.g. root@your-server-ip}"
 DOMAIN="${PANEL_DOMAIN:?Please set PANEL_DOMAIN, e.g. panel.example.com}"
 REMOTE_DIR="${PANEL_REMOTE_DIR:-/opt/antigravity-panel}"
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
 
-echo "==> Building frontend production bundle..."
-(cd "$PANEL_DIR/frontend" && npm run build)
+run_ssh() {
+  if [ -n "${PANEL_SSH_PASSWORD:-}" ]; then
+    command -v sshpass >/dev/null 2>&1 || {
+      echo "Error: PANEL_SSH_PASSWORD is set but sshpass is not installed." >&2
+      exit 1
+    }
+    SSHPASS="$PANEL_SSH_PASSWORD" sshpass -e ssh "${SSH_OPTS[@]}" \
+      -o PubkeyAuthentication=no \
+      -o PreferredAuthentications=password,keyboard-interactive \
+      "$@"
+  else
+    ssh "${SSH_OPTS[@]}" "$@"
+  fi
+}
+
+if [ "${PANEL_SKIP_BUILD:-0}" != "1" ]; then
+  echo "==> Building frontend production bundle..."
+  (cd "$PANEL_DIR/frontend" && npm run build)
+elif [ ! -d "$PANEL_DIR/frontend/dist" ]; then
+  echo "Error: PANEL_SKIP_BUILD=1 but $PANEL_DIR/frontend/dist does not exist." >&2
+  exit 1
+fi
 
 echo "==> Packaging backend + frontend static dist..."
 STAGE_DIR="$(mktemp -d)"
@@ -27,13 +83,13 @@ cp "$PANEL_DIR/deploy/antigravity-panel.service" "$STAGE_DIR/deploy/antigravity-
 cp "$PANEL_DIR/deploy/nginx-panel.conf.example" "$STAGE_DIR/deploy/nginx-panel.conf.example"
 
 TARBALL="$STAGE_DIR/antigravity-panel.tar.gz"
-tar -czf "$TARBALL" -C "$STAGE_DIR" backend frontend deploy
+COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$STAGE_DIR" backend frontend deploy
 
 echo "==> Uploading bundle to $SSH_TARGET:$REMOTE_DIR..."
-scp "$TARBALL" "$SSH_TARGET:/tmp/antigravity-panel.tar.gz"
+run_ssh "$SSH_TARGET" 'cat > /tmp/antigravity-panel.tar.gz' < "$TARBALL"
 
 echo "==> Installing and restarting antigravity-panel on remote host..."
-ssh "$SSH_TARGET" bash -s -- "$REMOTE_DIR" "$DOMAIN" <<'REMOTE'
+run_ssh "$SSH_TARGET" bash -s -- "$REMOTE_DIR" "$DOMAIN" <<'REMOTE'
 set -euo pipefail
 REMOTE_DIR="$1"
 DOMAIN="$2"
@@ -41,8 +97,25 @@ DOMAIN="$2"
 id -u agypanel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin agypanel
 mkdir -p "$REMOTE_DIR/data" /var/www/certbot
 
+if [ -f "$REMOTE_DIR/data/usage.db" ]; then
+  BACKUP_PATH="$REMOTE_DIR/data/usage.db.bak-$(date +%Y%m%d-%H%M%S)"
+  python3 - "$REMOTE_DIR/data/usage.db" "$BACKUP_PATH" <<'PY'
+import sqlite3, sys
+src_path, dst_path = sys.argv[1:3]
+src = sqlite3.connect(src_path)
+dst = sqlite3.connect(dst_path)
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PY
+  chmod 0600 "$BACKUP_PATH"
+  echo "==> Backed up database to $BACKUP_PATH"
+fi
+
 rm -rf "$REMOTE_DIR/backend/app" "$REMOTE_DIR/frontend/dist"
-tar -xzf /tmp/antigravity-panel.tar.gz -C "$REMOTE_DIR"
+tar --warning=no-unknown-keyword -xzf /tmp/antigravity-panel.tar.gz -C "$REMOTE_DIR"
 rm -f /tmp/antigravity-panel.tar.gz
 
 if [ ! -d "$REMOTE_DIR/venv" ]; then
@@ -81,9 +154,20 @@ systemctl daemon-reload
 systemctl enable --now antigravity-panel.service
 systemctl restart antigravity-panel.service
 
-sleep 1
-curl -fsS http://127.0.0.1:9095/api/v1/health
-echo ""
+HEALTH_OK=0
+for _ in $(seq 1 15); do
+  if curl -fsS http://127.0.0.1:9095/api/v1/health; then
+    echo ""
+    HEALTH_OK=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "$HEALTH_OK" != "1" ]; then
+  echo "Health check failed after restart" >&2
+  journalctl -u antigravity-panel -n 20 --no-pager >&2 || true
+  exit 1
+fi
 REMOTE
 
 echo "==> Done! Verify https://$DOMAIN/api/v1/health"
