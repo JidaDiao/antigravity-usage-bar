@@ -199,7 +199,7 @@ struct RemoteSyncAccount: Codable, Equatable, Hashable, Sendable {
                     email: prev.email,
                     tierID: prev.tierID ?? item.tierID,
                     tierName: prev.tierName ?? item.tierName,
-                    quota: prev.quota ?? item.quota
+                    quota: AppAccountIdentity.preferredQuota(prev.quota, item.quota)
                 )
             } else {
                 indexByEmail[key] = deduped.count

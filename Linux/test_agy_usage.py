@@ -1722,12 +1722,13 @@ class RemoteSyncTests(unittest.TestCase):
         }).encode("utf-8")
         acc_b = usage._parse_user_status_account(shape_b, now=fixed_now)
         self.assertEqual(acc_b["tier_name"], "Ultra")
+        self.assertEqual(acc_b["quota"]["source"], "model_configs_fallback")
         self.assertEqual(len(acc_b["quota"]["buckets"]), 2)
         by_label = {b["label"]: b for b in acc_b["quota"]["buckets"]}
-        self.assertEqual(by_label["Gemini Pro"]["window"], "5h")
-        self.assertEqual(by_label["Gemini Pro"]["remaining_fraction"], 0.45)
-        self.assertEqual(by_label["Claude"]["window"], "weekly")
-        self.assertEqual(by_label["Claude"]["remaining_fraction"], 0.0)
+        self.assertEqual(by_label["Gemini Models"]["window"], "5h")
+        self.assertEqual(by_label["Gemini Models"]["remaining_fraction"], 0.45)
+        self.assertEqual(by_label["Claude and GPT models"]["window"], "weekly")
+        self.assertEqual(by_label["Claude and GPT models"]["remaining_fraction"], 0.0)
 
         # Malformed quota must never break name/email parsing
         malformed = json.dumps({
@@ -1748,8 +1749,9 @@ class RemoteSyncTests(unittest.TestCase):
         live = usage._normalize_cached_accounts([acc_a], keep_quota=True)
         self.assertIn("quota", live[0])
 
-        # Regression: Shape B same-family different remainingFraction merges cleanly (min fraction + earliest reset),
-        # invalid resetTime is stripped instead of breaking ingest, and "24_hour" maps to "daily".
+        # Regression: Shape B models (including Orchestrator Argon/Carbon/Neon) merge into canonical
+        # Gemini Models / Claude and GPT models buckets (min fraction + earliest reset),
+        # invalid resetTime is stripped, and "24_hour" maps to "daily".
         edge_b = json.dumps({
             "userStatus": {
                 "name": "Edge User",
@@ -1762,8 +1764,8 @@ class RemoteSyncTests(unittest.TestCase):
                             "quotaInfo": {"remainingFraction": 0.80, "resetTime": "2026-11-30T14:00:00Z"},
                         },
                         {
-                            "label": "Gemini 2.5 Pro",
-                            "modelOrAlias": {"model": "MODEL_GOOGLE_GEMINI_2_5_PRO"},
+                            "label": "Orchestrator (Neon)",
+                            "modelOrAlias": {"model": "ORCHESTRATOR_NEON"},
                             "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-11-30T12:30:00Z"},
                         },
                         {
@@ -1778,9 +1780,9 @@ class RemoteSyncTests(unittest.TestCase):
         acc_edge = usage._parse_user_status_account(edge_b, now=fixed_now)
         self.assertEqual(len(acc_edge["quota"]["buckets"]), 2)
         edge_by_label = {b["label"]: b for b in acc_edge["quota"]["buckets"]}
-        self.assertEqual(edge_by_label["Gemini Pro"]["remaining_fraction"], 0.25)
-        self.assertEqual(edge_by_label["Gemini Pro"]["reset_time"], "2026-11-30T12:30:00Z")
-        self.assertIsNone(edge_by_label["GPT"]["reset_time"])
+        self.assertEqual(edge_by_label["Gemini Models"]["remaining_fraction"], 0.25)
+        self.assertEqual(edge_by_label["Gemini Models"]["reset_time"], "2026-11-30T12:30:00Z")
+        self.assertIsNone(edge_by_label["Claude and GPT models"]["reset_time"])
 
         daily_a = json.dumps({
             "userStatus": {
@@ -1795,3 +1797,162 @@ class RemoteSyncTests(unittest.TestCase):
         acc_daily = usage._parse_user_status_account(daily_a, now=fixed_now)
         self.assertEqual(acc_daily["quota"]["buckets"][0]["window"], "daily")
         self.assertIsNone(acc_daily["quota"]["buckets"][0]["reset_time"])
+
+        # RetrieveUserQuotaSummary parsing: handles weekly + 5h (including weekly resetting in <6h) & partial merge
+        summary_bytes = json.dumps({
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "displayName": "Weekly Limit",
+                                "remainingFraction": 0.67,
+                                "resetTime": "2026-11-30T13:00:00Z",
+                            },
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.98,
+                                "resetTime": "2026-11-30T14:33:00Z",
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.64,
+                                "resetTime": "2026-12-04T20:00:00Z",
+                            },
+                            {
+                                "bucketId": "3p-5h",
+                                "window": "5h",
+                                "remainingFraction": 1.0,
+                            },
+                        ],
+                    },
+                ]
+            }
+        }).encode("utf-8")
+        parsed_summary = usage._parse_quota_summary_snapshot(summary_bytes, now=fixed_now)
+        self.assertIsNotNone(parsed_summary)
+        self.assertEqual(parsed_summary["source"], "quota_summary")
+        self.assertEqual(len(parsed_summary["buckets"]), 4)
+        key_map = {(b["label"], b["window"]): b for b in parsed_summary["buckets"]}
+        self.assertEqual(key_map[("Gemini Models", "weekly")]["remaining_fraction"], 0.67)
+        self.assertEqual(key_map[("Gemini Models", "5h")]["remaining_fraction"], 0.98)
+        self.assertEqual(key_map[("Claude and GPT models", "weekly")]["remaining_fraction"], 0.64)
+        self.assertEqual(key_map[("Claude and GPT models", "5h")]["remaining_fraction"], 1.0)
+        self.assertIsNone(key_map[("Claude and GPT models", "5h")]["reset_time"])
+
+        # Partial summary (only 3p) supplements missing Gemini family from GetUserStatus fallback
+        partial_3p = json.dumps({
+            "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.64}],
+            }]
+        }).encode("utf-8")
+        partial_snap = usage._parse_quota_summary_snapshot(partial_3p, now=fixed_now)
+        merged_snap = usage._merge_quota_snapshots(partial_snap, acc_b["quota"])
+        merged_keys = {(b["label"], b["window"]) for b in merged_snap["buckets"]}
+        self.assertEqual(merged_keys, {("Claude and GPT models", "weekly"), ("Gemini Models", "5h")})
+
+        # Multi-daemon dedup prefers quota_summary over model_configs_fallback
+        picked = usage._pick_better_quota(acc_b["quota"], parsed_summary)
+        self.assertEqual(picked["source"], "quota_summary")
+
+        # Regression: normalizeWindow word-boundary matching, 168_hours weekly priority, and resetDate before unknown enum
+        boundary_bytes = json.dumps({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "550e8400-e29b-41d4-a716-446655447d00",
+                            "remainingFraction": 0.90,
+                            "resetTime": "2026-11-30T14:00:00Z",
+                        },
+                        {
+                            "bucketId": "168_hours",
+                            "remainingFraction": 0.65,
+                            "resetTime": "2026-11-30T12:00:00Z",
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "bucketId": "b-unspecified",
+                            "window": "QUOTA_WINDOW_UNSPECIFIED",
+                            "remainingFraction": 0.55,
+                            "resetTime": "2026-12-04T10:00:00Z",
+                        },
+                    ],
+                },
+            ]
+        }).encode("utf-8")
+        parsed_boundary = usage._parse_quota_summary_snapshot(boundary_bytes, now=fixed_now)
+        self.assertIsNotNone(parsed_boundary)
+        by_bid = {b["bucket_id"]: b for b in parsed_boundary["buckets"]}
+        self.assertEqual(by_bid["550e8400-e29b-41d4-a716-446655447d00"]["window"], "5h")
+        self.assertEqual(by_bid["168_hours"]["window"], "weekly")
+        self.assertEqual(by_bid["b-unspecified"]["window"], "weekly")
+
+    def test_extract_account_metadata_tier_and_ultra_multiplier_hints(self):
+        # 1. preferredName takes priority and appends 20x detected from tier id/description
+        p_20x = json.dumps({
+            "userStatus": {
+                "name": "Ultra20",
+                "email": "u20@example.com",
+                "userTier": {
+                    "id": "g1-ultra-20x-tier",
+                    "name": "Google AI Ultra",
+                    "preferredName": "Google AI Ultra",
+                    "description": "Up to 20x higher usage limits",
+                },
+            }
+        }).encode("utf-8")
+        acc_20x = usage._parse_user_status_account(p_20x)
+        self.assertEqual(acc_20x["tier_id"], "g1-ultra-20x-tier")
+        self.assertEqual(acc_20x["tier_name"], "Google AI Ultra 20x")
+
+        # 2. 5x detected from planInfo description appends 5x cleanly
+        p_5x = json.dumps({
+            "userStatus": {
+                "name": "Ultra5",
+                "email": "u5@example.com",
+                "userTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+                "planStatus": {"planInfo": {"displayName": "Ultra", "description": "5x rate limit tier"}},
+            }
+        }).encode("utf-8")
+        acc_5x = usage._parse_user_status_account(p_5x)
+        self.assertEqual(acc_5x["tier_name"], "Google AI Ultra 5x")
+
+        # 3. Does NOT false-match 15x/120x or append multiplier to Pro plans
+        p_pro = json.dumps({
+            "userStatus": {
+                "name": "ProUser",
+                "email": "pro@example.com",
+                "userTier": {"id": "g1-pro-tier", "name": "Google AI Pro", "description": "15x or 120x note 5x"},
+            }
+        }).encode("utf-8")
+        acc_pro = usage._parse_user_status_account(p_pro)
+        self.assertEqual(acc_pro["tier_name"], "Google AI Pro")
+
+        # 4. Fallback tier name when only tier_id is populated
+        p_id_only = json.dumps({
+            "userStatus": {
+                "name": "IdOnly",
+                "email": "idonly@example.com",
+                "userTier": {"id": "g1-pro-tier"},
+            }
+        }).encode("utf-8")
+        acc_id_only = usage._parse_user_status_account(p_id_only)
+        self.assertEqual(acc_id_only["tier_id"], "g1-pro-tier")
+        self.assertEqual(acc_id_only["tier_name"], "Google AI Pro")
+

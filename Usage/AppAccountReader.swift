@@ -85,21 +85,34 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
         let planStatus = try? container.decodeIfPresent(RawPlanStatus.self, forKey: .planStatus)
         let topTier = Self.cleanString(try? container.decodeIfPresent(String.self, forKey: .tier))
 
-        self.tierID = Self.cleanString(userTier?.id) ?? topTier
-        self.tierName = Self.cleanString(userTier?.name)
-            ?? Self.cleanString(planStatus?.planInfo?.planName)
-            ?? topTier
+        let resolvedTier = Self.resolveTierMetadata(
+            userTier: userTier,
+            planInfo: planStatus?.planInfo,
+            topTier: topTier
+        )
+        self.tierID = resolvedTier.tierID
+        self.tierName = resolvedTier.tierName
 
-        let parsedBuckets = Self.parseQuotaBuckets(from: container, now: now)
-        if !parsedBuckets.isEmpty {
+        let parsedQuota = Self.parseQuotaBuckets(from: container, now: now)
+        if !parsedQuota.buckets.isEmpty {
             self.quota = AppAccountQuotaSnapshot(
                 observedAt: RemoteSyncDateFormatting.iso8601Shanghai(now),
-                source: "live",
-                buckets: parsedBuckets
+                source: parsedQuota.source,
+                buckets: parsedQuota.buckets
             )
         } else {
             self.quota = nil
         }
+    }
+
+    func withQuota(_ nextQuota: AppAccountQuotaSnapshot?) -> AppAccountIdentity {
+        AppAccountIdentity(
+            name: name,
+            email: email,
+            tierID: tierID,
+            tierName: tierName,
+            quota: nextQuota
+        )
     }
 
     func mergedMetadata(with other: AppAccountIdentity) -> AppAccountIdentity {
@@ -108,8 +121,79 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
             email: email,
             tierID: tierID ?? other.tierID,
             tierName: tierName ?? other.tierName,
-            quota: quota ?? other.quota
+            quota: Self.preferredQuota(quota, other.quota)
         )
+    }
+
+    static func preferredQuota(
+        _ lhs: AppAccountQuotaSnapshot?,
+        _ rhs: AppAccountQuotaSnapshot?
+    ) -> AppAccountQuotaSnapshot? {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return nil
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case let (a?, b?):
+            let lhsRank = quotaSnapshotRank(a)
+            let rhsRank = quotaSnapshotRank(b)
+            if rhsRank > lhsRank {
+                return b
+            }
+            return a
+        }
+    }
+
+    private static func quotaSnapshotRank(_ snapshot: AppAccountQuotaSnapshot) -> (Int, Int, Int) {
+        let isSummary = snapshot.source == "quota_summary" ? 1 : 0
+        let hasWeekly = snapshot.buckets.contains(where: { $0.window == "weekly" }) ? 1 : 0
+        return (isSummary, hasWeekly, snapshot.buckets.count)
+    }
+
+    static func mergeQuotaSnapshots(
+        summary: AppAccountQuotaSnapshot?,
+        fallback: AppAccountQuotaSnapshot?
+    ) -> AppAccountQuotaSnapshot? {
+        guard let summary, !summary.buckets.isEmpty else {
+            return fallback
+        }
+        guard let fallback, !fallback.buckets.isEmpty else {
+            return summary
+        }
+        // Keep authoritative summary buckets and only supplement missing model families from fallback
+        // (e.g., older language servers that only return 3p buckets from RetrieveUserQuotaSummary).
+        let coveredFamilies = Set(summary.buckets.compactMap { quotaFamilyKey($0.label, bucketID: $0.bucketID) })
+        var combined = summary.buckets
+        for bucket in fallback.buckets {
+            guard combined.count < 64 else { break }
+            if let family = quotaFamilyKey(bucket.label, bucketID: bucket.bucketID),
+               coveredFamilies.contains(family) {
+                continue
+            }
+            if !combined.contains(where: { $0.label == bucket.label && $0.window == bucket.window }) {
+                combined.append(bucket)
+            }
+        }
+        return AppAccountQuotaSnapshot(
+            observedAt: summary.observedAt,
+            source: summary.source,
+            buckets: combined
+        )
+    }
+
+    private static func quotaFamilyKey(_ label: String, bucketID: String) -> String? {
+        let combined = "\(label) \(bucketID)".lowercased()
+        if combined.contains("gemini") || combined.contains("argon") || combined.contains("carbon")
+            || combined.contains("neon") || combined.contains("hydrogen") || combined.contains("orchestrator") {
+            return "gemini"
+        }
+        if combined.contains("claude") || combined.contains("gpt") || combined.contains("3p")
+            || combined.contains("codex") || combined.contains("openai") {
+            return "3p"
+        }
+        return nil
     }
 
     private static func cleanString(_ value: String?, maxLength: Int = 128) -> String? {
@@ -122,6 +206,74 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
         return trimmed
     }
 
+    private static func extractUltraMultiplier(from hints: [String]) -> String? {
+        let joined = hints.joined(separator: " ").lowercased()
+        guard !joined.isEmpty else { return nil }
+        // Match standalone multiplier tokens such as "20x", "ultra-20x", "ultra_5x", or "(5x)".
+        if joined.range(of: #"(?<![0-9a-z])20x(?![0-9a-z])"#, options: .regularExpression) != nil {
+            return "20x"
+        }
+        if joined.range(of: #"(?<![0-9a-z])5x(?![0-9a-z])"#, options: .regularExpression) != nil {
+            return "5x"
+        }
+        return nil
+    }
+
+    private static func fallbackTierName(fromID tierID: String?) -> String? {
+        guard let lowered = tierID?.lowercased() else { return nil }
+        if lowered.contains("ultra") { return "Google AI Ultra" }
+        if lowered.contains("pro") { return "Google AI Pro" }
+        if lowered.contains("free") || lowered.contains("starter") { return "Free" }
+        return nil
+    }
+
+    private static func resolveTierMetadata(
+        userTier: RawUserTier?,
+        planInfo: RawPlanInfo?,
+        topTier: String?
+    ) -> (tierID: String?, tierName: String?) {
+        let tierID = cleanString(userTier?.id)
+            ?? cleanString(planInfo?.tier)
+            ?? topTier
+
+        let baseName = cleanString(userTier?.preferredName)
+            ?? cleanString(userTier?.name)
+            ?? cleanString(planInfo?.displayName)
+            ?? cleanString(planInfo?.planName)
+            ?? fallbackTierName(fromID: tierID)
+            ?? topTier
+
+        let hintCandidates = [
+            cleanString(userTier?.id, maxLength: 256),
+            cleanString(userTier?.preferredName, maxLength: 256),
+            cleanString(userTier?.name, maxLength: 256),
+            cleanString(userTier?.description, maxLength: 256),
+            cleanString(planInfo?.tier, maxLength: 256),
+            cleanString(planInfo?.displayName, maxLength: 256),
+            cleanString(planInfo?.planName, maxLength: 256),
+            cleanString(planInfo?.description, maxLength: 256),
+            topTier,
+        ].compactMap { $0 }
+
+        var resolvedName = baseName
+        if let multiplier = extractUltraMultiplier(from: hintCandidates) {
+            let lowerBase = (resolvedName ?? "").lowercased()
+            let lowerAll = hintCandidates.joined(separator: " ").lowercased()
+            let isUltraContext = lowerBase.contains("ultra") || lowerAll.contains("ultra")
+            if isUltraContext {
+                if let current = resolvedName {
+                    if extractUltraMultiplier(from: [current]) == nil {
+                        resolvedName = cleanString("\(current) \(multiplier)")
+                    }
+                } else {
+                    resolvedName = "Google AI Ultra \(multiplier)"
+                }
+            }
+        }
+
+        return (tierID, resolvedName)
+    }
+
     private static func cleanResetTime(_ value: String?) -> (raw: String, date: Date)? {
         guard let cleaned = cleanString(value, maxLength: 64),
               let parsed = RemoteSyncDateFormatting.parseISO8601(cleaned) else {
@@ -130,44 +282,207 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
         return (cleaned, parsed)
     }
 
-    private static func normalizeWindow(_ raw: String?, resetDate: Date?, now: Date) -> String {
-        if let cleaned = cleanString(raw, maxLength: 64)?.lowercased() {
-            if cleaned.contains("24h") || cleaned.contains("24_hour") || cleaned.contains("day") || cleaned.contains("daily") {
+    private static func normalizeWindow(
+        hints: [String?],
+        resetDate: Date?,
+        now: Date
+    ) -> String {
+        for hint in hints {
+            guard let cleaned = cleanString(hint, maxLength: 64)?.lowercased() else { continue }
+            if cleaned.contains("week")
+                || cleaned.range(
+                    of: #"(?<![a-z0-9])(?:7d|7[_ ]?days?|168h|168[_ ]?hours?|10080m?)(?![a-z0-9])"#,
+                    options: .regularExpression
+                ) != nil {
+                return "weekly"
+            }
+            if cleaned.contains("daily")
+                || cleaned.range(
+                    of: #"(?<![a-z0-9])(?:24h|24[_ ]?hours?|1440m?|1[_ ]?day|day)(?![a-z0-9])"#,
+                    options: .regularExpression
+                ) != nil {
                 return "daily"
             }
-            if cleaned.contains("week") || cleaned.contains("7d") {
-                return "weekly"
-            }
-            if cleaned.contains("5h") || cleaned.contains("5_hour") || cleaned.contains("hour") {
+            if cleaned.contains("session") || cleaned.contains("hourly")
+                || cleaned.range(
+                    of: #"(?<![a-z0-9])(?:5h|5[_ ]?hours?|five[_ ]?hours?|300m|hours?)(?![a-z0-9])"#,
+                    options: .regularExpression
+                ) != nil {
                 return "5h"
             }
-            return String(cleaned.prefix(32))
         }
         if let resetDate {
-            let delta = resetDate.timeIntervalSince(now)
-            if delta >= -60 && delta <= 6 * 3600 {
-                return "5h"
-            }
-            if delta > 6 * 3600 {
+            let remaining = resetDate.timeIntervalSince(now)
+            if remaining > 36 * 3600 {
                 return "weekly"
             }
+            if remaining > 6 * 3600 {
+                return "daily"
+            }
+            if remaining > 0 {
+                return "5h"
+            }
+        }
+        if let firstHint = hints.first, let firstRaw = cleanString(firstHint, maxLength: 64)?.lowercased() {
+            return String(firstRaw.prefix(32))
         }
         return "model"
     }
 
     private static func modelQuotaGroupLabel(label: String?, modelID: String?) -> String {
         let combined = "\(label ?? "") \(modelID ?? "")".lowercased()
-        if combined.contains("gemini") {
-            if combined.contains("flash") { return "Gemini Flash" }
-            return "Gemini Pro"
+        if combined.contains("gemini")
+            || combined.contains("argon")
+            || combined.contains("carbon")
+            || combined.contains("neon")
+            || combined.contains("hydrogen")
+            || combined.contains("orchestrator") {
+            return "Gemini Models"
         }
-        if combined.contains("claude") {
-            return "Claude"
-        }
-        if combined.contains("gpt") || combined.contains("codex") || combined.contains("openai") {
-            return "GPT"
+        if combined.contains("claude")
+            || combined.contains("gpt")
+            || combined.contains("codex")
+            || combined.contains("openai") {
+            return "Claude and GPT models"
         }
         return cleanString(label, maxLength: 128) ?? cleanString(modelID, maxLength: 128) ?? "Models"
+    }
+
+    private static func extractString(_ dict: [String: Any], keys: [String], maxLength: Int = 128) -> String? {
+        for key in keys {
+            if let value = dict[key] as? String, let cleaned = cleanString(value, maxLength: maxLength) {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    private static func extractDouble(_ dict: [String: Any], keys: [String]) -> Double? {
+        for key in keys {
+            guard let raw = dict[key] else { continue }
+            if let num = raw as? NSNumber {
+                // Reject booleans bridged as NSNumber.
+                if CFGetTypeID(num) == CFBooleanGetTypeID() { continue }
+                let d = num.doubleValue
+                if d.isFinite { return d }
+            }
+        }
+        return nil
+    }
+
+    /// Parses `/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary` responses.
+    /// Supports both camelCase and snake_case keys and common envelope wrappers (`groups`, `response.groups`,
+    /// `quotaSummary.groups`, `userQuotaSummary.groups`, `quotaGroups`, `modelQuotaGroups`, `quotaInfo`).
+    static func parseQuotaSummarySnapshot(from data: Data, now: Date = .now) -> AppAccountQuotaSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        let groupKeys = ["groups", "quotaGroups", "quota_groups", "modelQuotaGroups", "model_quota_groups", "quotaInfo", "quota_info"]
+        let envelopeKeys = ["response", "quotaSummary", "quota_summary", "userQuotaSummary", "user_quota_summary", "summary", "userStatus", "user_status"]
+
+        var rawGroups: [[String: Any]]?
+        for key in groupKeys {
+            if let list = root[key] as? [[String: Any]], !list.isEmpty {
+                rawGroups = list
+                break
+            }
+        }
+        if rawGroups == nil {
+            for envKey in envelopeKeys {
+                if let nested = root[envKey] as? [String: Any] {
+                    for key in groupKeys {
+                        if let list = nested[key] as? [[String: Any]], !list.isEmpty {
+                            rawGroups = list
+                            break
+                        }
+                    }
+                    if rawGroups != nil { break }
+                }
+            }
+        }
+
+        guard let groups = rawGroups, !groups.isEmpty else {
+            return nil
+        }
+
+        var merged: [(bucket: AppAccountQuotaBucket, resetDate: Date?)] = []
+        var indexByKey: [String: Int] = [:]
+
+        for group in groups {
+            let groupLabel = extractString(
+                group,
+                keys: ["displayName", "display_name", "name", "title", "label", "groupName", "group_name", "id", "groupId", "group_id"],
+                maxLength: 128
+            ) ?? "Models"
+
+            let bucketListKeys = ["buckets", "windows", "limits", "quotas", "quotaBuckets", "quota_buckets"]
+            var rawBuckets: [[String: Any]] = []
+            for key in bucketListKeys {
+                if let list = group[key] as? [[String: Any]] {
+                    rawBuckets = list
+                    break
+                }
+            }
+            if rawBuckets.isEmpty,
+               (extractDouble(group, keys: ["remainingFraction", "remaining_fraction"]) != nil
+                || extractString(group, keys: ["resetTime", "reset_time"]) != nil) {
+                rawBuckets = [group]
+            }
+
+            for bucket in rawBuckets {
+                let rawReset = extractString(bucket, keys: ["resetTime", "reset_time"], maxLength: 64)
+                let parsedReset = cleanResetTime(rawReset)
+                let fraction: Double
+                if let rawFrac = extractDouble(bucket, keys: ["remainingFraction", "remaining_fraction"]) {
+                    fraction = min(max(rawFrac, 0.0), 1.0)
+                } else if parsedReset != nil {
+                    // Proto3 omits default 0.0 float values when a valid resetTime marks an exhausted window.
+                    fraction = 0.0
+                } else {
+                    continue
+                }
+                let rawWindow = extractString(
+                    bucket,
+                    keys: ["window", "windowType", "window_type", "windowDuration", "window_duration", "period", "cadence"],
+                    maxLength: 64
+                )
+                let rawBucketID = extractString(bucket, keys: ["bucketId", "bucket_id", "id"], maxLength: 128)
+                let rawBucketName = extractString(bucket, keys: ["displayName", "display_name", "name", "label"], maxLength: 128)
+                let window = normalizeWindow(
+                    hints: [rawWindow, rawBucketID, rawBucketName],
+                    resetDate: parsedReset?.date,
+                    now: now
+                )
+                let rounded = (fraction * 10_000).rounded() / 10_000
+                let fallbackID = "\(groupLabel.lowercased().replacingOccurrences(of: " ", with: "-"))-\(window)"
+                let bucketID = rawBucketID ?? String(fallbackID.prefix(128))
+                let dedupKey = "\(groupLabel)|\(window)"
+                mergeBucket(
+                    (
+                        AppAccountQuotaBucket(
+                            bucketID: bucketID,
+                            label: groupLabel,
+                            window: window,
+                            remainingFraction: rounded,
+                            resetTime: parsedReset?.raw
+                        ),
+                        parsedReset?.date
+                    ),
+                    key: dedupKey,
+                    into: &merged,
+                    indexByKey: &indexByKey
+                )
+            }
+        }
+
+        let buckets = merged.map(\.bucket)
+        guard !buckets.isEmpty else { return nil }
+        return AppAccountQuotaSnapshot(
+            observedAt: RemoteSyncDateFormatting.iso8601Shanghai(now),
+            source: "quota_summary",
+            buckets: buckets
+        )
     }
 
     private static func mergeBucket(
@@ -211,7 +526,7 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
     private static func parseQuotaBuckets(
         from container: KeyedDecodingContainer<CodingKeys>,
         now: Date
-    ) -> [AppAccountQuotaBucket] {
+    ) -> (buckets: [AppAccountQuotaBucket], source: String) {
         var merged: [(bucket: AppAccountQuotaBucket, resetDate: Date?)] = []
         var indexByKey: [String: Int] = [:]
 
@@ -230,7 +545,11 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
                     } else {
                         continue
                     }
-                    let window = normalizeWindow(bucket.window, resetDate: parsedReset?.date, now: now)
+                    let window = normalizeWindow(
+                        hints: [bucket.window, bucket.bucketId, bucket.displayName],
+                        resetDate: parsedReset?.date,
+                        now: now
+                    )
                     let rounded = (fraction * 10_000).rounded() / 10_000
                     let fallbackID = "\(groupLabel.lowercased().replacingOccurrences(of: " ", with: "-"))-\(window)"
                     let bucketID = cleanString(bucket.bucketId, maxLength: 128)
@@ -256,7 +575,7 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
         }
 
         if !merged.isEmpty {
-            return merged.map(\.bucket)
+            return (merged.map(\.bucket), "quota_summary")
         }
 
         // Shape B: userStatus.cascadeModelConfigData.clientModelConfigs[].quotaInfo.{ remainingFraction, resetTime }
@@ -273,7 +592,7 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
                     continue
                 }
                 let groupLabel = modelQuotaGroupLabel(label: config.label, modelID: config.modelOrAlias?.model)
-                let window = normalizeWindow(nil, resetDate: parsedReset?.date, now: now)
+                let window = normalizeWindow(hints: [], resetDate: parsedReset?.date, now: now)
                 let rounded = (fraction * 10_000).rounded() / 10_000
                 let slug = groupLabel.lowercased().replacingOccurrences(of: " ", with: "-")
                 let bucketID = String("\(slug)-\(window)".prefix(128))
@@ -296,16 +615,21 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
             }
         }
 
-        return merged.map(\.bucket)
+        return (merged.map(\.bucket), "model_configs_fallback")
     }
 
     private struct RawUserTier: Decodable {
         let id: String?
         let name: String?
+        let preferredName: String?
+        let description: String?
     }
 
     private struct RawPlanInfo: Decodable {
         let planName: String?
+        let displayName: String?
+        let tier: String?
+        let description: String?
     }
 
     private struct RawPlanStatus: Decodable {
@@ -314,6 +638,7 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
 
     private struct RawQuotaBucketItem: Decodable {
         let bucketId: String?
+        let displayName: String?
         let window: String?
         let remainingFraction: Double?
         let resetTime: String?
@@ -349,20 +674,29 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
 }
 
 actor AppAccountReader {
+    private static let userStatusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+    private static let quotaSummaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+    private static let quotaSummaryBody = Data(
+        #"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8
+    )
+
     private struct Endpoint: Decodable, Sendable {
         let pid: Int32
         let httpPort: Int
         let csrfToken: String
 
-        var request: URLRequest? {
-            guard pid > 1, kill(pid, 0) == 0, (1...65535).contains(httpPort),
-                  !csrfToken.isEmpty, csrfToken.utf8.allSatisfy({ (0x20...0x7E).contains($0) }),
-                  let url = URL(string: "http://127.0.0.1:\(httpPort)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+        var isValid: Bool {
+            pid > 1 && kill(pid, 0) == 0 && (1...65535).contains(httpPort)
+                && !csrfToken.isEmpty && csrfToken.utf8.allSatisfy({ (0x20...0x7E).contains($0) })
+        }
+
+        func makeRequest(path: String, body: Data = Data("{}".utf8)) -> URLRequest? {
+            guard isValid, let url = URL(string: "http://127.0.0.1:\(httpPort)\(path)") else {
                 return nil
             }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.httpBody = Data("{}".utf8)
+            request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
             request.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
@@ -420,13 +754,13 @@ actor AppAccountReader {
             return []
         }
         let paths = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let requests = paths.filter {
+        let endpoints = paths.filter {
             $0.lastPathComponent.wholeMatch(of: /(?:hub|ls)_[a-f0-9-]+\.json/) != nil
-        }.compactMap { readEndpoint(at: $0)?.request }
+        }.compactMap { readEndpoint(at: $0) }.filter(\.isValid)
 
         return await withTaskGroup(of: AppAccountIdentity?.self) { group in
-            for request in requests {
-                group.addTask { [session] in await Self.readAccount(request, session: session) }
+            for endpoint in endpoints {
+                group.addTask { [session] in await Self.readAccount(endpoint, session: session) }
             }
             var accounts: [AppAccountIdentity] = []
             for await account in group {
@@ -461,7 +795,7 @@ actor AppAccountReader {
         return try? JSONDecoder().decode(Endpoint.self, from: data)
     }
 
-    private static func readAccount(_ request: URLRequest, session: URLSession) async -> AppAccountIdentity? {
+    private static func fetchJSON(_ request: URLRequest, session: URLSession) async -> Data? {
         do {
             let (bytes, response) = try await session.bytes(for: request)
             let limit = 1_048_576
@@ -476,9 +810,35 @@ actor AppAccountReader {
                 guard data.count < limit else { return nil }
                 data.append(byte)
             }
-            return try JSONDecoder().decode(StatusResponse.self, from: data).userStatus
+            return data
         } catch {
             return nil
         }
+    }
+
+    private static func readAccount(_ endpoint: Endpoint, session: URLSession) async -> AppAccountIdentity? {
+        guard let statusReq = endpoint.makeRequest(path: userStatusPath),
+              let statusData = await fetchJSON(statusReq, session: session),
+              let account = try? JSONDecoder().decode(StatusResponse.self, from: statusData).userStatus else {
+            return nil
+        }
+
+        // Prefer RetrieveUserQuotaSummary for canonical Gemini & Claude/GPT weekly + 5h buckets;
+        // fall back to GetUserStatus model-config buckets when unsupported.
+        var summarySnapshot: AppAccountQuotaSnapshot?
+        if let summaryReq = endpoint.makeRequest(path: quotaSummaryPath, body: quotaSummaryBody),
+           let summaryData = await fetchJSON(summaryReq, session: session) {
+            summarySnapshot = AppAccountIdentity.parseQuotaSummarySnapshot(from: summaryData)
+        }
+        if summarySnapshot == nil,
+           let emptySummaryReq = endpoint.makeRequest(path: quotaSummaryPath, body: Data("{}".utf8)),
+           let summaryData = await fetchJSON(emptySummaryReq, session: session) {
+            summarySnapshot = AppAccountIdentity.parseQuotaSummarySnapshot(from: summaryData)
+        }
+
+        if let mergedQuota = AppAccountIdentity.mergeQuotaSnapshots(summary: summarySnapshot, fallback: account.quota) {
+            return account.withQuota(mergedQuota)
+        }
+        return account
     }
 }

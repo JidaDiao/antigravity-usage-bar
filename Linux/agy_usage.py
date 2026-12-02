@@ -76,6 +76,8 @@ TOKEN_TIERS = (
 TIMESTAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|[+-][0-9]{2}:?[0-9]{2})")
 DAEMON_FILE = re.compile(r"(?:hub|ls)_[a-f0-9-]+\.json")
 ACCOUNT_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+QUOTA_SUMMARY_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+QUOTA_SUMMARY_BODY = b'{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}'
 ACCOUNT_LIMIT = 1024 * 1024
 INTERVAL = 5
 MAX_SNAPSHOT_AGE = 3 * INTERVAL
@@ -963,35 +965,246 @@ def _clean_reset_time(value):
     return cleaned, parsed
 
 
-def _normalize_quota_window(raw_window, reset_dt, now):
-    cleaned = _clean_optional_text(raw_window, max_length=64)
-    if cleaned:
+_WEEKLY_WINDOW_RE = re.compile(
+    r"(?<![a-z0-9])(?:7d|7[_ ]?days?|168h|168[_ ]?hours?|10080m?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_DAILY_WINDOW_RE = re.compile(
+    r"(?<![a-z0-9])(?:24h|24[_ ]?hours?|1440m?|1[_ ]?day|day)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_FIVE_HOUR_WINDOW_RE = re.compile(
+    r"(?<![a-z0-9])(?:5h|5[_ ]?hours?|five[_ ]?hours?|300m|hours?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_quota_window(raw_window, reset_dt, now, extra_hints=()):
+    hints = [raw_window, *extra_hints]
+    for hint in hints:
+        cleaned = _clean_optional_text(hint, max_length=64)
+        if not cleaned:
+            continue
         low = cleaned.lower()
-        if "24h" in low or "24_hour" in low or "day" in low or "daily" in low:
+        if "week" in low or _WEEKLY_WINDOW_RE.search(low):
+            return "weekly"
+        if "daily" in low or _DAILY_WINDOW_RE.search(low):
             return "daily"
-        if "week" in low or "7d" in low:
-            return "weekly"
-        if "5h" in low or "5_hour" in low or "hour" in low:
+        if "session" in low or "hourly" in low or _FIVE_HOUR_WINDOW_RE.search(low):
             return "5h"
-        return low[:32]
     if reset_dt is not None:
-        delta = (reset_dt - now).total_seconds()
-        if -60 <= delta <= 6 * 3600:
-            return "5h"
-        if delta > 6 * 3600:
+        remaining = (reset_dt - now).total_seconds()
+        if remaining > 36 * 3600:
             return "weekly"
+        if remaining > 6 * 3600:
+            return "daily"
+        if remaining > 0:
+            return "5h"
+    first_raw = _clean_optional_text(raw_window, max_length=64)
+    if first_raw:
+        return first_raw.lower()[:32]
     return "model"
 
 
 def _model_quota_group_label(label, model_id):
     combined = f"{label or ''} {model_id or ''}".lower()
-    if "gemini" in combined:
-        return "Gemini Flash" if "flash" in combined else "Gemini Pro"
-    if "claude" in combined:
-        return "Claude"
-    if "gpt" in combined or "codex" in combined or "openai" in combined:
-        return "GPT"
+    if any(tok in combined for tok in ("gemini", "argon", "carbon", "neon", "hydrogen", "orchestrator")):
+        return "Gemini Models"
+    if any(tok in combined for tok in ("claude", "gpt", "codex", "openai")):
+        return "Claude and GPT models"
     return _clean_optional_text(label, max_length=128) or _clean_optional_text(model_id, max_length=128) or "Models"
+
+
+def _quota_family_key(label, bucket_id=""):
+    combined = f"{label or ''} {bucket_id or ''}".lower()
+    if any(tok in combined for tok in ("gemini", "argon", "carbon", "neon", "hydrogen", "orchestrator")):
+        return "gemini"
+    if any(tok in combined for tok in ("claude", "gpt", "3p", "codex", "openai")):
+        return "3p"
+    return None
+
+
+def _quota_snapshot_rank(snapshot):
+    if not isinstance(snapshot, dict):
+        return (-1, -1, -1)
+    buckets = snapshot.get("buckets") if isinstance(snapshot.get("buckets"), list) else []
+    is_summary = 1 if snapshot.get("source") == "quota_summary" else 0
+    has_weekly = 1 if any(isinstance(b, dict) and b.get("window") == "weekly" for b in buckets) else 0
+    return (is_summary, has_weekly, len(buckets))
+
+
+def _pick_better_quota(existing, incoming):
+    if existing is None:
+        return incoming
+    if incoming is None:
+        return existing
+    return incoming if _quota_snapshot_rank(incoming) > _quota_snapshot_rank(existing) else existing
+
+
+def _merge_quota_snapshots(summary_snapshot, fallback_snapshot):
+    if not summary_snapshot or not summary_snapshot.get("buckets"):
+        return fallback_snapshot
+    if not fallback_snapshot or not fallback_snapshot.get("buckets"):
+        return summary_snapshot
+    covered_families = {
+        fam
+        for b in summary_snapshot["buckets"]
+        if (fam := _quota_family_key(b.get("label"), b.get("bucket_id"))) is not None
+    }
+    combined = list(summary_snapshot["buckets"])
+    seen_pairs = {(b.get("label"), b.get("window")) for b in combined}
+    for bucket in fallback_snapshot["buckets"]:
+        if len(combined) >= 64:
+            break
+        fam = _quota_family_key(bucket.get("label"), bucket.get("bucket_id"))
+        if fam is not None and fam in covered_families:
+            continue
+        pair = (bucket.get("label"), bucket.get("window"))
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            combined.append(bucket)
+    return {
+        "observed_at": summary_snapshot["observed_at"],
+        "source": summary_snapshot.get("source", "quota_summary"),
+        "buckets": combined,
+    }
+
+
+def _extract_dict_text(mapping, keys, max_length=128):
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        val = _clean_optional_text(mapping.get(key), max_length=max_length)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_dict_fraction(mapping, keys):
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        raw = mapping.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+            return min(max(float(raw), 0.0), 1.0)
+    return None
+
+
+def _parse_quota_summary_snapshot(payload_bytes, now=None):
+    """Best-effort parser for /exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary."""
+    now = now or datetime.now(dt_timezone.utc)
+    try:
+        root = json.loads(payload_bytes)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(root, dict):
+        return None
+
+    group_keys = ("groups", "quotaGroups", "quota_groups", "modelQuotaGroups", "model_quota_groups", "quotaInfo", "quota_info")
+    envelope_keys = ("response", "quotaSummary", "quota_summary", "userQuotaSummary", "user_quota_summary", "summary", "userStatus", "user_status")
+
+    raw_groups = None
+    for key in group_keys:
+        val = root.get(key)
+        if isinstance(val, list) and val:
+            raw_groups = val
+            break
+    if raw_groups is None:
+        for env_key in envelope_keys:
+            nested = root.get(env_key)
+            if isinstance(nested, dict):
+                for key in group_keys:
+                    val = nested.get(key)
+                    if isinstance(val, list) and val:
+                        raw_groups = val
+                        break
+                if raw_groups is not None:
+                    break
+
+    if not raw_groups:
+        return None
+
+    merged = []
+    index_by_key = {}
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            continue
+        group_label = (
+            _extract_dict_text(
+                group,
+                ("displayName", "display_name", "name", "title", "label", "groupName", "group_name", "id", "groupId", "group_id"),
+                max_length=128,
+            )
+            or "Models"
+        )
+        raw_buckets = None
+        for bkey in ("buckets", "windows", "limits", "quotas", "quotaBuckets", "quota_buckets"):
+            val = group.get(bkey)
+            if isinstance(val, list):
+                raw_buckets = val
+                break
+        if raw_buckets is None:
+            if (
+                _extract_dict_fraction(group, ("remainingFraction", "remaining_fraction")) is not None
+                or _extract_dict_text(group, ("resetTime", "reset_time"), max_length=64) is not None
+            ):
+                raw_buckets = [group]
+            else:
+                continue
+
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict):
+                continue
+            reset_time, reset_dt = _clean_reset_time(_extract_dict_text(bucket, ("resetTime", "reset_time"), max_length=64))
+            fraction = _extract_dict_fraction(bucket, ("remainingFraction", "remaining_fraction"))
+            if fraction is None:
+                if reset_dt is not None:
+                    # Proto3 omits default 0.0 float values when a valid resetTime marks an exhausted window.
+                    fraction = 0.0
+                else:
+                    continue
+            raw_window = _extract_dict_text(
+                bucket,
+                ("window", "windowType", "window_type", "windowDuration", "window_duration", "period", "cadence"),
+                max_length=64,
+            )
+            raw_bucket_id = _extract_dict_text(bucket, ("bucketId", "bucket_id", "id"), max_length=128)
+            raw_bucket_name = _extract_dict_text(bucket, ("displayName", "display_name", "name", "label"), max_length=128)
+            window = _normalize_quota_window(
+                raw_window,
+                reset_dt,
+                now,
+                extra_hints=(raw_bucket_id, raw_bucket_name),
+            )
+            rounded = round(fraction, 4)
+            fallback_id = f"{group_label.lower().replace(' ', '-')}-{window}"[:128]
+            bucket_id = raw_bucket_id or fallback_id
+            _merge_quota_bucket(
+                merged,
+                index_by_key,
+                (group_label, window),
+                {
+                    "bucket_id": bucket_id,
+                    "label": group_label,
+                    "window": window,
+                    "remaining_fraction": rounded,
+                    "reset_time": reset_time,
+                },
+                reset_dt,
+            )
+
+    buckets = [item[0] for item in merged]
+    if not buckets:
+        return None
+    try:
+        shanghai_tz = ZoneInfo(REMOTE_SYNC_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        shanghai_tz = dt_timezone(timedelta(hours=8))
+    return {
+        "observed_at": format_iso_shanghai(now, shanghai_tz),
+        "source": "quota_summary",
+        "buckets": buckets,
+    }
 
 
 def _merge_quota_bucket(merged, index_by_key, key, bucket_dict, reset_dt):
@@ -1022,6 +1235,34 @@ def _merge_quota_bucket(merged, index_by_key, key, bucket_dict, reset_dt):
         merged.append((bucket_dict, reset_dt))
 
 
+_ULTRA_20X_RE = re.compile(r"(?<![0-9a-z])20x(?![0-9a-z])", re.IGNORECASE)
+_ULTRA_5X_RE = re.compile(r"(?<![0-9a-z])5x(?![0-9a-z])", re.IGNORECASE)
+
+
+def _extract_ultra_multiplier(hints):
+    joined = " ".join(hints)
+    if not joined:
+        return None
+    if _ULTRA_20X_RE.search(joined):
+        return "20x"
+    if _ULTRA_5X_RE.search(joined):
+        return "5x"
+    return None
+
+
+def _fallback_tier_name(tier_id):
+    if not tier_id:
+        return None
+    low = tier_id.lower()
+    if "ultra" in low:
+        return "Google AI Ultra"
+    if "pro" in low:
+        return "Google AI Pro"
+    if "free" in low or "starter" in low:
+        return "Free"
+    return None
+
+
 def _extract_account_metadata(status, now=None):
     """Best-effort extraction of tier and local quota snapshot from GetUserStatus.userStatus."""
     if not isinstance(status, dict):
@@ -1034,12 +1275,43 @@ def _extract_account_metadata(status, now=None):
     plan_info = plan_status.get("planInfo") if isinstance(plan_status.get("planInfo"), dict) else {}
     top_tier = _clean_optional_text(status.get("tier"), max_length=128)
 
-    tier_id = _clean_optional_text(user_tier.get("id"), max_length=128) or top_tier
-    tier_name = (
-        _clean_optional_text(user_tier.get("name"), max_length=128)
-        or _clean_optional_text(plan_info.get("planName"), max_length=128)
+    tier_id = (
+        _clean_optional_text(user_tier.get("id"), max_length=128)
+        or _clean_optional_text(plan_info.get("tier"), max_length=128)
         or top_tier
     )
+    base_tier_name = (
+        _clean_optional_text(user_tier.get("preferredName"), max_length=128)
+        or _clean_optional_text(user_tier.get("name"), max_length=128)
+        or _clean_optional_text(plan_info.get("displayName"), max_length=128)
+        or _clean_optional_text(plan_info.get("planName"), max_length=128)
+        or _fallback_tier_name(tier_id)
+        or top_tier
+    )
+    hint_candidates = [
+        val for val in (
+            _clean_optional_text(user_tier.get("id"), max_length=256),
+            _clean_optional_text(user_tier.get("preferredName"), max_length=256),
+            _clean_optional_text(user_tier.get("name"), max_length=256),
+            _clean_optional_text(user_tier.get("description"), max_length=256),
+            _clean_optional_text(plan_info.get("tier"), max_length=256),
+            _clean_optional_text(plan_info.get("displayName"), max_length=256),
+            _clean_optional_text(plan_info.get("planName"), max_length=256),
+            _clean_optional_text(plan_info.get("description"), max_length=256),
+            top_tier,
+        ) if val
+    ]
+    tier_name = base_tier_name
+    multiplier = _extract_ultra_multiplier(hint_candidates)
+    if multiplier:
+        is_ultra_context = "ultra" in (tier_name or "").lower() or "ultra" in " ".join(hint_candidates).lower()
+        if is_ultra_context:
+            if tier_name:
+                if not _extract_ultra_multiplier([tier_name]):
+                    tier_name = _clean_optional_text(f"{tier_name} {multiplier}", max_length=128)
+            else:
+                tier_name = f"Google AI Ultra {multiplier}"
+
     if tier_id:
         meta["tier_id"] = tier_id
     if tier_name:
@@ -1047,6 +1319,7 @@ def _extract_account_metadata(status, now=None):
 
     merged = []
     index_by_key = {}
+    quota_source = "quota_summary"
 
     # Shape A: userStatus.quotaInfo: [{ displayName, buckets: [...] }]
     raw_groups = status.get("quotaInfo")
@@ -1070,10 +1343,17 @@ def _extract_account_metadata(status, now=None):
                     fraction = 0.0
                 else:
                     continue
-                window = _normalize_quota_window(bucket.get("window"), reset_dt, now)
+                raw_bucket_id = _clean_optional_text(bucket.get("bucketId"), max_length=128)
+                raw_bucket_name = _clean_optional_text(bucket.get("displayName"), max_length=128)
+                window = _normalize_quota_window(
+                    bucket.get("window"),
+                    reset_dt,
+                    now,
+                    extra_hints=(raw_bucket_id, raw_bucket_name),
+                )
                 rounded = round(fraction, 4)
                 fallback_id = f"{group_label.lower().replace(' ', '-')}-{window}"[:128]
-                bucket_id = _clean_optional_text(bucket.get("bucketId"), max_length=128) or fallback_id
+                bucket_id = raw_bucket_id or fallback_id
                 dedup_key = (bucket_id, window)
                 _merge_quota_bucket(
                     merged,
@@ -1091,6 +1371,7 @@ def _extract_account_metadata(status, now=None):
 
     # Shape B: userStatus.cascadeModelConfigData.clientModelConfigs[].quotaInfo
     if not merged:
+        quota_source = "model_configs_fallback"
         cascade = status.get("cascadeModelConfigData")
         configs = cascade.get("clientModelConfigs") if isinstance(cascade, dict) else None
         if isinstance(configs, list):
@@ -1136,7 +1417,7 @@ def _extract_account_metadata(status, now=None):
             shanghai_tz = dt_timezone(timedelta(hours=8))
         meta["quota"] = {
             "observed_at": format_iso_shanghai(now, shanghai_tz),
-            "source": "live",
+            "source": quota_source,
             "buckets": buckets,
         }
     return meta
@@ -1157,6 +1438,24 @@ def _parse_user_status_account(payload_bytes, now=None):
     return None
 
 
+def _post_daemon_json(port, csrf, rpc_path, body=b"{}"):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("POST", rpc_path, body=body, headers={
+            "Content-Type": "application/json", "Connect-Protocol-Version": "1",
+            "x-codeium-csrf-token": csrf,
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        payload = response.read(ACCOUNT_LIMIT + 1)
+        if len(payload) > ACCOUNT_LIMIT:
+            return None
+        return payload
+    finally:
+        conn.close()
+
+
 def _query_account_endpoint(path):
     try:
         endpoint = daemon_endpoint(path)
@@ -1164,21 +1463,30 @@ def _query_account_endpoint(path):
             return None
         port, csrf = endpoint
         # Direct loopback connection. The daemon's request token stays inside this process.
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-        try:
-            conn.request("POST", ACCOUNT_PATH, body=b"{}", headers={
-                "Content-Type": "application/json", "Connect-Protocol-Version": "1",
-                "x-codeium-csrf-token": csrf,
-            })
-            response = conn.getresponse()
-            if response.status != 200:
-                return None
-            payload = response.read(ACCOUNT_LIMIT + 1)
-            if len(payload) > ACCOUNT_LIMIT:
-                return None
-            return _parse_user_status_account(payload)
-        finally:
-            conn.close()
+        payload = _post_daemon_json(port, csrf, ACCOUNT_PATH, body=b"{}")
+        if payload is None:
+            return None
+        account = _parse_user_status_account(payload)
+        if account is None:
+            return None
+
+        # Prefer RetrieveUserQuotaSummary for canonical Gemini & Claude/GPT weekly + 5h buckets;
+        # fall back to GetUserStatus model-config buckets when unsupported.
+        summary_snapshot = None
+        for summary_body in (QUOTA_SUMMARY_BODY, b"{}"):
+            try:
+                summary_payload = _post_daemon_json(port, csrf, QUOTA_SUMMARY_PATH, body=summary_body)
+            except (OSError, http.client.HTTPException):
+                summary_payload = None
+            if summary_payload is not None:
+                summary_snapshot = _parse_quota_summary_snapshot(summary_payload)
+                if summary_snapshot is not None:
+                    break
+
+        merged_quota = _merge_quota_snapshots(summary_snapshot, account.get("quota"))
+        if merged_quota is not None:
+            account["quota"] = merged_quota
+        return account
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
             http.client.HTTPException):
         # Stale descriptors, logged-out sessions and incompatible versions produce no identity.
@@ -1227,9 +1535,12 @@ def current_accounts(root):
             deduped.append(entry)
         else:
             existing = by_email[key]
-            for opt_key in ("tier_id", "tier_name", "quota"):
+            for opt_key in ("tier_id", "tier_name"):
                 if opt_key not in existing and opt_key in account:
                     existing[opt_key] = account[opt_key]
+            picked_quota = _pick_better_quota(existing.get("quota"), account.get("quota"))
+            if picked_quota is not None:
+                existing["quota"] = picked_quota
     return deduped
 
 
@@ -1464,9 +1775,12 @@ def _normalize_cached_accounts(raw, keep_quota=False):
             accounts.append(item)
         else:
             existing = by_email[key]
-            for opt_key in ("tier_id", "tier_name", "quota"):
+            for opt_key in ("tier_id", "tier_name"):
                 if opt_key not in existing and opt_key in item:
                     existing[opt_key] = item[opt_key]
+            picked_quota = _pick_better_quota(existing.get("quota"), item.get("quota"))
+            if picked_quota is not None:
+                existing["quota"] = picked_quota
     return accounts
 
 

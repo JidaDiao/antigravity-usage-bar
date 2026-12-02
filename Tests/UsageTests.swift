@@ -519,9 +519,12 @@ final class UsageTests: XCTestCase {
         """#
         let parsedB = try decoder.decode(AppAccountIdentity.self, from: Data(shapeB.utf8))
         XCTAssertEqual(parsedB.tierName, "Ultra")
+        XCTAssertEqual(parsedB.quota?.source, "model_configs_fallback")
         XCTAssertEqual(parsedB.quota?.buckets.count, 2)
-        let claudeBucket = parsedB.quota?.buckets.first(where: { $0.label == "Claude" })
+        let claudeBucket = parsedB.quota?.buckets.first(where: { $0.label == "Claude and GPT models" })
         XCTAssertEqual(claudeBucket?.remainingFraction, 0.0)
+        let geminiBucket = parsedB.quota?.buckets.first(where: { $0.label == "Gemini Models" })
+        XCTAssertEqual(geminiBucket?.remainingFraction, 0.45)
 
         let malformed = #"{"name":"Safe","email":"safe@example.com","quotaInfo":"invalid","cascadeModelConfigData":123}"#
         let parsedMalformed = try decoder.decode(AppAccountIdentity.self, from: Data(malformed.utf8))
@@ -533,8 +536,8 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(cached.first?.tierName, "Google AI Ultra")
         XCTAssertNil(cached.first?.quota)
 
-        // Regression: Shape B models in the same family with different fractions merge into one unique bucket
-        // (keeping the lower remainingFraction & earlier resetTime); invalid resetTime is stripped; "24_hour" -> "daily".
+        // Regression: Shape B models in the same family (including Orchestrator Argon/Carbon/Neon) merge into
+        // canonical Gemini Models / Claude and GPT models buckets (min fraction + earliest reset).
         let edgeCase = #"""
         {
           "name": "Edge User",
@@ -548,8 +551,8 @@ final class UsageTests: XCTestCase {
                 "quotaInfo": { "remainingFraction": 0.80, "resetTime": "2099-01-05T00:00:00Z" }
               },
               {
-                "label": "Gemini 2.5 Pro",
-                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_2_5_PRO" },
+                "label": "Orchestrator (Neon)",
+                "modelOrAlias": { "model": "ORCHESTRATOR_NEON" },
                 "quotaInfo": { "remainingFraction": 0.25, "resetTime": "2099-01-03T00:00:00Z" }
               },
               {
@@ -568,12 +571,12 @@ final class UsageTests: XCTestCase {
         """#
         let parsedEdge = try decoder.decode(AppAccountIdentity.self, from: Data(edgeCase.utf8))
         XCTAssertEqual(parsedEdge.quota?.buckets.count, 2)
-        let geminiEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "Gemini Pro" })
+        let geminiEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "Gemini Models" })
         XCTAssertEqual(geminiEdge?.remainingFraction, 0.25)
         XCTAssertEqual(geminiEdge?.resetTime, "2099-01-03T00:00:00Z")
-        let gptEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "GPT" })
-        XCTAssertEqual(gptEdge?.remainingFraction, 0.5)
-        XCTAssertNil(gptEdge?.resetTime)
+        let thirdPartyEdge = parsedEdge.quota?.buckets.first(where: { $0.label == "Claude and GPT models" })
+        XCTAssertEqual(thirdPartyEdge?.remainingFraction, 0.5)
+        XCTAssertNil(thirdPartyEdge?.resetTime)
 
         let dailyShape = #"""
         {
@@ -592,6 +595,159 @@ final class UsageTests: XCTestCase {
         let parsedDaily = try decoder.decode(AppAccountIdentity.self, from: Data(dailyShape.utf8))
         XCTAssertEqual(parsedDaily.quota?.buckets.first?.window, "daily")
         XCTAssertNil(parsedDaily.quota?.buckets.first?.resetTime)
+
+        // RetrieveUserQuotaSummary parses weekly + 5h buckets even when weekly resets in <6h (bucketId/displayName hint).
+        let summaryNow = try Date.ISO8601FormatStyle().parse("2026-12-01T00:00:00Z")
+        let summaryJSON = #"""
+        {
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {
+                  "bucketId": "gemini-weekly",
+                  "displayName": "Weekly Limit",
+                  "remainingFraction": 0.67,
+                  "resetTime": "2026-12-01T03:00:00Z"
+                },
+                {
+                  "bucketId": "gemini-5h",
+                  "displayName": "5h Limit",
+                  "window": "5h",
+                  "remainingFraction": 0.98,
+                  "resetTime": "2026-12-01T04:33:00Z"
+                }
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "buckets": [
+                {
+                  "bucketId": "3p-weekly",
+                  "window": "weekly",
+                  "remainingFraction": 0.64,
+                  "resetTime": "2026-12-05T10:00:00Z"
+                },
+                {
+                  "bucketId": "3p-5h",
+                  "window": "5h",
+                  "remainingFraction": 1.0
+                }
+              ]
+            }
+          ]
+        }
+        """#
+        let parsedSummary = try XCTUnwrap(
+            AppAccountIdentity.parseQuotaSummarySnapshot(from: Data(summaryJSON.utf8), now: summaryNow)
+        )
+        XCTAssertEqual(parsedSummary.source, "quota_summary")
+        XCTAssertEqual(parsedSummary.buckets.count, 4)
+        let gemWeekly = parsedSummary.buckets.first(where: { $0.label == "Gemini Models" && $0.window == "weekly" })
+        XCTAssertEqual(gemWeekly?.remainingFraction, 0.67)
+        let thirdParty5h = parsedSummary.buckets.first(where: { $0.label == "Claude and GPT models" && $0.window == "5h" })
+        XCTAssertEqual(thirdParty5h?.remainingFraction, 1.0)
+        XCTAssertNil(thirdParty5h?.resetTime)
+
+        // Preferred quota keeps quota_summary over model_configs_fallback during multi-daemon dedup.
+        let picked = AppAccountIdentity.preferredQuota(parsedB.quota, parsedSummary)
+        XCTAssertEqual(picked?.source, "quota_summary")
+        XCTAssertEqual(picked?.buckets.count, 4)
+
+        // Regression: normalizeWindow word-boundary matching, 168_hours weekly priority, and resetDate before unknown enum.
+        let boundaryJSON = #"""
+        {
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {
+                  "bucketId": "550e8400-e29b-41d4-a716-446655447d00",
+                  "remainingFraction": 0.90,
+                  "resetTime": "2026-12-01T04:00:00Z"
+                },
+                {
+                  "bucketId": "168_hours",
+                  "remainingFraction": 0.65,
+                  "resetTime": "2026-12-01T02:00:00Z"
+                }
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "buckets": [
+                {
+                  "bucketId": "b-unspecified",
+                  "window": "QUOTA_WINDOW_UNSPECIFIED",
+                  "remainingFraction": 0.55,
+                  "resetTime": "2026-12-05T00:00:00Z"
+                }
+              ]
+            }
+          ]
+        }
+        """#
+        let parsedBoundary = try XCTUnwrap(
+            AppAccountIdentity.parseQuotaSummarySnapshot(from: Data(boundaryJSON.utf8), now: summaryNow)
+        )
+        let uuidBucket = parsedBoundary.buckets.first(where: { $0.bucketID == "550e8400-e29b-41d4-a716-446655447d00" })
+        XCTAssertEqual(uuidBucket?.window, "5h")
+        let h168Bucket = parsedBoundary.buckets.first(where: { $0.bucketID == "168_hours" })
+        XCTAssertEqual(h168Bucket?.window, "weekly")
+        let unspecifiedBucket = parsedBoundary.buckets.first(where: { $0.bucketID == "b-unspecified" })
+        XCTAssertEqual(unspecifiedBucket?.window, "weekly")
+    }
+
+    func testAppAccountIdentityExtractsPreferredNameMultipliersAndTierFallback() throws {
+        let decoder = JSONDecoder()
+
+        let ultra20x = #"""
+        {
+          "name": "Ultra20",
+          "email": "u20@example.com",
+          "userTier": {
+            "id": "g1-ultra-20x-tier",
+            "name": "Google AI Ultra",
+            "preferredName": "Google AI Ultra",
+            "description": "Up to 20x higher usage limits"
+          }
+        }
+        """#
+        let parsed20x = try decoder.decode(AppAccountIdentity.self, from: Data(ultra20x.utf8))
+        XCTAssertEqual(parsed20x.tierID, "g1-ultra-20x-tier")
+        XCTAssertEqual(parsed20x.tierName, "Google AI Ultra 20x")
+
+        let ultra5x = #"""
+        {
+          "name": "Ultra5",
+          "email": "u5@example.com",
+          "userTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" },
+          "planStatus": { "planInfo": { "displayName": "Ultra", "description": "5x rate limit tier" } }
+        }
+        """#
+        let parsed5x = try decoder.decode(AppAccountIdentity.self, from: Data(ultra5x.utf8))
+        XCTAssertEqual(parsed5x.tierName, "Google AI Ultra 5x")
+
+        let proWithNumbers = #"""
+        {
+          "name": "ProUser",
+          "email": "pro@example.com",
+          "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro", "description": "15x 120x 5x" }
+        }
+        """#
+        let parsedPro = try decoder.decode(AppAccountIdentity.self, from: Data(proWithNumbers.utf8))
+        XCTAssertEqual(parsedPro.tierName, "Google AI Pro")
+
+        let idOnly = #"""
+        {
+          "name": "IdOnly",
+          "email": "idonly@example.com",
+          "userTier": { "id": "g1-pro-tier" }
+        }
+        """#
+        let parsedIDOnly = try decoder.decode(AppAccountIdentity.self, from: Data(idOnly.utf8))
+        XCTAssertEqual(parsedIDOnly.tierID, "g1-pro-tier")
+        XCTAssertEqual(parsedIDOnly.tierName, "Google AI Pro")
     }
 
     private func writeSummariesDatabase(at url: URL, rows: [(String, String, String, String)]) throws {
