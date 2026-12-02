@@ -114,7 +114,7 @@ export function ViewerIdentityGate({
         <button
           type="button"
           onClick={onToggleTheme}
-          className="h-9 w-9 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--fg)] flex items-center justify-center transition-colors cursor-pointer"
+          className="press icon-btn"
           title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
           aria-label="切换深浅色"
         >
@@ -123,7 +123,7 @@ export function ViewerIdentityGate({
         <button
           type="button"
           onClick={onLogout}
-          className="h-9 px-3 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--muted)] hover:text-[var(--red)] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          className="press icon-btn !w-auto px-3 gap-1.5 text-[12.5px] hover:!text-[var(--red)]"
           title="退出登录"
         >
           <LogOut className="w-3.5 h-3.5" />
@@ -131,15 +131,15 @@ export function ViewerIdentityGate({
         </button>
       </div>
 
-      <div className="w-full max-w-[440px] panel-card p-6 sm:p-7 space-y-5">
+      <div className="w-full max-w-[460px] panel-card p-6 sm:p-7 space-y-5 anim-rise">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+          <div className="h-11 w-11 rounded-[14px] bg-[var(--fg)] text-[var(--bg)] flex items-center justify-center shrink-0">
             <GaugeLogo size={21} />
           </div>
           <div className="min-w-0">
-            <h1 className="text-[16px] font-semibold tracking-tight truncate">{groupName}</h1>
+            <h1 className="text-[18px] font-semibold tracking-[-0.015em] truncate">{groupName}</h1>
             <p className="text-[12px] text-[var(--muted)]">
-              选择已有用户名进入，或直接输入新用户名创建
+              你是哪一位？选自己的名字，或者新建一个
             </p>
           </div>
         </div>
@@ -149,7 +149,7 @@ export function ViewerIdentityGate({
           <div className="space-y-1.5">
             <label
               htmlFor="viewer-username-input"
-              className="text-[12px] font-medium text-[var(--secondary)] flex items-center gap-1.5"
+              className="text-[13px] font-semibold text-[var(--secondary)] flex items-center gap-1.5"
             >
               <Search className="w-3.5 h-3.5 text-[var(--muted)]" />
               你的用户名
@@ -162,12 +162,12 @@ export function ViewerIdentityGate({
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="输入已有用户名，或直接填一个新用户名"
-              className="panel-input w-full h-10 px-3 text-[13.5px]"
+              className="panel-input w-full h-11 px-3.5 text-[14px]"
             />
           </div>
 
           {error && (
-            <div className="text-[12px] text-[var(--red)] bg-[var(--red-soft)] border border-[var(--red)]/25 rounded-lg px-3 py-2">
+            <div className="anim-shake text-[12.5px] text-[var(--red)] bg-[var(--red-soft)] rounded-[10px] px-3 py-2" role="alert">
               {error}
             </div>
           )}
@@ -175,7 +175,7 @@ export function ViewerIdentityGate({
           <button
             type="submit"
             disabled={!trimmed || submitting}
-            className="w-full h-10 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[13.5px] font-medium hover:opacity-92 disabled:opacity-45 transition-opacity cursor-pointer disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5"
+            className="press w-full h-11 rounded-[12px] bg-[var(--fg)] text-[var(--bg)] text-[14px] font-semibold cursor-pointer disabled:cursor-not-allowed disabled:bg-[var(--segment-track)] disabled:text-[var(--muted)] inline-flex items-center justify-center gap-1.5"
           >
             {submitting ? (
               '正在进入…'
@@ -201,16 +201,16 @@ export function ViewerIdentityGate({
         {/* Existing users directory */}
         <div className="pt-3 border-t border-[var(--separator)] space-y-2.5">
           <div className="flex items-center justify-between text-[12px]">
-            <span className="font-medium text-[var(--secondary)]">
+            <span className="font-semibold text-[var(--secondary)] text-[13px]">
               已有用户名{users.length > 0 ? `（${users.length}）` : ''}
             </span>
             <span className="text-[11px] text-[var(--faint)]">点击直接进入</span>
           </div>
 
           {loadingList ? (
-            <div className="py-5 text-center text-[12px] text-[var(--faint)]">正在加载用户名列表…</div>
+            <div className="grid grid-cols-2 gap-2">{[0, 1, 2, 3].map((i) => (<div key={i} className="skeleton h-12 rounded-[12px]" />))}</div>
           ) : filteredUsers.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-4 py-4 text-center text-[12px] text-[var(--muted)]">
+            <div className="rounded-[14px] border border-dashed border-[var(--line)] px-4 py-4 text-center text-[12.5px] text-[var(--muted)]">
               {users.length === 0
                 ? '目前还没有创建任何用户，在上方输入你的用户名即可立即创建。'
                 : `没有匹配「${trimmed}」的已有用户，可直接点击上方按钮创建新用户。`}
@@ -223,15 +223,15 @@ export function ViewerIdentityGate({
                   type="button"
                   disabled={submitting}
                   onClick={() => handleSelectExisting(user)}
-                  className="flex items-center gap-2.5 px-3 py-2 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/60 hover:border-[var(--accent)]/50 hover:bg-[var(--hover)] text-left transition-colors cursor-pointer disabled:opacity-50 min-w-0 group"
+                  className="press flex items-center gap-2.5 px-3 h-12 rounded-[12px] bg-[var(--bg-tint)] hover:bg-[var(--segment-track)] text-left cursor-pointer disabled:opacity-50 min-w-0 group"
                 >
                   <span
-                    className="h-7 w-7 rounded-full flex items-center justify-center text-[12px] font-semibold text-white/95 dark:text-[#16161b] shrink-0"
+                    className="h-8 w-8 rounded-full flex items-center justify-center text-[13px] font-semibold text-white dark:text-[#17161a] shrink-0"
                     style={{ backgroundColor: memberColorVar(user.color) }}
                   >
                     {memberInitial(user.name)}
                   </span>
-                  <span className="text-[13px] font-medium text-[var(--fg)] group-hover:text-[var(--accent)] truncate flex-1">
+                  <span className="text-[13.5px] font-medium text-[var(--fg)] truncate flex-1">
                     {user.name}
                   </span>
                 </button>

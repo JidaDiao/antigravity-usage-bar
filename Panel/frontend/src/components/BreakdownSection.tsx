@@ -31,15 +31,15 @@ export function BreakdownSection({
   onOpenAdminDevices,
 }: BreakdownSectionProps) {
   return (
-    <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start anim-rise" style={{ ['--i' as string]: 4 }}>
       {/* Global Model Breakdown */}
       <div className="panel-card overflow-hidden flex flex-col">
         <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between">
           <div>
-            <h2 className="text-[14px] font-semibold tracking-tight">模型用量排行</h2>
+            <h2 className="section-title">模型用量排行</h2>
             <p className="text-[12px] text-[var(--muted)]">按模型家族着色，统计当前范围内全组总消耗</p>
           </div>
-          <span className="text-[11.5px] text-[var(--faint)] tabular-nums">{models.length} 个模型</span>
+          <span className="text-[12px] text-[var(--faint)] tabular-nums">{models.length} 个模型</span>
         </div>
 
         {models.length === 0 ? (
@@ -72,7 +72,7 @@ export function BreakdownSection({
                       >
                         {formatTokens(item.total_tokens, compact)}
                       </span>
-                      <span className="text-[11.5px] text-[var(--muted)] w-11 text-right">
+                      <span className="text-[12px] text-[var(--muted)] w-11 text-right">
                         {formatPercent(item.share)}
                       </span>
                     </div>
@@ -107,7 +107,7 @@ export function BreakdownSection({
         <div className="panel-card overflow-hidden">
           <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between">
             <div>
-              <h2 className="text-[14px] font-semibold tracking-tight">来源拆分（App / CLI）</h2>
+              <h2 className="section-title">来源拆分（App / CLI）</h2>
               <p className="text-[12px] text-[var(--muted)]">桌面客户端与命令行工具的用量占比</p>
             </div>
           </div>
@@ -131,7 +131,7 @@ export function BreakdownSection({
                       </span>
                       <span className="flex items-center gap-2">
                         <strong className="font-semibold">{formatTokens(src.total_tokens, compact)}</strong>
-                        <span className="text-[11.5px] text-[var(--muted)] w-11 text-right">
+                        <span className="text-[12px] text-[var(--muted)] w-11 text-right">
                           {formatPercent(src.share)}
                         </span>
                       </span>
@@ -163,10 +163,10 @@ export function BreakdownSection({
         <div className="panel-card overflow-hidden flex-1">
           <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between">
             <div>
-              <h2 className="text-[14px] font-semibold tracking-tight">设备归属与登录状态</h2>
+              <h2 className="section-title">设备归属与登录状态</h2>
               <p className="text-[12px] text-[var(--muted)]">每台设备的「使用人 · 登录账号 · 所属主账号池」一览</p>
             </div>
-            <span className="text-[11.5px] text-[var(--faint)] tabular-nums">{devices.length} 台设备</span>
+            <span className="text-[12px] text-[var(--faint)] tabular-nums">{devices.length} 台设备</span>
           </div>
           {devices.length === 0 ? (
             <div className="p-6 text-center text-[12.5px] text-[var(--faint)]">暂无在线设备</div>
@@ -190,11 +190,11 @@ export function BreakdownSection({
                         <span className="text-[12.5px] font-medium text-[var(--fg)] truncate">
                           {dev.display_name}
                         </span>
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[var(--muted)] uppercase shrink-0">
+                        <span className="text-[11px] px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[var(--muted)] uppercase shrink-0">
                           {dev.platform}
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.2 rounded shrink-0 ${
+                          className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.2 rounded shrink-0 ${
                             dev.user_id !== null
                               ? 'bg-[var(--segment-track)] text-[var(--secondary)]'
                               : 'bg-[var(--amber-soft)] text-[var(--amber)] font-medium'
@@ -217,12 +217,12 @@ export function BreakdownSection({
                           {dev.account_email ?? '未识别账号'}
                         </span>
                         {dev.account_email && dev.account_role !== 'unknown' && (
-                          <span className="text-[10px] px-1 rounded bg-[var(--segment-track)] text-[var(--muted)]">
+                          <span className="text-[11px] px-1 rounded bg-[var(--segment-track)] text-[var(--muted)]">
                             {accountRoleLabel(dev.account_role)}
                           </span>
                         )}
                         {dev.pool_name ? (
-                          <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--secondary)]">
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--secondary)]">
                             <span
                               className="w-1.5 h-1.5 rounded-full"
                               style={{ backgroundColor: memberColorVar(dev.pool_color) }}

@@ -27,6 +27,8 @@ import {
 } from '../lib/format';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
+import { QuotaChargeStrip, type ChargeSource } from './QuotaCharge';
+import { AnimatedNumber } from './ui/AnimatedNumber';
 
 interface ViewerDashboardProps {
   data: ViewerPersonalDashboardResponse;
@@ -69,20 +71,41 @@ export function ViewerDashboard({
     return items;
   }, [data.subscriptions, data.unassigned_usage]);
 
+  const chargeSources = useMemo<ChargeSource[]>(
+    () =>
+      data.subscriptions.map((sub) => ({
+        id: sub.pool_id,
+        name: sub.pool_name,
+        color: sub.pool_color,
+        planType: sub.plan_type,
+        weeklyQuota: sub.weekly_quota,
+        liveQuota: sub.live_quota,
+        quotaWeekly: sub.quota_weekly,
+        tokensWeek: sub.tokens_week,
+      })),
+    [data.subscriptions]
+  );
+
   return (
     <div className="space-y-4">
+      <QuotaChargeStrip sources={chargeSources} nowMs={nowMs} compact={compact} />
+
       {/* 1. Personal Overview Hero */}
-      <section className="panel-card p-5 sm:p-6 space-y-5">
+      <section className="panel-card p-5 sm:p-6 space-y-5 anim-rise" style={{ ['--i' as string]: 2 }}>
         <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
           <div className="space-y-3 flex-1 min-w-0">
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <button
                 type="button"
                 onClick={onToggleCompact}
-                className="text-[34px] sm:text-[40px] leading-none font-semibold tracking-tight tabular-nums text-[var(--fg)] hover:opacity-85 transition-opacity cursor-pointer text-left"
+                className="num-display text-[40px] sm:text-[48px] leading-none font-semibold text-[var(--fg)] hover:opacity-80 transition-opacity cursor-pointer text-left"
                 title={`精确值：${formatExact(activeTotals.total_tokens)} Token（点击切换显示格式）`}
               >
-                {formatTokens(activeTotals.total_tokens, compact)}
+                {scrubBucket ? (
+                  formatTokens(activeTotals.total_tokens, compact)
+                ) : (
+                  <AnimatedNumber value={activeTotals.total_tokens} format={(v) => formatTokens(v, compact)} flashOnChange />
+                )}
               </button>
               <span className="text-[13px] text-[var(--muted)]">
                 {scrubBucket
@@ -96,17 +119,17 @@ export function ViewerDashboard({
                 {total > 0 && (
                   <>
                     <div
-                      className="h-full transition-all duration-300"
+                      className="h-full fill-transition"
                       style={{ width: `${inputPct}%`, backgroundColor: 'var(--tok-input)' }}
                       title={`输入：${formatExact(activeTotals.input_tokens)}`}
                     />
                     <div
-                      className="h-full transition-all duration-300"
+                      className="h-full fill-transition"
                       style={{ width: `${outputPct}%`, backgroundColor: 'var(--tok-output)' }}
                       title={`输出：${formatExact(activeTotals.output_tokens)}`}
                     />
                     <div
-                      className="h-full transition-all duration-300"
+                      className="h-full fill-transition"
                       style={{ width: `${cachePct}%`, backgroundColor: 'var(--tok-cache)' }}
                       title={`缓存读取：${formatExact(activeTotals.cache_read_tokens)}`}
                     />
@@ -159,7 +182,7 @@ export function ViewerDashboard({
           </div>
 
           <div className="flex flex-wrap sm:flex-nowrap lg:flex-col gap-2 lg:w-[250px] shrink-0">
-            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+            <div className="flex-1 rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-2 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
                 <Layers className="w-4 h-4 text-[var(--accent)]" />
                 <span>我拼的订阅</span>
@@ -172,7 +195,7 @@ export function ViewerDashboard({
               </div>
             </div>
 
-            <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+            <div className="flex-1 rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-2 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
                 <MonitorCheck className="w-4 h-4 text-[var(--green)]" />
                 <span>我的设备</span>
@@ -186,7 +209,7 @@ export function ViewerDashboard({
             </div>
 
             {hasCosts && (
-              <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
+              <div className="flex-1 rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-2 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
                   <Wallet className="w-4 h-4 text-[var(--amber)]" />
                   <span>预计 AA</span>
@@ -204,7 +227,7 @@ export function ViewerDashboard({
         {(data.user.daily_quota || data.user.monthly_quota) && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--separator)]">
             {data.user.daily_quota && (
-              <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 px-3.5 py-2.5 space-y-1.5 text-[12px]">
+              <div className="rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-2.5 space-y-1.5 text-[12px]">
                 <div className="flex items-center justify-between tabular-nums">
                   <span className="text-[var(--muted)] flex items-center gap-1">
                     {data.user.daily_quota.level !== 'ok' && (
@@ -235,7 +258,7 @@ export function ViewerDashboard({
               </div>
             )}
             {data.user.monthly_quota && (
-              <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 px-3.5 py-2.5 space-y-1.5 text-[12px]">
+              <div className="rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-2.5 space-y-1.5 text-[12px]">
                 <div className="flex items-center justify-between tabular-nums">
                   <span className="text-[var(--muted)] flex items-center gap-1">
                     {data.user.monthly_quota.level !== 'ok' && (
@@ -284,7 +307,7 @@ export function ViewerDashboard({
       {/* 2. My Shared Subscriptions (Core Focus!) */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-          <h2 className="text-[14.5px] font-semibold tracking-tight flex items-center gap-2">
+          <h2 className="section-title flex items-center gap-2">
             <Layers className="w-4 h-4 text-[var(--accent)]" />
             我拼的订阅（{data.subscriptions.length}）
           </h2>
@@ -306,7 +329,7 @@ export function ViewerDashboard({
             <button
               type="button"
               onClick={onOpenSetup}
-              className="mt-1 h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[13px] font-medium inline-flex items-center gap-1.5 hover:opacity-92 transition-opacity cursor-pointer"
+              className="press mt-1 h-9 px-4 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[13px] font-medium inline-flex items-center gap-1.5 hover:opacity-92 transition-opacity cursor-pointer"
             >
               <Plug className="w-3.5 h-3.5" />
               查看我的接入指引
@@ -334,7 +357,7 @@ export function ViewerDashboard({
                 useWeekly && wkParticipants.length > 0 ? wkParticipants.length : sub.participants.length;
 
               return (
-                <article key={sub.pool_id} className="panel-card overflow-hidden">
+                <article key={sub.pool_id} className="panel-card overflow-hidden anim-rise" style={{ ['--i' as string]: 3 }}>
                   {/* Subscription Header */}
                   <div className="px-5 py-4 border-b border-[var(--separator)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0 space-y-1">
@@ -346,7 +369,7 @@ export function ViewerDashboard({
                         <h3 className="text-[15px] font-semibold text-[var(--fg)] truncate">
                           {sub.pool_name}
                         </h3>
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
                           {planTypeLabel(sub.plan_type)}
                         </span>
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[11px] text-[var(--secondary)] tabular-nums">
@@ -354,7 +377,7 @@ export function ViewerDashboard({
                           {displayedParticipantCount} 人同拼
                         </span>
                       </div>
-                      <p className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                      <p className="text-[12px] text-[var(--muted)] tabular-nums">
                         {useWeekly ? '本周' : '当期'} {formatTokens(poolDisplayedTokens, compact)}
                         {' · '}本月 {formatTokens(sub.tokens_month, compact)}
                         {showMonthlyCost &&
@@ -369,21 +392,21 @@ export function ViewerDashboard({
                     {/* Highlight: My Share of Used + My Weekly Quota Share */}
                     <div className="flex items-center gap-4 sm:text-right tabular-nums shrink-0 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/35 px-3.5 py-2">
                       <div>
-                        <div className="text-[10.5px] text-[var(--muted)]">
+                        <div className="text-[11px] text-[var(--muted)]">
                           {useWeekly ? '本周我占已用' : '当期我占'}
                         </div>
                         <div className="text-[20px] leading-tight font-semibold text-[var(--accent)]">
                           {formatPercent(myDisplayedShare)}
                         </div>
                         {myQuotaShare !== null && (
-                          <div className="text-[10px] text-[var(--muted)]">
+                          <div className="text-[11px] text-[var(--muted)]">
                             占整周额度 {formatPercent(myQuotaShare)}
                           </div>
                         )}
                       </div>
                       <div className="h-8 w-px bg-[var(--separator)]" />
                       <div>
-                        <div className="text-[10.5px] text-[var(--muted)]">
+                        <div className="text-[11px] text-[var(--muted)]">
                           {useWeekly ? '本周我用了 / 本订阅' : '当期我用了 / 本订阅'}
                         </div>
                         <div
@@ -421,7 +444,7 @@ export function ViewerDashboard({
 
                     {/* Co-sharers Breakdown Table */}
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+                      <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
                         <span>同车成员</span>
                       </div>
                       <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
@@ -455,7 +478,7 @@ export function ViewerDashboard({
                                         {p.user_name}
                                       </span>
                                       {p.is_self && (
-                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10px] font-medium shrink-0">
+                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium shrink-0">
                                           我
                                         </span>
                                       )}
@@ -489,7 +512,7 @@ export function ViewerDashboard({
                                         </span>
                                       )}
                                       {showMonthlyCost && p.estimated_weekly_aa_cost !== null && (
-                                        <span className="text-[11.5px] font-medium text-[var(--secondary)]">
+                                        <span className="text-[12px] font-medium text-[var(--secondary)]">
                                           周AA {formatCurrency(p.estimated_weekly_aa_cost, sub.cost_currency)}
                                         </span>
                                       )}
@@ -542,7 +565,7 @@ export function ViewerDashboard({
                                         {p.user_name}
                                       </span>
                                       {p.is_self && (
-                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10px] font-medium shrink-0">
+                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium shrink-0">
                                           我
                                         </span>
                                       )}
@@ -566,7 +589,7 @@ export function ViewerDashboard({
                                         {formatPercent(p.share)}
                                       </span>
                                       {showMonthlyCost && p.estimated_cost !== null && (
-                                        <span className="text-[11.5px] font-medium text-[var(--secondary)]">
+                                        <span className="text-[12px] font-medium text-[var(--secondary)]">
                                           AA {formatCurrency(p.estimated_cost, sub.cost_currency)}
                                         </span>
                                       )}
@@ -585,7 +608,7 @@ export function ViewerDashboard({
                     </div>
 
                     {sub.note && (
-                      <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--muted)]">
+                      <div className="flex items-start gap-1.5 text-[12px] text-[var(--muted)]">
                         <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--faint)]" />
                         <span>订阅备注：{sub.note}</span>
                       </div>
@@ -616,11 +639,11 @@ export function ViewerDashboard({
           {/* My Devices */}
           <div className="panel-card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[var(--separator)] flex items-center justify-between">
-              <h3 className="text-[13.5px] font-semibold">我的设备（{data.devices.length} 台）</h3>
+              <h3 className="section-title">我的设备（{data.devices.length} 台）</h3>
               <button
                 type="button"
                 onClick={onOpenSetup}
-                className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                className="text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
               >
                 接入新设备
               </button>
@@ -646,7 +669,7 @@ export function ViewerDashboard({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
                           <span
-                            className={`px-1.5 py-0.2 rounded text-[10px] ${
+                            className={`px-1.5 py-0.2 rounded text-[11px] ${
                               dev.is_online
                                 ? 'bg-[var(--green-soft)] text-[var(--green)]'
                                 : 'bg-[var(--segment-track)] text-[var(--faint)]'
@@ -664,7 +687,7 @@ export function ViewerDashboard({
                       <div className="font-semibold text-[var(--fg)]">
                         {formatTokens(dev.usage.total_tokens, compact)}
                       </div>
-                      <div className="text-[10.5px] text-[var(--faint)]">
+                      <div className="text-[11px] text-[var(--faint)]">
                         {formatExact(dev.usage.responses)} 调用
                       </div>
                     </div>
@@ -677,7 +700,7 @@ export function ViewerDashboard({
           {/* My Models */}
           <div className="panel-card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[var(--separator)]">
-              <h3 className="text-[13.5px] font-semibold">我的模型分布</h3>
+              <h3 className="section-title">我的模型分布</h3>
             </div>
             {data.models.length === 0 ? (
               <div className="p-6 text-center text-[12px] text-[var(--faint)]">当前时间范围无模型消耗</div>

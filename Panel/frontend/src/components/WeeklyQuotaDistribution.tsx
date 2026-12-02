@@ -224,7 +224,7 @@ export function WeeklyQuotaDistribution({
           </div>
 
           {weeklyQuota.mismatch_warning && (
-            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)] rounded-lg px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--amber)] bg-[var(--amber-soft)] rounded-lg px-3 py-2">
               <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
               池内账号周剩余比例差异较大，请核对归池设置
             </div>
@@ -255,12 +255,12 @@ export function WeeklyQuotaDistribution({
               return (
                 <div
                   key={`${bucket.bucket_id}-${bucket.label}`}
-                  className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 p-3.5 space-y-2.5"
+                  className="rounded-[14px] bg-[var(--bg-tint)] p-3.5 space-y-2.5"
                 >
                   {/* Bucket title + Used/Remaining % + Reset countdown */}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] tabular-nums">
                     <span className="font-semibold text-[var(--fg)]">{bucket.label}</span>
-                    <div className="flex items-center gap-1.5 text-[11.5px]">
+                    <div className="flex items-center gap-1.5 text-[12px]">
                       {timing.isExpired ? (
                         <span className="text-[var(--faint)]">已重置</span>
                       ) : (
@@ -334,7 +334,7 @@ export function WeeklyQuotaDistribution({
                               {seg.userName}
                             </span>
                             {seg.isSelf && (
-                              <span className="px-1 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[9.5px] font-medium">
+                              <span className="px-1 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10.5px] font-medium">
                                 我
                               </span>
                             )}
@@ -376,7 +376,7 @@ export function WeeklyQuotaDistribution({
 
                   {/* Per-family Full-Week (100%) Projection line */}
                   {bucket.estimated_full_week_tokens !== null && !timing.isExpired && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--separator)]/70 text-[11.5px] text-[var(--muted)] tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--separator)]/70 text-[12px] text-[var(--muted)] tabular-nums">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span className="inline-flex items-center gap-1 text-[var(--secondary)] font-medium">
                           <Calculator className="w-3 h-3 text-[var(--accent)]" />
@@ -397,7 +397,7 @@ export function WeeklyQuotaDistribution({
                           {formatCurrency(bucket.cycle_api_cost_usd, 'USD')}）
                         </span>
                         {bucket.low_confidence && (
-                          <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[10px]">
+                          <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px]">
                             样本&lt;5%
                           </span>
                         )}
@@ -415,12 +415,12 @@ export function WeeklyQuotaDistribution({
               <Calculator className="w-3.5 h-3.5 text-[var(--accent)]" />
               <span>满周估算</span>
               {weeklyQuota.is_partial_estimate && (
-                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[10px] font-medium">
+                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
                   部分估算
                 </span>
               )}
               {weeklyQuota.low_confidence && (
-                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[10px] font-medium">
+                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
                   样本&lt;5%
                 </span>
               )}
@@ -428,7 +428,7 @@ export function WeeklyQuotaDistribution({
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[10.5px] text-[var(--muted)]">满周 Token</div>
+                <div className="text-[11px] text-[var(--muted)]">满周 Token</div>
                 <div
                   className="text-[15px] font-semibold text-[var(--fg)] mt-0.5"
                   title={
@@ -441,31 +441,31 @@ export function WeeklyQuotaDistribution({
                     ? `≈ ${formatTokens(weeklyQuota.estimated_full_week_tokens, compact)}`
                     : '—'}
                 </div>
-                <div className="text-[10.5px] text-[var(--faint)] truncate">
+                <div className="text-[11px] text-[var(--faint)] truncate">
                   已用 {formatTokens(weeklyQuota.cycle_total_tokens, compact)}
                 </div>
               </div>
 
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[10.5px] text-[var(--muted)]">满周 API 价值</div>
+                <div className="text-[11px] text-[var(--muted)]">满周 API 价值</div>
                 <div className="text-[15px] font-semibold text-[var(--accent)] mt-0.5">
                   {weeklyQuota.estimated_full_week_api_cost_usd !== null
                     ? `≈ ${formatCurrency(weeklyQuota.estimated_full_week_api_cost_usd, 'USD')}`
                     : '—'}
                 </div>
-                <div className="text-[10.5px] text-[var(--faint)] truncate">
+                <div className="text-[11px] text-[var(--faint)] truncate">
                   已用 {formatCurrency(weeklyQuota.cycle_api_cost_usd, 'USD')}
                 </div>
               </div>
 
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[10.5px] text-[var(--muted)]">周费</div>
+                <div className="text-[11px] text-[var(--muted)]">周费</div>
                 <div className="text-[15px] font-semibold text-[var(--fg)] mt-0.5">
                   {hasMonthlyCost && weeklyQuota.weekly_subscription_cost !== null
                     ? `${formatCurrency(weeklyQuota.weekly_subscription_cost, costCurrency)}/周`
                     : '—'}
                 </div>
-                <div className="text-[10.5px] text-[var(--faint)] truncate">
+                <div className="text-[11px] text-[var(--faint)] truncate">
                   {hasMonthlyCost
                     ? weeklyQuota.effective_cost_per_million_tokens !== null
                       ? `${formatCurrency(weeklyQuota.effective_cost_per_million_tokens, costCurrency)}/M`
@@ -475,13 +475,13 @@ export function WeeklyQuotaDistribution({
               </div>
 
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[10.5px] text-[var(--muted)]">周已用</div>
+                <div className="text-[11px] text-[var(--muted)]">周已用</div>
                 <div className="text-[15px] font-semibold text-[var(--fg)] mt-0.5">
                   {weeklyQuota.overall_used_fraction !== null
                     ? formatPercent(weeklyQuota.overall_used_fraction)
                     : '—'}
                 </div>
-                <div className="text-[10.5px] text-[var(--faint)] truncate">
+                <div className="text-[11px] text-[var(--faint)] truncate">
                   {weeklyQuota.overall_remaining_fraction !== null
                     ? `剩 ${formatPercent(weeklyQuota.overall_remaining_fraction)}`
                     : '—'}
@@ -498,7 +498,7 @@ export function WeeklyQuotaDistribution({
           <button
             type="button"
             onClick={() => setShow5h((v) => !v)}
-            className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--hover)]/60 transition-colors cursor-pointer"
+            className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-[12px] text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--hover)]/60 transition-colors cursor-pointer"
           >
             <span className="inline-flex items-center gap-1.5">
               {show5h ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
@@ -534,7 +534,7 @@ export function WeeklyQuotaDistribution({
                   ? 'var(--amber)'
                   : 'var(--green)';
                 return (
-                  <div key={b.key} className="space-y-1 text-[11.5px] tabular-nums">
+                  <div key={b.key} className="space-y-1 text-[12px] tabular-nums">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[var(--secondary)] font-medium">{b.label} (5h)</span>
                       <span className="text-[var(--muted)]">

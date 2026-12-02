@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { AlertTriangle, Cpu, Layers, MonitorCheck, Users, Wallet } from 'lucide-react';
 import type { OverviewResponse, SeriesBucket, ViewMode } from '../types/api';
 import {
@@ -9,12 +9,49 @@ import {
   formatTokens,
 } from '../lib/format';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
+import { AnimatedNumber } from './ui/AnimatedNumber';
 
 interface OverviewHeroProps {
   data: OverviewResponse;
   viewMode: ViewMode;
   compact: boolean;
   onToggleCompact: () => void;
+}
+
+const RANGE_TITLE: Record<string, string> = {
+  '5h': '近 5 小时',
+  today: '今天',
+  week: '本周',
+  '7d': '近 7 天',
+  '30d': '近 30 天',
+  month: '本月',
+  all: '全部时间',
+  custom: '自定义区间',
+};
+
+function StatTile({
+  icon,
+  label,
+  value,
+  sub,
+  title,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: ReactNode;
+  sub?: ReactNode;
+  title?: string;
+}) {
+  return (
+    <div className="rounded-[14px] bg-[var(--bg-tint)] px-3.5 py-3 min-w-0" title={title}>
+      <div className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
+        {icon}
+        <span className="truncate">{label}</span>
+      </div>
+      <div className="mt-1.5 text-[18px] font-semibold text-[var(--fg)] tabular-nums leading-snug break-words">{value}</div>
+      {sub && <div className="mt-0.5 text-[11.5px] text-[var(--faint)] truncate">{sub}</div>}
+    </div>
+  );
 }
 
 export function OverviewHero({ data, viewMode, compact, onToggleCompact }: OverviewHeroProps) {
@@ -63,91 +100,70 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
     return items;
   }, [viewMode, data.users, data.pools, data.unassigned_devices, data.unassigned_pool]);
 
+  const legend = [
+    { key: 'in', label: '输入', value: activeTotals.input_tokens, color: 'var(--tok-input)', hint: '非缓存输入' },
+    { key: 'out', label: '输出', value: activeTotals.output_tokens, color: 'var(--tok-output)', hint: '模型输出' },
+    {
+      key: 'cache',
+      label: '缓存',
+      value: activeTotals.cache_read_tokens,
+      color: 'var(--tok-cache)',
+      hint: '缓存读取 · 命中率 = 缓存 ÷ (输入 + 缓存)',
+    },
+  ];
+
   return (
-    <section className="panel-card p-5 sm:p-6 space-y-5">
-      {/* Top Hero Row */}
-      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
-        <div className="space-y-3 flex-1 min-w-0">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <button
-              type="button"
-              onClick={onToggleCompact}
-              className="text-[36px] sm:text-[42px] leading-none font-semibold tracking-tight tabular-nums text-[var(--fg)] hover:opacity-85 transition-opacity cursor-pointer text-left"
-              title={`精确值：${formatExact(activeTotals.total_tokens)} Token（点击切换显示格式）`}
-            >
-              {formatTokens(activeTotals.total_tokens, compact)}
-            </button>
-            <span className="text-[13px] text-[var(--muted)]">
-              {scrubBucket ? scrubBucket.detail_label : `${data.range.from} ~ ${data.range.to} · 全组总 Token`}
-            </span>
+    <section className="panel-card p-5 sm:p-6 space-y-6 anim-rise" style={{ ['--i' as string]: 2 }}>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-6">
+        <div className="space-y-4 flex-1 min-w-0">
+          <div>
+            <h2 className="section-title">
+              {scrubBucket ? scrubBucket.detail_label : `${RANGE_TITLE[data.range.key] ?? ''}全组用量`}
+            </h2>
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <button
+                type="button"
+                onClick={onToggleCompact}
+                className="num-display text-[44px] sm:text-[52px] leading-none font-semibold text-[var(--fg)] cursor-pointer text-left hover:opacity-80 transition-opacity"
+                title={`精确值：${formatExact(activeTotals.total_tokens)} Token（点击切换显示格式）`}
+              >
+                {scrubBucket ? (
+                  formatTokens(activeTotals.total_tokens, compact)
+                ) : (
+                  <AnimatedNumber value={activeTotals.total_tokens} format={(v) => formatTokens(v, compact)} flashOnChange />
+                )}
+              </button>
+              <span className="text-[14px] text-[var(--muted)]">Token</span>
+            </div>
+            <p className="mt-1.5 text-[12.5px] text-[var(--faint)] tabular-nums">
+              {scrubBucket ? '在走势图上移开鼠标即可回到区间合计' : `${data.range.from} ~ ${data.range.to}`}
+            </p>
           </div>
 
-          {/* Input / Output / Cache stacked bar */}
-          <div className="space-y-2 max-w-[660px]">
-            <div className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex">
+          {/* Input / Output / Cache composition */}
+          <div className="space-y-2.5 max-w-[620px]">
+            <div className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex gap-[2px]">
               {total > 0 && (
                 <>
-                  <div
-                    className="h-full transition-all duration-300"
-                    style={{ width: `${inputPct}%`, backgroundColor: 'var(--tok-input)' }}
-                    title={`输入：${formatExact(activeTotals.input_tokens)}`}
-                  />
-                  <div
-                    className="h-full transition-all duration-300"
-                    style={{ width: `${outputPct}%`, backgroundColor: 'var(--tok-output)' }}
-                    title={`输出：${formatExact(activeTotals.output_tokens)}`}
-                  />
-                  <div
-                    className="h-full transition-all duration-300"
-                    style={{ width: `${cachePct}%`, backgroundColor: 'var(--tok-cache)' }}
-                    title={`缓存读取：${formatExact(activeTotals.cache_read_tokens)}`}
-                  />
+                  <div className="h-full rounded-l-full fill-transition" style={{ width: `${inputPct}%`, backgroundColor: 'var(--tok-input)' }} />
+                  <div className="h-full fill-transition" style={{ width: `${outputPct}%`, backgroundColor: 'var(--tok-output)' }} />
+                  <div className="h-full rounded-r-full fill-transition" style={{ width: `${cachePct}%`, backgroundColor: 'var(--tok-cache)' }} />
                 </>
               )}
             </div>
-
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
-              <span
-                className="inline-flex items-center gap-1.5"
-                title={`非缓存输入 ${formatExact(activeTotals.input_tokens)}`}
-              >
-                <span className="w-2 h-2 rounded-full bg-[var(--tok-input)]" />
-                输入
-                <strong className="font-medium text-[var(--secondary)]">
-                  {formatTokens(activeTotals.input_tokens, compact)}
-                </strong>
-              </span>
-              <span
-                className="inline-flex items-center gap-1.5"
-                title={`输出 ${formatExact(activeTotals.output_tokens)}`}
-              >
-                <span className="w-2 h-2 rounded-full bg-[var(--tok-output)]" />
-                输出
-                <strong className="font-medium text-[var(--secondary)]">
-                  {formatTokens(activeTotals.output_tokens, compact)}
-                </strong>
-              </span>
-              <span
-                className="inline-flex items-center gap-1.5"
-                title={`缓存读取 ${formatExact(activeTotals.cache_read_tokens)} · 缓存占输入 = 缓存 ÷ (输入 + 缓存)`}
-              >
-                <span className="w-2 h-2 rounded-full bg-[var(--tok-cache)]" />
-                缓存
-                <strong className="font-medium text-[var(--secondary)]">
-                  {formatTokens(activeTotals.cache_read_tokens, compact)}
-                </strong>
-                {activeTotals.cache_share !== null && (
-                  <span className="text-[var(--faint)]">
-                    · 命中 {formatPercent(activeTotals.cache_share)}
-                  </span>
-                )}
-              </span>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12.5px] text-[var(--muted)] tabular-nums">
+              {legend.map((item) => (
+                <span key={item.key} className="inline-flex items-center gap-1.5" title={`${item.hint} ${formatExact(item.value)}`}>
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: item.color }} />
+                  {item.label}
+                  <strong className="font-semibold text-[var(--secondary)]">{formatTokens(item.value, compact)}</strong>
+                  {item.key === 'cache' && activeTotals.cache_share !== null && (
+                    <span className="text-[var(--faint)]">· 命中 {formatPercent(activeTotals.cache_share)}</span>
+                  )}
+                </span>
+              ))}
             </div>
-          </div>
-
-          {/* Secondary Telemetry Pills */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-[12px] text-[var(--muted)] tabular-nums">
-            <span className="inline-flex items-center gap-1.5">
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-[var(--muted)] tabular-nums">
               <Cpu className="w-3.5 h-3.5 text-[var(--faint)]" />
               <span>{formatExact(activeTotals.responses)} 次模型调用</span>
               <span className="text-[var(--faint)]">·</span>
@@ -155,127 +171,110 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
               {activeTotals.user_prompts > 0 && (
                 <>
                   <span className="text-[var(--faint)]">·</span>
-                  <span>提问 {formatExact(activeTotals.user_prompts)}</span>
+                  <span>提问 {formatExact(activeTotals.user_prompts)} 次</span>
                 </>
               )}
-            </span>
+            </p>
           </div>
         </div>
 
-        {/* Right Fleet + Pool + Budget Strip */}
-        <div className="flex flex-wrap sm:flex-nowrap lg:flex-col gap-2 lg:w-[270px] shrink-0">
-          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
-              <MonitorCheck className="w-4 h-4 text-[var(--green)]" />
-              <span>在线设备</span>
-            </div>
-            <div className="text-right tabular-nums">
-              <span className="text-[15px] font-semibold text-[var(--fg)]">
+        {/* Fleet / pool / budget tiles */}
+        <div className="grid grid-cols-2 gap-2.5 lg:w-[340px] shrink-0">
+          <StatTile
+            icon={<MonitorCheck className="w-3.5 h-3.5 text-[var(--green)]" />}
+            label="在线设备"
+            value={
+              <>
                 {data.fleet.online_device_count}
-              </span>
-              <span className="text-[12px] text-[var(--faint)]"> / {data.fleet.device_count}</span>
-            </div>
-          </div>
-
-          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
-              <Users className="w-4 h-4 text-[var(--accent)]" />
-              <span>活跃使用人</span>
-            </div>
-            <div className="text-right tabular-nums">
-              <span className="text-[15px] font-semibold text-[var(--fg)]">
+                <span className="text-[13px] font-normal text-[var(--faint)]"> / {data.fleet.device_count}</span>
+              </>
+            }
+          />
+          <StatTile
+            icon={<Users className="w-3.5 h-3.5 text-[var(--accent)]" />}
+            label="活跃使用人"
+            value={
+              <>
                 {data.fleet.active_user_count}
-              </span>
-              <span className="text-[12px] text-[var(--faint)]"> / {data.fleet.user_count} 人</span>
-            </div>
-          </div>
-
-          <div className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
-              <Layers className="w-4 h-4 text-[var(--fam-gemini)]" />
-              <span>主账号池 / 账号</span>
-            </div>
-            <div className="text-right tabular-nums">
-              <span className="text-[15px] font-semibold text-[var(--fg)]">
+                <span className="text-[13px] font-normal text-[var(--faint)]"> / {data.fleet.user_count} 人</span>
+              </>
+            }
+          />
+          <StatTile
+            icon={<Layers className="w-3.5 h-3.5 text-[var(--fam-gemini)]" />}
+            label="订阅池 · 账号"
+            value={
+              <>
                 {data.fleet.pool_count}
-              </span>
-              <span className="text-[12px] text-[var(--faint)]"> 池 · {data.fleet.account_count} 号</span>
-            </div>
-          </div>
-
-          {(hasPlanCost || isMixedCurrencyPools) && (
-            <div
-              className="flex-1 rounded-xl border border-[var(--separator)] bg-[var(--bg)]/55 px-3.5 py-2 flex items-center justify-between gap-3"
+                <span className="text-[13px] font-normal text-[var(--faint)]"> 池 · {data.fleet.account_count} 号</span>
+              </>
+            }
+          />
+          {hasPlanCost || isMixedCurrencyPools ? (
+            <StatTile
+              icon={<Wallet className="w-3.5 h-3.5 text-[var(--amber)]" />}
+              label="月费 AA"
               title={
                 data.range.key !== 'month'
-                  ? 'AA 分摊当前按所选时间范围的池内占比实时估算，月底结账建议切换至「本月」视图'
-                  : '按本月各订阅池内占比独立核算 AA'
+                  ? 'AA 分摊按所选时间范围的池内占比实时估算，月底结账建议切换到「本月」'
+                  : '按本月各订阅池内占比独立核算'
               }
-            >
-              <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
-                <Wallet className="w-4 h-4 text-[var(--amber)]" />
-                <span>月费 AA</span>
-              </div>
-              <div className="text-right tabular-nums min-w-0">
-                {isMixedCurrencyPools ? (
-                  <>
-                    <span className="text-[13px] font-semibold text-[var(--fg)] block truncate">
-                      {formatMultiCurrency(totalByCurrencyMap)}
-                    </span>
-                    <span className="block text-[10.5px] text-[var(--faint)]">
-                      {idlePoolTotal > 0 ? `分币种核算 · ${idlePoolTotal} 池当期闲置` : '按各池分币种独立核算'}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className="text-[14px] font-semibold text-[var(--fg)]">
-                      {formatCurrency(data.group.monthly_plan_cost, data.group.cost_currency)}
-                    </span>
-                    <span className="block text-[10.5px] text-[var(--faint)]">
-                      {data.group.cost_source === 'pools'
-                        ? unallocatedTotal > 0 && data.group.allocated_plan_cost !== undefined && data.group.allocated_plan_cost !== null
-                          ? `已分摊 ${formatCurrency(data.group.allocated_plan_cost, data.group.cost_currency)} · ${idlePoolTotal} 池闲置`
-                          : '按各主账号池分别核算'
-                        : data.group.cost_split_mode === 'weighted_usage'
-                        ? '按加权消耗分摊'
-                        : '按总 Token 分摊'}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
+              value={
+                <span className="text-[16px]">
+                  {isMixedCurrencyPools
+                    ? formatMultiCurrency(totalByCurrencyMap)
+                    : formatCurrency(data.group.monthly_plan_cost, data.group.cost_currency)}
+                </span>
+              }
+              sub={
+                isMixedCurrencyPools
+                  ? idlePoolTotal > 0
+                    ? `分币种核算 · ${idlePoolTotal} 池闲置`
+                    : '按池分币种核算'
+                  : data.group.cost_source === 'pools'
+                  ? unallocatedTotal > 0 && data.group.allocated_plan_cost != null
+                    ? `已分摊 ${formatCurrency(data.group.allocated_plan_cost, data.group.cost_currency)}`
+                    : '按各订阅池核算'
+                  : data.group.cost_split_mode === 'weighted_usage'
+                  ? '按加权消耗分摊'
+                  : '按总 Token 分摊'
+              }
+            />
+          ) : (
+            <StatTile
+              icon={<Wallet className="w-3.5 h-3.5 text-[var(--faint)]" />}
+              label="月费 AA"
+              value={<span className="text-[14px] font-medium text-[var(--muted)]">未设置</span>}
+              sub="在管理中给订阅池填写月费"
+            />
           )}
         </div>
       </div>
 
-      {/* Group Monthly Quota Banner */}
       {groupQuota && (
         <div
-          className={`rounded-xl border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+          className={`rounded-[14px] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
             groupQuota.level === 'exceeded'
-              ? 'border-[var(--red)]/35 bg-[var(--red-soft)]'
+              ? 'bg-[var(--red-soft)]'
               : groupQuota.level === 'warning'
-              ? 'border-[var(--amber)]/35 bg-[var(--amber-soft)]'
-              : 'border-[var(--separator)] bg-[var(--bg)]/50'
+              ? 'bg-[var(--amber-soft)]'
+              : 'bg-[var(--bg-tint)]'
           }`}
         >
-          <div className="flex items-center gap-2 text-[12px]">
+          <div className="flex items-center gap-2 text-[12.5px]">
             {groupQuota.level !== 'ok' && (
               <AlertTriangle
-                className={`w-4 h-4 shrink-0 ${
-                  groupQuota.level === 'exceeded' ? 'text-[var(--red)]' : 'text-[var(--amber)]'
-                }`}
+                className={`w-4 h-4 shrink-0 ${groupQuota.level === 'exceeded' ? 'text-[var(--red)]' : 'text-[var(--amber)]'}`}
               />
             )}
-            <span className="text-[var(--secondary)] font-medium">全组本月警戒进度</span>
+            <span className="text-[var(--secondary)] font-semibold">全组本月警戒线</span>
             <span className="text-[var(--muted)] tabular-nums">
-              {formatTokens(groupQuota.used, compact)} / {formatTokens(groupQuota.limit, compact)}（
-              {formatPercent(groupQuota.ratio)}）
+              {formatTokens(groupQuota.used, compact)} / {formatTokens(groupQuota.limit, compact)} · {formatPercent(groupQuota.ratio)}
             </span>
           </div>
-          <div className="w-full sm:w-44 h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+          <div className="w-full sm:w-48 h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
             <div
-              className="h-full rounded-full transition-all duration-300"
+              className="h-full rounded-full fill-transition"
               style={{
                 width: `${Math.min(groupQuota.ratio * 100, 100)}%`,
                 backgroundColor:
@@ -290,12 +289,12 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
         </div>
       )}
 
-      <div className="border-t border-[var(--separator)] pt-4">
+      <div className="border-t border-[var(--separator)] pt-5">
         <TrendChart
           series={data.series}
           entities={stackEntities}
           entityField={viewMode === 'pools' ? 'by_pool' : 'by_user'}
-          entityStackLabel={viewMode === 'pools' ? '按主账号池堆叠' : '按使用人堆叠'}
+          entityStackLabel={viewMode === 'pools' ? '按订阅池' : '按使用人'}
           compact={compact}
           allowEntityStack
           onHoverBucket={setScrubBucket}

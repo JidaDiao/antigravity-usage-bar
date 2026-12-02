@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, Eye, EyeOff, Laptop, Sparkles, Terminal, X }
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import type { SetupGuideResponse } from '../types/api';
+import { OverlayShell } from './ui/OverlayShell';
 
 interface SetupGuideModalProps {
   open: boolean;
@@ -32,7 +33,7 @@ function CopyButton({
       type="button"
       onClick={handleCopy}
       title={title}
-      className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] hover:border-[var(--accent)] text-[11.5px] text-[var(--secondary)] hover:text-[var(--fg)] inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+      className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] hover:border-[var(--accent)] text-[12px] text-[var(--secondary)] hover:text-[var(--fg)] inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
     >
       {copied ? (
         <>
@@ -77,25 +78,11 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
     };
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
-  if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div
-        className="fixed inset-0 bg-black/50 backdrop-blur-[2px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <div className="relative z-10 w-full max-w-[600px] panel-card overflow-hidden">
+    <OverlayShell open={open} onClose={onClose} variant="modal" widthClass="max-w-[600px]" ariaLabel="客户端接入指引">
+      <div className="panel-card overflow-hidden max-h-[88dvh] flex flex-col" style={{ boxShadow: 'var(--shadow-pop)' }}>
         <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between gap-3">
           <div>
             <h3 className="text-[15px] font-semibold">客户端一键接入指引</h3>
@@ -113,7 +100,7 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
           </button>
         </div>
 
-        <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+        <div className="p-5 space-y-4 flex-1 min-h-0 overflow-y-auto">
           {loading && !guide ? (
             <div className="py-10 text-center text-[13px] text-[var(--muted)]">加载配置中…</div>
           ) : error ? (
@@ -136,17 +123,17 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                       />
                       <a
                         href={guide.import_uri}
-                        className="h-7 px-2.5 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] text-[11.5px] font-medium inline-flex items-center gap-1 hover:opacity-92 transition-opacity"
+                        className="press h-7 px-2.5 rounded-[8px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 hover:opacity-92 transition-opacity"
                       >
                         <ExternalLink className="w-3 h-3" />
                         拉起 macOS 导入
                       </a>
                     </div>
                   </div>
-                  <pre className="text-[11.5px] font-mono bg-[var(--card)]/90 border border-[var(--line)] rounded-lg px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
+                  <pre className="text-[12px] font-mono bg-[var(--card)]/90 border border-[var(--line)] rounded-lg px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
                     {guide.linux_import_command}
                   </pre>
-                  <p className="text-[11.5px] text-[var(--secondary)]">
+                  <p className="text-[12px] text-[var(--secondary)]">
                     <strong>Linux / SSH 终端</strong>：复制上方命令直接粘贴回车，即可保存配置并首次推送；
                     <strong>macOS</strong>：点「拉起 macOS 导入」，或复制命令后在设置页点「一键导入」（自动识别内嵌{' '}
                     <code>agy-sync://</code> 链接）。
@@ -158,7 +145,7 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
               <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/60 p-4 space-y-3">
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] text-[var(--muted)]">服务器接收地址（POST JSON，直连 HTTPS）</span>
+                    <span className="text-[12px] text-[var(--muted)]">服务器接收地址（POST JSON，直连 HTTPS）</span>
                     <CopyButton text={guide.push_url} />
                   </div>
                   <code className="block text-[12.5px] font-mono bg-[var(--card)] border border-[var(--line)] rounded-lg px-3 py-2 break-all select-all">
@@ -168,14 +155,14 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] text-[var(--muted)]">鉴权 Bearer Token</span>
+                    <span className="text-[12px] text-[var(--muted)]">鉴权 Bearer Token</span>
                     <div className="flex items-center gap-1.5">
                       {guide.token_visible && guide.group_token && (
                         <>
                           <button
                             type="button"
                             onClick={() => setRevealToken((v) => !v)}
-                            className="h-7 px-2 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1 cursor-pointer"
+                            className="h-7 px-2 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center gap-1 cursor-pointer"
                           >
                             {revealToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                             {revealToken ? '隐藏' : '显示'}
@@ -239,7 +226,7 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                     </li>
                   </ol>
                   {guide.token_visible && guide.import_uri && (
-                    <div className="pt-2 border-t border-[var(--separator)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--faint)]">
+                    <div className="pt-2 border-t border-[var(--separator)] flex items-center justify-between gap-2 text-[12px] text-[var(--faint)]">
                       <span>仅需分享裸协议链接（非终端命令）</span>
                       <CopyButton
                         text={guide.import_uri}
@@ -256,23 +243,23 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                   </p>
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11.5px] text-[var(--muted)]">一键导入并首次推送（推荐）</span>
+                      <span className="text-[12px] text-[var(--muted)]">一键导入并首次推送（推荐）</span>
                       <CopyButton text={guide.linux_import_command} label="复制命令" />
                     </div>
                     <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all select-all">
                       {guide.linux_import_command}
                     </pre>
                   </div>
-                  <p className="text-[11.5px] text-[var(--muted)]">
+                  <p className="text-[12px] text-[var(--muted)]">
                     提示：若远端提示不支持 <code>import</code>，先执行 <code>agy-usage update</code>；SSH 断开后若需持续定时推送，请确保已启用{' '}
                     <code>systemctl --user enable --now agy-usage.service</code> 与 <code>loginctl enable-linger &quot;$USER&quot;</code>。
                   </p>
                   <div className="space-y-1.5 pt-1 border-t border-[var(--separator)]">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11.5px] text-[var(--faint)]">兼容旧版 CLI（手动参数配置）</span>
+                      <span className="text-[12px] text-[var(--faint)]">兼容旧版 CLI（手动参数配置）</span>
                       <CopyButton text={`${guide.linux_config_command} && ${guide.linux_push_command}`} label="复制命令" />
                     </div>
-                    <pre className="text-[11.5px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--muted)]">
+                    <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--muted)]">
                       {guide.linux_config_command} &amp;&amp; {guide.linux_push_command}
                     </pre>
                   </div>
@@ -282,6 +269,6 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
           ) : null}
         </div>
       </div>
-    </div>
+    </OverlayShell>
   );
 }

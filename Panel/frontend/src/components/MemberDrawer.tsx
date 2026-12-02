@@ -17,6 +17,7 @@ import {
   relativeTime,
 } from '../lib/format';
 import { TrendChart } from './TrendChart';
+import { OverlayShell } from './ui/OverlayShell';
 
 interface MemberDrawerProps {
   memberId: number | null;
@@ -46,10 +47,9 @@ export function MemberDrawer({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (memberId === null) {
-      setDetail(null);
-      return;
-    }
+    // Keep the last detail while the drawer animates out; drop it when switching to someone else.
+    if (memberId === null) return;
+    setDetail((prev) => (prev && prev.user.id === memberId ? prev : null));
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -69,31 +69,13 @@ export function MemberDrawer({
     };
   }, [memberId, range, source, customFrom, customTo]);
 
-  useEffect(() => {
-    if (memberId === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [memberId, onClose]);
 
-  if (memberId === null) return null;
 
   const hasCosts =
     detail !== null && Object.keys(detail.user.estimated_costs_by_currency ?? {}).length > 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <aside
-        className="relative z-10 w-full max-w-[580px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
-        style={{ boxShadow: 'var(--shadow-drawer)' }}
-      >
+    <OverlayShell open={memberId !== null} onClose={onClose} widthClass="max-w-[580px]" ariaLabel="使用人详情">
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between gap-3 shrink-0">
           {detail ? (
@@ -108,7 +90,7 @@ export function MemberDrawer({
                 <div className="flex items-center gap-1.5">
                   <h3 className="text-[15px] font-semibold truncate">{detail.user.name}</h3>
                   {detail.user.subscribed_pool_count > 0 && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium shrink-0">
+                    <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium shrink-0">
                       拼了 {detail.user.subscribed_pool_count} 个订阅
                     </span>
                   )}
@@ -163,7 +145,7 @@ export function MemberDrawer({
                   <span>输入 {formatTokens(detail.overall.input_tokens, compact)}</span>
                   <span>输出 {formatTokens(detail.overall.output_tokens, compact)}</span>
                   <span>缓存 {formatTokens(detail.overall.cache_read_tokens, compact)}</span>
-                  <span>·</span>
+                  <span className="hidden sm:inline">·</span>
                   <span>{formatExact(detail.overall.responses)} 调用</span>
                   <span>{formatExact(detail.overall.tool_calls)} 工具</span>
                   <span>{formatExact(detail.overall.user_prompts)} 提问</span>
@@ -172,7 +154,7 @@ export function MemberDrawer({
                 {(detail.user.daily_quota || detail.user.monthly_quota) && (
                   <div className="pt-2 border-t border-[var(--separator)] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {detail.user.daily_quota && (
-                      <div className="text-[11.5px] space-y-1">
+                      <div className="text-[12px] space-y-1">
                         <div className="flex justify-between tabular-nums">
                           <span className="text-[var(--muted)]">今日警戒</span>
                           <span
@@ -205,7 +187,7 @@ export function MemberDrawer({
                       </div>
                     )}
                     {detail.user.monthly_quota && (
-                      <div className="text-[11.5px] space-y-1">
+                      <div className="text-[12px] space-y-1">
                         <div className="flex justify-between tabular-nums">
                           <span className="text-[var(--muted)]">本月警戒</span>
                           <span
@@ -278,7 +260,7 @@ export function MemberDrawer({
                                 <span className="font-semibold text-[var(--fg)] truncate">{p.pool_name}</span>
                               )}
                               {p.plan_type && (
-                                <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-medium uppercase shrink-0">
+                                <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium uppercase shrink-0">
                                   {planTypeLabel(p.plan_type)}
                                 </span>
                               )}
@@ -361,12 +343,12 @@ export function MemberDrawer({
                         className="px-3.5 py-2 flex items-center justify-between gap-2 text-[12px]"
                       >
                         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--muted)] shrink-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[11px] text-[var(--muted)] shrink-0">
                             {accountRoleLabel(acc.role)}
                           </span>
                           <span className="font-medium text-[var(--fg)] truncate">{acc.display_name}</span>
                           {acc.detected_tier_name && (
-                            <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10px] text-[var(--secondary)] shrink-0">
+                            <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[11px] text-[var(--secondary)] shrink-0">
                               {acc.detected_tier_name}
                             </span>
                           )}
@@ -412,7 +394,7 @@ export function MemberDrawer({
                                 {dev.display_name}
                               </span>
                               <span
-                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] ${
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] ${
                                   dev.is_online
                                     ? 'bg-[var(--green-soft)] text-[var(--green)]'
                                     : 'bg-[var(--segment-track)] text-[var(--faint)]'
@@ -428,7 +410,7 @@ export function MemberDrawer({
                                 <span className="text-[var(--faint)]">· {dev.pool_name}</span>
                               )}
                             </p>
-                            <p className="text-[10.5px] text-[var(--faint)] truncate">
+                            <p className="text-[11px] text-[var(--faint)] truncate">
                               {dev.hostname} · {dev.os_version} ({dev.arch}) · v{dev.client_version}
                             </p>
                           </div>
@@ -504,7 +486,6 @@ export function MemberDrawer({
             </>
           ) : null}
         </div>
-      </aside>
-    </div>
+    </OverlayShell>
   );
 }

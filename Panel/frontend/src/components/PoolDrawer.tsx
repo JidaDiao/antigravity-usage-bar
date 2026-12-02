@@ -25,6 +25,7 @@ import {
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { LiveQuotaCard } from './LiveQuotaPanel';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
+import { OverlayShell } from './ui/OverlayShell';
 
 interface PoolDrawerProps {
   poolId: number | null;
@@ -113,10 +114,9 @@ export function PoolDrawer({
   const [stackBy, setStackBy] = useState<'by_user' | 'by_account'>('by_user');
 
   useEffect(() => {
-    if (poolId === null) {
-      setDetail(null);
-      return;
-    }
+    // Keep the last detail while the drawer animates out; drop it when switching to another pool.
+    if (poolId === null) return;
+    setDetail((prev) => (prev && prev.pool.id === poolId ? prev : null));
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -136,14 +136,6 @@ export function PoolDrawer({
     };
   }, [poolId, range, source, customFrom, customTo]);
 
-  useEffect(() => {
-    if (poolId === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [poolId, onClose]);
 
   const chartEntities = useMemo<StackEntityMeta[]>(() => {
     if (!detail) return [];
@@ -162,19 +154,9 @@ export function PoolDrawer({
     }));
   }, [detail, stackBy]);
 
-  if (poolId === null) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <aside
-        className="relative z-10 w-full max-w-[600px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
-        style={{ boxShadow: 'var(--shadow-drawer)' }}
-      >
+    <OverlayShell open={poolId !== null} onClose={onClose} widthClass="max-w-[600px]" ariaLabel="订阅池详情">
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between gap-3 shrink-0">
           {detail ? (
@@ -188,7 +170,7 @@ export function PoolDrawer({
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <h3 className="text-[15px] font-semibold truncate">{detail.pool.name}</h3>
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium">
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
                     {planTypeLabel(detail.pool.plan_type)}
                   </span>
                 </div>
@@ -352,7 +334,7 @@ export function PoolDrawer({
                     池内使用人消耗{detail.pool.monthly_cost ? '与本池 AA 分摊' : ''}
                   </h4>
                   {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
-                    <span className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                    <span className="text-[12px] text-[var(--muted)] tabular-nums">
                       本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
                     </span>
                   )}
@@ -411,7 +393,7 @@ export function PoolDrawer({
                             />
                           </div>
                           {showWeighted && (
-                            <div className="text-[10.5px] text-[var(--faint)] text-right tabular-nums">
+                            <div className="text-[11px] text-[var(--faint)] text-right tabular-nums">
                               加权分摊占比 {formatPercent(u.cost_share)}
                             </div>
                           )}
@@ -433,7 +415,7 @@ export function PoolDrawer({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                           <span
-                            className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium shrink-0 ${
+                            className={`px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0 ${
                               acc.role === 'primary'
                                 ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                                 : 'bg-[var(--segment-track)] text-[var(--muted)]'
@@ -447,7 +429,7 @@ export function PoolDrawer({
                           )}
                           {acc.detected_tier_name && (
                             <span
-                              className={`px-1.5 py-0.2 rounded text-[10px] shrink-0 ${
+                              className={`px-1.5 py-0.2 rounded text-[11px] shrink-0 ${
                                 acc.tier_mismatch
                                   ? 'bg-[var(--red-soft)] text-[var(--red)] font-medium'
                                   : 'bg-[var(--segment-track)] text-[var(--secondary)]'
@@ -501,7 +483,7 @@ export function PoolDrawer({
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
-                              <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--secondary)]">
+                              <span className="px-1.5 py-0.2 rounded bg-[var(--segment-track)] text-[11px] text-[var(--secondary)]">
                                 {dev.user_name}
                               </span>
                             </div>
@@ -513,7 +495,7 @@ export function PoolDrawer({
                         </div>
                         <div className="text-right tabular-nums shrink-0">
                           <div className="font-semibold">{formatTokens(dev.usage.total_tokens, compact)}</div>
-                          <div className="text-[10.5px] text-[var(--faint)]">
+                          <div className="text-[11px] text-[var(--faint)]">
                             {relativeTime(dev.last_received_at, nowMs)}
                           </div>
                         </div>
@@ -555,7 +537,7 @@ export function PoolDrawer({
               )}
 
               {detail.pool.note && (
-                <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--muted)] pt-1">
+                <div className="flex items-start gap-1.5 text-[12px] text-[var(--muted)] pt-1">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--faint)]" />
                   <span>备注：{detail.pool.note}</span>
                 </div>
@@ -563,7 +545,6 @@ export function PoolDrawer({
             </>
           ) : null}
         </div>
-      </aside>
-    </div>
+    </OverlayShell>
   );
 }

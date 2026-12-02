@@ -212,7 +212,7 @@ export function LiveQuotaCard({
   const { groups } = groupLiveQuotaBuckets(snapshot, nowMs);
 
   return (
-    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+    <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
           <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
@@ -225,7 +225,7 @@ export function LiveQuotaCard({
       </div>
 
       {snapshot.mismatch_warning && (
-        <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)] rounded-lg px-3 py-2">
+        <div className="flex items-center gap-1.5 text-[12px] text-[var(--amber)] bg-[var(--amber-soft)] rounded-lg px-3 py-2">
           <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
           池内账号剩余比例差异较大，请核对归池设置
         </div>
@@ -248,10 +248,10 @@ export function LiveQuotaCard({
                 return (
                   <div key={`${b.bucketId}-${b.window}-${idx}`} className="space-y-1 text-[12px]">
                     <div className="flex items-center justify-between gap-2 tabular-nums">
-                      <span className="text-[11.5px] text-[var(--secondary)]">
+                      <span className="text-[12px] text-[var(--secondary)]">
                         {windowLongLabel(b.window)}
                       </span>
-                      <span className="text-[11.5px] font-medium text-[var(--fg)]">
+                      <span className="text-[12px] font-medium text-[var(--fg)]">
                         {b.isExpired ? (
                           <span className="text-[var(--faint)] font-normal">窗口已重置（待下次上报）</span>
                         ) : (
@@ -353,7 +353,7 @@ export function LiveQuotaCompactBadges({
       )}
       {!hasWeekly && (
         <span
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--segment-track)] text-[var(--faint)] text-[10.5px]"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--segment-track)] text-[var(--faint)] text-[11px]"
           title="当前仅采集到 5h 窗口（未含周额度），更新客户端后自动同步周限与 5h 余量"
         >
           仅 5h
@@ -361,14 +361,14 @@ export function LiveQuotaCompactBadges({
       )}
       {snapshot.mismatch_warning && (
         <span
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--amber-soft)] text-[var(--amber)] text-[10.5px]"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--amber-soft)] text-[var(--amber)] text-[11px]"
           title="同池内不同账号上报的实时剩余比例存在较大差异，请在管理后台核对账号是否归属到正确的主账号池"
         >
           <ShieldAlert className="w-3 h-3" />
           余量差异待核对
         </span>
       )}
-      <span className="text-[10.5px] text-[var(--faint)] tabular-nums">
+      <span className="text-[11px] text-[var(--faint)] tabular-nums">
         {relativeTime(snapshot.observed_at, nowMs)}
       </span>
     </div>

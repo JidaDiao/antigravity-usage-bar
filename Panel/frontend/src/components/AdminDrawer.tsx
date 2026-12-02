@@ -42,6 +42,7 @@ import {
   planTypeLabel,
   relativeTime,
 } from '../lib/format';
+import { OverlayShell } from './ui/OverlayShell';
 
 interface AdminDrawerProps {
   open: boolean;
@@ -236,14 +237,6 @@ export function AdminDrawer({
     }
   }, [open, role, loadAllAdminData]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   const isUnassignedAccount = (a: AdminAccountItem) => a.pool_id === null && a.role !== 'standalone';
   const unassignedDeviceCount = devices.filter((d) => d.user_id === null).length;
@@ -261,7 +254,6 @@ export function AdminDrawer({
     }
   }, [onlyUnassignedAccounts, unassignedAccountCount]);
 
-  if (!open) return null;
 
   const handleElevate = async (e: FormEvent) => {
     e.preventDefault();
@@ -791,16 +783,7 @@ export function AdminDrawer({
   const filteredAccounts = onlyUnassignedAccounts ? accounts.filter(isUnassignedAccount) : accounts;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <aside
-        className="relative z-10 w-full max-w-[680px] h-full bg-[var(--card)] border-l border-[var(--line)] flex flex-col overflow-hidden"
-        style={{ boxShadow: 'var(--shadow-drawer)' }}
-      >
+    <OverlayShell open={open} onClose={onClose} widthClass="max-w-[680px]" ariaLabel="车主管理">
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--separator)] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -809,7 +792,7 @@ export function AdminDrawer({
             </div>
             <div>
               <h3 className="text-[15px] font-semibold">车主管理控制台</h3>
-              <p className="text-[11.5px] text-[var(--muted)]">
+              <p className="text-[12px] text-[var(--muted)]">
                 管理设备认领、主账号订阅池、Google 账号主/子归属、使用人与推送密钥
               </p>
             </div>
@@ -853,7 +836,7 @@ export function AdminDrawer({
               <button
                 type="submit"
                 disabled={authLoading || !adminPassword.trim()}
-                className="w-full h-10 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[13px] font-medium disabled:opacity-45 cursor-pointer"
+                className="press w-full h-10 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[13px] font-medium disabled:opacity-45 cursor-pointer"
               >
                 {authLoading ? '验证中…' : '解锁管理权限'}
               </button>
@@ -913,7 +896,7 @@ export function AdminDrawer({
                     <Icon className="w-3.5 h-3.5" />
                     {t.label}
                     {t.badge > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full bg-[var(--amber-soft)] text-[var(--amber)] text-[10px] font-semibold tabular-nums">
+                      <span className="px-1.5 py-0.2 rounded-full bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-semibold tabular-nums">
                         {t.badge}
                       </span>
                     )}
@@ -945,7 +928,7 @@ export function AdminDrawer({
                       为每台设备独立指定「使用人」与「账号」（账号默认跟随本机自动观测，也可人工锁定）
                     </p>
                     {(unassignedDeviceCount > 0 || onlyUnassignedDevices) && (
-                      <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] cursor-pointer select-none">
+                      <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--amber)] cursor-pointer select-none">
                         <input
                           type="checkbox"
                           checked={onlyUnassignedDevices}
@@ -980,17 +963,17 @@ export function AdminDrawer({
                                   }`}
                                 />
                                 <span className="font-medium text-[var(--fg)] truncate">{dev.display_name}</span>
-                                <span className="text-[10.5px] uppercase px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--muted)]">
+                                <span className="text-[11px] uppercase px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--muted)]">
                                   {dev.platform}
                                 </span>
                                 {dev.user_id === null && (
-                                  <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)] font-medium">
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)] font-medium">
                                     待认领
                                   </span>
                                 )}
                                 {dev.detected_tier_name && (
                                   <span
-                                    className={`text-[10px] px-1.5 py-0.5 rounded ${
+                                    className={`text-[11px] px-1.5 py-0.5 rounded ${
                                       dev.tier_mismatch
                                         ? 'bg-[var(--red-soft)] text-[var(--red)] font-medium'
                                         : 'bg-[var(--segment-track)] text-[var(--secondary)]'
@@ -1002,7 +985,7 @@ export function AdminDrawer({
                                 )}
                                 {(dev.distinct_account_count ?? 0) > 1 && (
                                   <span
-                                    className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)]"
+                                    className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)]"
                                     title="该设备历史累计观测到多个不同 Google 账号，如预期为一机一号请核对是否曾误切号"
                                   >
                                     历史含 {dev.distinct_account_count} 个账号
@@ -1112,7 +1095,7 @@ export function AdminDrawer({
                 <div className="space-y-4 text-[12.5px]">
                   <form
                     onSubmit={handleCreatePool}
-                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3"
+                    className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3"
                   >
                     <div className="font-medium text-[var(--fg)]">
                       新建主账号订阅池（每个独立付费订阅一个池，含家庭组或独享订阅）
@@ -1196,7 +1179,7 @@ export function AdminDrawer({
                     <button
                       type="submit"
                       disabled={!newPoolName.trim()}
-                      className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      className="press h-8 px-3.5 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       创建订阅池
@@ -1223,16 +1206,16 @@ export function AdminDrawer({
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     <span className="font-medium text-[var(--fg)] truncate">{p.name}</span>
-                                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px]">
+                                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px]">
                                       {planTypeLabel(p.plan_type)}
                                     </span>
                                     {(p.tier_mismatch_count ?? 0) > 0 && (
-                                      <span className="px-1.5 py-0.5 rounded bg-[var(--red-soft)] text-[10px] text-[var(--red)] font-medium">
+                                      <span className="px-1.5 py-0.5 rounded bg-[var(--red-soft)] text-[11px] text-[var(--red)] font-medium">
                                         {p.tier_mismatch_count} 号套餐不符
                                       </span>
                                     )}
                                     {p.is_hidden && (
-                                      <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--faint)]">
+                                      <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[11px] text-[var(--faint)]">
                                         已隐藏
                                       </span>
                                     )}
@@ -1247,14 +1230,14 @@ export function AdminDrawer({
                                 <button
                                   type="button"
                                   onClick={() => (isEditing ? setEditingPoolId(null) : startEditPool(p))}
-                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
+                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--secondary)] cursor-pointer"
                                 >
                                   {isEditing ? '取消' : '编辑'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => toggleHidePool(p)}
-                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] cursor-pointer"
+                                  className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--muted)] cursor-pointer"
                                 >
                                   {p.is_hidden ? '恢复' : '隐藏'}
                                 </button>
@@ -1373,7 +1356,7 @@ export function AdminDrawer({
                                   <button
                                     type="button"
                                     onClick={() => handleSavePool(p.id)}
-                                    className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
+                                    className="press h-8 px-3.5 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium cursor-pointer"
                                   >
                                     保存修改
                                   </button>
@@ -1391,7 +1374,7 @@ export function AdminDrawer({
                 <div className="space-y-4 text-[12.5px]">
                   <form
                     onSubmit={handleCreateAccount}
-                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5"
+                    className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-2.5"
                   >
                     <div className="font-medium text-[var(--fg)]">预录 Google 账号（设备上报新邮箱也会自动登记于此）</div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1449,7 +1432,7 @@ export function AdminDrawer({
                       <button
                         type="submit"
                         disabled={!newAccEmail.trim()}
-                        className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                        className="press h-8 px-3 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         新增
@@ -1462,7 +1445,7 @@ export function AdminDrawer({
                       为每个账号指定角色与所属主账号池，即可自动合并同一家庭组用量
                     </span>
                     {(unassignedAccountCount > 0 || onlyUnassignedAccounts) && (
-                      <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--amber)] cursor-pointer select-none">
+                      <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--amber)] cursor-pointer select-none">
                         <input
                           type="checkbox"
                           checked={onlyUnassignedAccounts}
@@ -1493,7 +1476,7 @@ export function AdminDrawer({
                                 <span className="font-medium text-[var(--fg)] truncate">{acc.email}</span>
                                 {acc.detected_tier_name && (
                                   <span
-                                    className={`px-1.5 py-0.2 rounded text-[10.5px] ${
+                                    className={`px-1.5 py-0.2 rounded text-[11px] ${
                                       acc.tier_mismatch
                                         ? 'bg-[var(--red-soft)] text-[var(--red)] font-medium'
                                         : 'bg-[var(--segment-track)] text-[var(--secondary)]'
@@ -1607,7 +1590,7 @@ export function AdminDrawer({
                 <div className="space-y-4 text-[12.5px]">
                   <form
                     onSubmit={handleCreateUser}
-                    className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5"
+                    className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-2.5"
                   >
                     <div className="font-medium text-[var(--fg)]">新建使用人（与 Google 邮箱完全解耦）</div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1634,7 +1617,7 @@ export function AdminDrawer({
                       <button
                         type="submit"
                         disabled={!newUserName.trim()}
-                        className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                        className="press h-8 px-3 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         新建
@@ -1643,7 +1626,7 @@ export function AdminDrawer({
                   </form>
 
                   {users.length >= 2 && (
-                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-3.5 space-y-2.5">
+                    <div className="rounded-[14px] bg-[var(--bg-tint)] p-3.5 space-y-2.5">
                       <div className="flex items-center gap-1.5 font-medium text-[var(--fg)]">
                         <GitMerge className="w-3.5 h-3.5 text-[var(--accent)]" />
                         合并重复使用人（例如合并旧版迁移过来的重复条目）
@@ -1677,7 +1660,7 @@ export function AdminDrawer({
                         <button
                           type="button"
                           onClick={handleMergeUsers}
-                          className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
+                          className="press h-8 px-3 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium cursor-pointer"
                         >
                           执行合并
                         </button>
@@ -1703,7 +1686,7 @@ export function AdminDrawer({
                                 <div className="flex items-center gap-1.5">
                                   <span className="font-medium text-[var(--fg)] truncate">{u.name}</span>
                                   {u.is_hidden && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[10.5px] text-[var(--faint)]">
+                                    <span className="px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[11px] text-[var(--faint)]">
                                       已隐藏
                                     </span>
                                   )}
@@ -1717,14 +1700,14 @@ export function AdminDrawer({
                               <button
                                 type="button"
                                 onClick={() => (isEditing ? setEditingUserId(null) : startEditUser(u))}
-                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
+                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--secondary)] cursor-pointer"
                               >
                                 {isEditing ? '取消' : '编辑'}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => toggleHideUser(u)}
-                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] cursor-pointer"
+                                className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--muted)] cursor-pointer"
                               >
                                 {u.is_hidden ? '恢复' : '隐藏'}
                               </button>
@@ -1788,7 +1771,7 @@ export function AdminDrawer({
                               <button
                                 type="button"
                                 onClick={() => saveEditUser(u.id)}
-                                className="h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium cursor-pointer"
+                                className="press h-8 px-3.5 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium cursor-pointer"
                               >
                                 保存修改
                               </button>
@@ -1813,13 +1796,13 @@ export function AdminDrawer({
                       />
                     </div>
 
-                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                    <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
                       <div className="font-medium text-[var(--fg)]">
                         全局兜底月费 AA（若已在「主账号池」单独配置月费，则自动优先按池核算）
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                         <div>
-                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">套餐月费</label>
+                          <label className="block text-[12px] text-[var(--muted)] mb-1">套餐月费</label>
                           <input
                             type="number"
                             step="0.01"
@@ -1831,7 +1814,7 @@ export function AdminDrawer({
                           />
                         </div>
                         <div>
-                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">币种</label>
+                          <label className="block text-[12px] text-[var(--muted)] mb-1">币种</label>
                           <select
                             value={costCurrency}
                             onChange={(e) => setCostCurrency(e.target.value as CostCurrency)}
@@ -1842,7 +1825,7 @@ export function AdminDrawer({
                           </select>
                         </div>
                         <div>
-                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">分摊口径</label>
+                          <label className="block text-[12px] text-[var(--muted)] mb-1">分摊口径</label>
                           <select
                             value={costSplitMode}
                             onChange={(e) => setCostSplitMode(e.target.value as CostSplitMode)}
@@ -1855,7 +1838,7 @@ export function AdminDrawer({
                       </div>
                     </div>
 
-                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                    <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
                       <div className="font-medium text-[var(--fg)]">全局用量警戒线（Token，留空不启用）</div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                         <input
@@ -1885,10 +1868,10 @@ export function AdminDrawer({
                       </div>
                     </div>
 
-                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                    <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                         <div>
-                          <label className="block text-[11.5px] text-[var(--muted)] mb-1">在线判定窗口（分钟）</label>
+                          <label className="block text-[12px] text-[var(--muted)] mb-1">在线判定窗口（分钟）</label>
                           <input
                             type="number"
                             min="1"
@@ -1929,7 +1912,7 @@ export function AdminDrawer({
 
                     <button
                       type="submit"
-                      className="h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] font-medium cursor-pointer"
+                      className="press h-9 px-4 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] font-medium cursor-pointer"
                     >
                       保存全局设置
                     </button>
@@ -1937,21 +1920,21 @@ export function AdminDrawer({
 
                   {/* Group Token */}
                   {tokensData && (
-                    <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-2.5">
+                    <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[var(--fg)]">全组通用推送 Token</span>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setRevealGroupTok((v) => !v)}
-                            className="h-7 px-2 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] text-[var(--muted)] inline-flex items-center gap-1 cursor-pointer"
+                            className="h-7 px-2 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] text-[var(--muted)] inline-flex items-center gap-1 cursor-pointer"
                           >
                             {revealGroupTok ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                           </button>
                           <button
                             type="button"
                             onClick={() => copyText('group', tokensData.group_token)}
-                            className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
+                            className="h-7 px-2.5 rounded-md border border-[var(--line)] bg-[var(--card)] text-[12px] inline-flex items-center gap-1 cursor-pointer"
                           >
                             {copiedKey === 'group' ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
                             复制
@@ -1959,7 +1942,7 @@ export function AdminDrawer({
                           <button
                             type="button"
                             onClick={handleRotateGroupToken}
-                            className="h-7 px-2.5 rounded-md border border-[var(--amber)]/40 bg-[var(--amber-soft)] text-[var(--amber)] text-[11.5px] inline-flex items-center gap-1 cursor-pointer"
+                            className="h-7 px-2.5 rounded-md border border-[var(--amber)]/40 bg-[var(--amber-soft)] text-[var(--amber)] text-[12px] inline-flex items-center gap-1 cursor-pointer"
                           >
                             <RefreshCw className="w-3 h-3" />
                             轮换
@@ -1973,7 +1956,7 @@ export function AdminDrawer({
                   )}
 
                   {/* Per-User Tokens */}
-                  <div className="rounded-xl border border-[var(--separator)] bg-[var(--bg)]/50 p-4 space-y-3">
+                  <div className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
                     <div>
                       <div className="font-medium text-[var(--fg)]">使用人专属推送 Token（推荐：导入后多台设备自动归人）</div>
                       <p className="text-[11px] text-[var(--faint)] mt-0.5">
@@ -1990,7 +1973,7 @@ export function AdminDrawer({
                               type="button"
                               onClick={() => copyText('fresh-cli', freshToken.linux_import_command)}
                               title="复制完整导入命令，可直接粘贴到 Linux / SSH 终端回车执行，也可粘贴到 macOS 一键导入"
-                              className="px-2.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer hover:opacity-92 transition-opacity"
+                              className="press px-2.5 py-0.5 rounded bg-[var(--fg)] text-[var(--bg)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer hover:opacity-92 transition-opacity"
                             >
                               {copiedKey === 'fresh-cli' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                               复制导入命令
@@ -2014,7 +1997,7 @@ export function AdminDrawer({
                             </button>
                           </div>
                         </div>
-                        <pre className="block font-mono text-[11.5px] bg-[var(--card)] rounded px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
+                        <pre className="block font-mono text-[12px] bg-[var(--card)] rounded px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--fg)]">
                           {freshToken.linux_import_command}
                         </pre>
                         <div className="text-[11px] text-[var(--secondary)] space-y-0.5">
@@ -2047,7 +2030,7 @@ export function AdminDrawer({
                       <button
                         type="submit"
                         disabled={!newTokenName.trim()}
-                        className="h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                        className="press h-8 px-3 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         生成
@@ -2066,7 +2049,7 @@ export function AdminDrawer({
                                 <span className="font-medium truncate">{tok.name}</span>
                                 <code className="text-[11px] text-[var(--faint)]">{tok.token_prefix}</code>
                                 {tok.revoked_at && (
-                                  <span className="px-1.5 py-0.5 rounded bg-[var(--red-soft)] text-[var(--red)] text-[10px]">
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--red-soft)] text-[var(--red)] text-[11px]">
                                     已吊销
                                   </span>
                                 )}
@@ -2080,7 +2063,7 @@ export function AdminDrawer({
                               <button
                                 type="button"
                                 onClick={() => handleRevokeToken(tok.id, tok.name)}
-                                className="h-7 px-2.5 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[11.5px] text-[var(--muted)] hover:text-[var(--red)] cursor-pointer shrink-0"
+                                className="h-7 px-2.5 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[12px] text-[var(--muted)] hover:text-[var(--red)] cursor-pointer shrink-0"
                               >
                                 吊销
                               </button>
@@ -2098,7 +2081,7 @@ export function AdminDrawer({
                       <button
                         type="button"
                         onClick={loadAllAdminData}
-                        className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                        className="text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
                       >
                         刷新日志
                       </button>
@@ -2110,7 +2093,7 @@ export function AdminDrawer({
                         {events.map((ev) => (
                           <div
                             key={ev.event_id}
-                            className="px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px] tabular-nums"
+                            className="px-3.5 py-2 flex items-center justify-between gap-2 text-[12px] tabular-nums"
                           >
                             <div className="min-w-0 truncate">
                               <span className="font-medium text-[var(--fg)]">{ev.device_name}</span>
@@ -2129,7 +2112,6 @@ export function AdminDrawer({
             </div>
           </>
         )}
-      </aside>
-    </div>
+    </OverlayShell>
   );
 }

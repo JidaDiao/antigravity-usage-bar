@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { SeriesBucket, UsageSeries } from '../types/api';
+import { SegmentedControl } from './ui/SegmentedControl';
 import {
   formatCompactAxis,
   formatExact,
@@ -81,6 +82,23 @@ export function TrendChart({
     return Math.ceil(count / 7);
   }, [series.buckets.length]);
 
+  // Re-run the grow-in whenever the scope changes, not on silent refreshes of the same scope.
+  const animKey = `${series.unit}-${series.buckets[0]?.key ?? ''}-${series.buckets.length}-${effectiveMode}`;
+  // Few buckets (e.g. early in the week) get chunkier bars instead of slivers in a wide void.
+  const bucketCount = series.buckets.length;
+  const barMaxWidth = bucketCount <= 7 ? 56 : bucketCount <= 14 ? 34 : bucketCount <= 31 ? 22 : 14;
+
+  const legendItems = useMemo(() => {
+    if (effectiveMode === 'composition') {
+      return [
+        { key: 'input', name: '输入', color: 'var(--tok-input)' },
+        { key: 'output', name: '输出', color: 'var(--tok-output)' },
+        { key: 'cache', name: '缓存', color: 'var(--tok-cache)' },
+      ];
+    }
+    return entities.map((e) => ({ key: e.key, name: e.name, color: memberColorVar(e.color) }));
+  }, [effectiveMode, entities]);
+
   const unitLabel =
     series.unit === 'hour' ? '按小时走势' : series.unit === 'week' ? '按周走势' : '按日走势';
 
@@ -137,35 +155,21 @@ export function TrendChart({
               )}
             </>
           ) : (
-            <span className="text-[var(--muted)]">{unitLabel}（悬停柱条检视明细）</span>
+            <span className="text-[var(--muted)]">{unitLabel} · 悬停或点按柱子查看当天明细</span>
           )}
         </div>
 
         {allowEntityStack && entities.length > 0 && (
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--segment-track)] border border-[var(--line)]">
-            <button
-              type="button"
-              onClick={() => setMode('entity')}
-              className={`px-2 py-0.5 rounded-[5px] text-[11.5px] transition-colors cursor-pointer ${
-                effectiveMode === 'entity'
-                  ? 'bg-[var(--segment-thumb)] text-[var(--fg)] font-medium'
-                  : 'text-[var(--muted)] hover:text-[var(--fg)]'
-              }`}
-            >
-              {entityStackLabel}
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('composition')}
-              className={`px-2 py-0.5 rounded-[5px] text-[11.5px] transition-colors cursor-pointer ${
-                effectiveMode === 'composition'
-                  ? 'bg-[var(--segment-thumb)] text-[var(--fg)] font-medium'
-                  : 'text-[var(--muted)] hover:text-[var(--fg)]'
-              }`}
-            >
-              入/出/缓构成
-            </button>
-          </div>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="堆叠方式"
+            options={[
+              { key: 'entity', label: entityStackLabel },
+              { key: 'composition', label: '入 / 出 / 缓' },
+            ]}
+            value={effectiveMode}
+            onChange={(key) => setMode(key as ChartStackMode)}
+          />
         )}
       </div>
 
@@ -186,7 +190,7 @@ export function TrendChart({
           >
             {[1, 0.5, 0].map((ratio) => (
               <div key={ratio} className="flex items-center gap-2">
-                <span className="w-9 text-right text-[10.5px] text-[var(--faint)] tabular-nums shrink-0">
+                <span className="w-9 text-right text-[11px] text-[var(--faint)] tabular-nums shrink-0">
                   {maxTotal > 0 ? formatCompactAxis(maxTotal * ratio) : ratio === 0 ? '0' : ''}
                 </span>
                 <div
@@ -199,7 +203,7 @@ export function TrendChart({
           </div>
 
           {/* Bars */}
-          <div className="relative flex items-end gap-[3px] sm:gap-[5px]" style={{ height }}>
+          <div key={animKey} className="relative flex items-end gap-[3px] sm:gap-[6px]" style={{ height }}>
             {series.buckets.map((bucket, idx) => {
               const isHovered = hoveredIdx === idx;
               const dimmed = hoveredIdx !== null && !isHovered;
@@ -242,17 +246,19 @@ export function TrendChart({
                   className="group relative flex-1 h-full flex flex-col justify-end items-center focus:outline-none cursor-pointer"
                 >
                   <div
-                    className={`absolute inset-x-[-1px] inset-y-0 rounded-md transition-colors ${
+                    className={`absolute inset-x-[-1px] inset-y-0 rounded-[8px] transition-colors duration-200 ${
                       isHovered ? 'bg-[var(--hover)]' : ''
                     }`}
                   />
                   {bucket.total_tokens > 0 ? (
                     <div
-                      className={`relative w-full max-w-[26px] rounded-t-[4px] overflow-hidden flex flex-col-reverse transition-all duration-300 ${
-                        dimmed ? 'opacity-40' : 'opacity-100'
+                      className={`bar-grow relative w-full rounded-t-[6px] rounded-b-[2px] overflow-hidden flex flex-col-reverse gap-[1.5px] transition-[opacity,height] duration-300 ${
+                        dimmed ? 'opacity-35' : 'opacity-100'
                       }`}
                       style={{
                         height: `${Math.max(pct, 2.5)}%`,
+                        maxWidth: barMaxWidth,
+                        ['--i' as string]: idx,
                       }}
                     >
                       {segments.map((seg) => (
@@ -268,7 +274,8 @@ export function TrendChart({
                     </div>
                   ) : (
                     <div
-                      className={`relative w-full max-w-[26px] h-[2px] rounded-full ${
+                      style={{ maxWidth: barMaxWidth }}
+                      className={`relative w-full h-[2px] rounded-full ${
                         bucket.is_future ? 'bg-[var(--separator)]/45' : 'bg-[var(--separator)]'
                       }`}
                     />
@@ -279,7 +286,7 @@ export function TrendChart({
           </div>
 
           {/* X-axis tick labels */}
-          <div className="flex items-start gap-[3px] sm:gap-[5px] mt-1.5 h-4">
+          <div className="flex items-start gap-[3px] sm:gap-[6px] mt-2 h-4">
             {series.buckets.map((bucket, idx) => {
               const showLabel =
                 idx === 0 ||
@@ -289,8 +296,8 @@ export function TrendChart({
                 <div key={bucket.key} className="flex-1 flex flex-col items-center min-w-0">
                   {showLabel && (
                     <span
-                      className={`text-[10.5px] tabular-nums whitespace-nowrap ${
-                        bucket.is_current ? 'text-[var(--accent)] font-medium' : 'text-[var(--faint)]'
+                      className={`text-[11px] tabular-nums whitespace-nowrap ${
+                        bucket.is_current ? 'text-[var(--fg)] font-semibold' : 'text-[var(--faint)]'
                       }`}
                     >
                       {bucket.label}
@@ -300,6 +307,17 @@ export function TrendChart({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {series.buckets.length > 0 && legendItems.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-11 text-[12px] text-[var(--muted)]">
+          {legendItems.map((item) => (
+            <span key={item.key} className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-[3px]" style={{ backgroundColor: item.color }} />
+              {item.name}
+            </span>
+          ))}
         </div>
       )}
     </div>

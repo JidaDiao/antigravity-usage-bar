@@ -1,107 +1,133 @@
 @import "tailwindcss";
 
+/* Theme toggling is class-based (see lib/theme.ts), so align Tailwind's dark: variant with it. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Visual world: "共享电量 / Shared Battery".
+ * Warm paper ground + ink text; the subscription quota is a battery the group shares.
+ * Every component reads these tokens, so the palette lives here only.
+ */
 :root {
   color-scheme: light;
-  --bg: #f4f4f6;
-  --card: #ffffff;
+  --bg: #f6f4ef;
+  --bg-tint: #efebe3;
+  --card: #fffefb;
   --card-elevated: #ffffff;
-  --line: #e3e3e8;
-  --separator: #ececf0;
-  --fg: #1c1c21;
-  --secondary: #4b4b53;
-  --muted: #74747c;
-  --faint: #8e8e97;
+  --line: #e6e1d6;
+  --separator: #eeeae2;
+  --fg: #1b1a17;
+  --secondary: #47443d;
+  --muted: #6c685f;
+  --faint: #857f73;
   --accent: #4f46e5;
   --accent-fg: #ffffff;
-  --accent-soft: #eeedfd;
-  --segment-track: #e6e6eb;
+  --accent-soft: #ecebfb;
+  --segment-track: #ece8df;
   --segment-thumb: #ffffff;
   --tok-input: #4f46e5;
-  --tok-output: #10b981;
-  --tok-cache: #cdd0f6;
-  --fam-gemini: #0284c7;
-  --fam-claude: #d97757;
-  --fam-gpt: #10a37f;
-  --fam-other: #64748b;
-  --green: #189a58;
-  --green-soft: rgba(24, 154, 88, 0.12);
-  --amber: #b45309;
-  --amber-soft: rgba(180, 83, 9, 0.12);
-  --red: #d64545;
-  --red-soft: rgba(214, 69, 69, 0.12);
-  --hover: rgba(0, 0, 0, 0.035);
-  --shadow-card: 0 1px 2px rgba(15, 15, 20, 0.04), 0 8px 24px -12px rgba(15, 15, 20, 0.08);
-  --shadow-drawer: -12px 0 36px rgba(15, 15, 20, 0.12);
+  --tok-output: #12a27a;
+  --tok-cache: #d6d3f2;
+  --fam-gemini: #2e8bd8;
+  --fam-claude: #e0714e;
+  --fam-gpt: #12a27a;
+  --fam-other: #6b7280;
+  --green: #138a59;
+  --green-soft: rgba(19, 138, 89, 0.11);
+  --amber: #b25d09;
+  --amber-soft: rgba(217, 140, 30, 0.14);
+  --red: #cf4036;
+  --red-soft: rgba(207, 64, 54, 0.11);
+  --hover: rgba(70, 52, 20, 0.04);
+  --tank-shell: #d9d3c6;
+  --tank-empty: #f3f0e9;
+  --shadow-card: 0 1px 2px rgba(60, 45, 20, 0.05), 0 14px 34px -20px rgba(60, 45, 20, 0.2);
+  --shadow-pop: 0 2px 6px rgba(60, 45, 20, 0.08), 0 22px 48px -18px rgba(60, 45, 20, 0.28);
+  --shadow-drawer: -24px 0 60px -12px rgba(60, 45, 20, 0.22);
+  --overlay: rgba(36, 30, 20, 0.32);
 
-  /* Semantic member chart palette (light mode - high contrast) */
+  /* Member palette (light): saturated but soft enough for large fills. */
   --mc-indigo: #4f46e5;
-  --mc-sky: #0284c7;
-  --mc-emerald: #059669;
-  --mc-coral: #d97757;
-  --mc-amber: #d97706;
-  --mc-violet: #7c3aed;
-  --mc-rose: #e11d48;
-  --mc-teal: #0d9488;
-  --mc-blue: #2563eb;
-  --mc-orange: #ea580c;
-  --mc-cyan: #0891b2;
-  --mc-lime: #65a30d;
-  --mc-fuchsia: #c026d3;
-  --mc-slate: #475569;
-  --mc-pink: #db2777;
-  --mc-yellow: #ca8a04;
+  --mc-sky: #2e8bd8;
+  --mc-emerald: #12a27a;
+  --mc-coral: #e0714e;
+  --mc-amber: #d4920f;
+  --mc-violet: #7c5ce0;
+  --mc-rose: #df4f74;
+  --mc-teal: #0f978b;
+  --mc-blue: #3a6be0;
+  --mc-orange: #e5762c;
+  --mc-cyan: #1594b3;
+  --mc-lime: #67a11f;
+  --mc-fuchsia: #be48c7;
+  --mc-slate: #5b6472;
+  --mc-pink: #d95a9b;
+  --mc-yellow: #c39d12;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dur-fast: 140ms;
+  --dur-base: 240ms;
+  --dur-slow: 420ms;
 }
 
 .dark {
   color-scheme: dark;
-  --bg: #1a1a1e;
-  --card: #232327;
-  --card-elevated: #28282d;
-  --line: #333339;
-  --separator: #2c2c32;
-  --fg: #ededf1;
-  --secondary: #b9b9c1;
-  --muted: #9c9ca6;
-  --faint: #80808a;
-  --accent: #a5b4fc;
-  --accent-fg: #16161b;
-  --accent-soft: #2b2c47;
-  --segment-track: rgba(255, 255, 255, 0.05);
-  --segment-thumb: rgba(255, 255, 255, 0.13);
-  --tok-input: #a5b4fc;
-  --tok-output: #6ee7b7;
-  --tok-cache: #4a4b70;
-  --fam-gemini: #7dd3fc;
-  --fam-claude: #f4a688;
-  --fam-gpt: #6ee7b7;
-  --fam-other: #94a3b8;
-  --green: #6fd99b;
-  --green-soft: rgba(111, 217, 155, 0.14);
-  --amber: #f2b544;
-  --amber-soft: rgba(242, 181, 68, 0.15);
-  --red: #f28b82;
-  --red-soft: rgba(242, 139, 130, 0.16);
-  --hover: rgba(255, 255, 255, 0.045);
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px -16px rgba(0, 0, 0, 0.65);
-  --shadow-drawer: -18px 0 48px rgba(0, 0, 0, 0.6);
+  --bg: #141311;
+  --bg-tint: #1a1916;
+  --card: #1d1c19;
+  --card-elevated: #252420;
+  --line: #34312b;
+  --separator: #2a2824;
+  --fg: #f2efe8;
+  --secondary: #cbc6bb;
+  --muted: #a6a194;
+  --faint: #8d877b;
+  --accent: #a9a4ff;
+  --accent-fg: #17161a;
+  --accent-soft: #2b2944;
+  --segment-track: rgba(255, 246, 228, 0.055);
+  --segment-thumb: rgba(255, 246, 228, 0.13);
+  --tok-input: #a9a4ff;
+  --tok-output: #5fd6a8;
+  --tok-cache: #46436e;
+  --fam-gemini: #7cc1f5;
+  --fam-claude: #f5a385;
+  --fam-gpt: #5fd6a8;
+  --fam-other: #a3a9b5;
+  --green: #6bd69c;
+  --green-soft: rgba(107, 214, 156, 0.13);
+  --amber: #f2b64a;
+  --amber-soft: rgba(242, 182, 74, 0.14);
+  --red: #f38c80;
+  --red-soft: rgba(243, 140, 128, 0.15);
+  --hover: rgba(255, 246, 228, 0.045);
+  --tank-shell: #4a463e;
+  --tank-empty: #242320;
+  --shadow-card: 0 1px 0 rgba(255, 246, 228, 0.035) inset, 0 16px 36px -20px rgba(0, 0, 0, 0.7);
+  --shadow-pop: 0 1px 0 rgba(255, 246, 228, 0.05) inset, 0 24px 56px -16px rgba(0, 0, 0, 0.75);
+  --shadow-drawer: -24px 0 60px -10px rgba(0, 0, 0, 0.65);
+  --overlay: rgba(0, 0, 0, 0.5);
 
-  /* Semantic member chart palette (dark mode - luminous graphite-safe pastels) */
-  --mc-indigo: #a5b4fc;
-  --mc-sky: #7dd3fc;
-  --mc-emerald: #6ee7b7;
-  --mc-coral: #f4a688;
-  --mc-amber: #f2b544;
-  --mc-violet: #c4b5fd;
-  --mc-rose: #fda4af;
-  --mc-teal: #5eead4;
-  --mc-blue: #93c5fd;
-  --mc-orange: #fdba74;
-  --mc-cyan: #67e8f9;
-  --mc-lime: #bef264;
-  --mc-fuchsia: #f0abfc;
-  --mc-slate: #94a3b8;
-  --mc-pink: #f9a8d4;
-  --mc-yellow: #fde047;
+  /* Member palette (dark): luminous pastels that stay legible on warm charcoal. */
+  --mc-indigo: #a9a4ff;
+  --mc-sky: #7cc1f5;
+  --mc-emerald: #5fd6a8;
+  --mc-coral: #f5a385;
+  --mc-amber: #f2b64a;
+  --mc-violet: #c3b2ff;
+  --mc-rose: #f7a0b4;
+  --mc-teal: #5ad8ca;
+  --mc-blue: #93b8ff;
+  --mc-orange: #fdb77a;
+  --mc-cyan: #6fdcf0;
+  --mc-lime: #bde471;
+  --mc-fuchsia: #eca8f3;
+  --mc-slate: #a3a9b5;
+  --mc-pink: #f6a6cf;
+  --mc-yellow: #f3d55b;
 }
 
 * {
@@ -114,39 +140,117 @@ body {
   padding: 0;
   background-color: var(--bg);
   color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  text-rendering: optimizeLegibility;
+  -webkit-tap-highlight-color: transparent;
 }
 
+body {
+  transition: background-color var(--dur-slow) var(--ease-out), color var(--dur-slow) var(--ease-out);
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+}
+
+@layer components {
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Display numerals: big readouts use the display cut with slightly tighter tracking. */
+.num-display {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.025em;
 }
 
 .panel-card {
   background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: 18px;
   box-shadow: var(--shadow-card);
+  transition: background-color var(--dur-slow) var(--ease-out), border-color var(--dur-slow) var(--ease-out);
 }
 
 .panel-input {
   background: var(--segment-track);
   border: 1px solid var(--line);
   color: var(--fg);
-  border-radius: 8px;
+  border-radius: 10px;
   outline: none;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease;
 }
 
 .panel-input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.panel-input:focus-visible {
+  outline: none;
+}
+
+.panel-input[aria-invalid="true"]:focus {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
 }
 
 .panel-input::placeholder {
   color: var(--faint);
 }
+
+/* Tactile press feedback for buttons; children carry no motion so hover targets stay put. */
+.press {
+  transition: transform var(--dur-fast) var(--ease-out), background-color var(--dur-fast) ease,
+    color var(--dur-fast) ease, border-color var(--dur-fast) ease, opacity var(--dur-fast) ease;
+}
+.press:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Icon button used across headers and drawers. */
+.icon-btn {
+  height: 2.25rem;
+  width: 2.25rem;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  background: var(--card);
+  cursor: pointer;
+}
+.icon-btn:hover {
+  color: var(--fg);
+  border-color: var(--tank-shell);
+}
+
+/* Section headings share one scale. */
+.section-title {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+
+}
+
+/* ---------- Keyframes ---------- */
 
 @keyframes spin-slow {
   from {
@@ -158,13 +262,378 @@ body {
 }
 
 .animate-spin-once {
-  animation: spin-slow 650ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: spin-slow 650ms var(--ease-out);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Battery charge: the drawn-down portion is revealed left to right (clip-path keeps corners crisp). */
+@keyframes tank-fill {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+/* Low-charge breathing glow on the tank shell. */
+@keyframes tank-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--red-soft);
+  }
+  50% {
+    box-shadow: 0 0 0 5px var(--red-soft);
+  }
+}
+
+@keyframes bar-grow {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(2px);
+  }
+}
+
+@keyframes online-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  80%,
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+@keyframes value-flash {
+  from {
+    background-color: var(--accent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+@keyframes drawer-in-right {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes drawer-out-right {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes sheet-in-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes sheet-out-down {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modal-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@layer components {
+/* ---------- Motion utilities ---------- */
+
+.anim-rise {
+  animation: rise-in var(--dur-slow) var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+
+.anim-pop {
+  animation: pop-in 180ms var(--ease-out) both;
+  transform-origin: top right;
+}
+
+.anim-fade {
+  animation: fade-in var(--dur-base) var(--ease-out) both;
+}
+
+.anim-shake {
+  animation: shake 380ms var(--ease-out);
+}
+
+.anim-flash {
+  animation: value-flash 1200ms var(--ease-out);
+  border-radius: 8px;
+}
+
+.tank-seg {
+  animation: tank-fill 900ms var(--ease-out) both;
+  animation-delay: calc(140ms + var(--i, 0) * 110ms);
+}
+
+/* Projected-use ghost: hatched, so it reads as "not yet" rather than real usage. */
+.tank-ghost {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--faint) 26%, transparent) 0 4px,
+    transparent 4px 8px
+  );
+  border: 1.5px dashed color-mix(in srgb, var(--faint) 70%, transparent);
+  animation: fade-in 500ms var(--ease-out) both;
+  animation-delay: calc(700ms + var(--i, 0) * 110ms);
+}
+
+.tank-low {
+  animation: tank-breathe 2.4s var(--ease-in-out) infinite;
+}
+
+.bar-grow {
+  transform-origin: bottom center;
+  animation: bar-grow 520ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 22ms);
+}
+
+.online-dot {
+  position: relative;
+}
+.online-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--green);
+  animation: online-ping 2.2s var(--ease-out) infinite;
+}
+
+.skeleton {
+  background: linear-gradient(90deg, var(--segment-track) 25%, var(--separator) 37%, var(--segment-track) 63%);
+  background-size: 400% 100%;
+  animation: shimmer 1.6s ease infinite;
+  border-radius: 10px;
+}
+
+/* Smooth width changes for progress fills (data refresh, range switches). */
+.fill-transition {
+  transition: width 520ms var(--ease-out), background-color var(--dur-base) ease;
+}
+
+/* Collapsible region using grid rows so height animates without measuring. */
+.collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 280ms var(--ease-out), opacity 220ms var(--ease-out);
+  opacity: 0;
+}
+.collapse-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.collapse-grid > * {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Drawer / sheet / modal shells (state driven by data-state on the element). */
+.overlay-layer {
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  animation: fade-in 260ms var(--ease-out) both;
+}
+.overlay-layer[data-state="closing"] {
+  animation: fade-out 200ms var(--ease-exit) both;
+}
+
+.drawer-panel {
+  /* backwards (not both) so the sheet's drag handle can set transform after entry */
+  animation: drawer-in-right 340ms var(--ease-out) backwards;
+}
+.drawer-panel[data-state="closing"] {
+  animation: drawer-out-right 210ms var(--ease-exit) both;
+}
+
+.modal-panel {
+  animation: modal-in 300ms var(--ease-out) both;
+}
+.modal-panel[data-state="closing"] {
+  animation: modal-out 170ms var(--ease-exit) both;
+}
+
+@media (max-width: 639px) {
+  .drawer-panel {
+    animation-name: sheet-in-up;
+  }
+  .drawer-panel[data-state="closing"] {
+    animation-name: sheet-out-down;
+  }
+}
+
+/* Horizontal scrolling rail for segmented controls on narrow screens. */
+.scroll-rail {
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.scroll-rail::-webkit-scrollbar {
+  display: none;
+}
+@media (max-width: 639px) {
+  /* Fade the trailing edge so it's obvious more filters scroll into view. */
+  .scroll-rail {
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+}
+
+}
+
+@layer components {
+/* Reduced motion: drop spatial movement, keep opacity/colour feedback. */
+@media (prefers-reduced-motion: reduce) {
+  .anim-rise,
+  .anim-pop,
+  .modal-panel,
+  .modal-panel[data-state="closing"] {
+    animation-name: fade-in;
+  }
+  .modal-panel[data-state="closing"] {
+    animation-name: fade-out;
+  }
+  .drawer-panel {
+    animation: fade-in 160ms ease both !important;
+  }
+  .drawer-panel[data-state="closing"] {
+    animation: fade-out 120ms ease both !important;
+  }
+  .tank-seg,
+  .bar-grow {
+    animation: fade-in 200ms ease both;
+  }
+  .tank-low,
+  .online-dot::after,
+  .skeleton {
+    animation: none;
+  }
+  .anim-shake {
+    animation: none;
+  }
+  .press:active:not(:disabled) {
+    transform: none;
+  }
+  .fill-transition,
+  .collapse-grid {
+    transition-duration: 1ms;
+  }
+}
+
 }
 
 /* Refined subtle scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -172,7 +641,10 @@ body {
 ::-webkit-scrollbar-thumb {
   background: var(--line);
   border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--faint);
+  background-clip: content-box;
 }

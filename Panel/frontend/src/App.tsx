@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle } from 'lucide-react';
 import { api, ApiError } from './lib/api';
 import { useTheme } from './lib/theme';
 import type {
@@ -16,7 +15,10 @@ import type {
 import { LoginGate } from './components/LoginGate';
 import { ViewerIdentityGate } from './components/ViewerIdentityGate';
 import { ViewerDashboard } from './components/ViewerDashboard';
-import { HeaderBar } from './components/HeaderBar';
+import { HeaderBar, RANGE_OPTIONS, type PendingItem } from './components/HeaderBar';
+import { QuotaChargeStrip, type ChargeSource } from './components/QuotaCharge';
+import { ShortcutsDialog } from './components/ShortcutsDialog';
+import { DashboardSkeleton } from './components/ui/Skeleton';
 import { OverviewHero } from './components/OverviewHero';
 import { MemberLeaderboard } from './components/MemberLeaderboard';
 import { PoolLeaderboard } from './components/PoolLeaderboard';
@@ -72,6 +74,7 @@ export default function App() {
   const [setupOpen, setSetupOpen] = useState<boolean>(false);
   const [adminOpen, setAdminOpen] = useState<boolean>(false);
   const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('devices');
+  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
 
   const overviewReqIdRef = useRef(0);
   const myReqIdRef = useRef(0);
@@ -203,10 +206,20 @@ export default function App() {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'u' || e.key === 'U') {
+      // Leave shortcuts alone while a drawer or dialog owns the keyboard.
+      if (document.querySelector('[role="dialog"]')) return;
+      const key = e.key.toLowerCase();
+      if (key === 'u') {
         setCompact((c) => !c);
-      } else if (e.key === 'r' || e.key === 'R') {
+      } else if (key === 'r') {
         fetchActiveData(false);
+      } else if (key === 'v') {
+        setViewMode((m) => (m === 'users' ? 'pools' : 'users'));
+      } else if (e.key === '?') {
+        setShortcutsOpen(true);
+      } else if (/^[1-7]$/.test(e.key)) {
+        const opt = RANGE_OPTIONS[Number(e.key) - 1];
+        if (opt) setRange(opt.key);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -276,12 +289,13 @@ export default function App() {
   if (bootError) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="panel-card p-6 max-w-sm text-center space-y-3">
-          <p className="text-[14px] font-medium text-[var(--red)]">{bootError}</p>
+        <div className="panel-card p-6 max-w-sm text-center space-y-3 anim-rise">
+          <p className="text-[15px] font-semibold text-[var(--fg)]">暂时连不上看板服务</p>
+          <p className="text-[13px] text-[var(--muted)]">{bootError}</p>
           <button
             type="button"
             onClick={checkAuth}
-            className="h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-[13px] font-medium cursor-pointer"
+            className="press h-10 px-4 rounded-[12px] bg-[var(--fg)] text-[var(--bg)] text-[13px] font-semibold cursor-pointer"
           >
             重试连接
           </button>
@@ -292,8 +306,9 @@ export default function App() {
 
   if (!auth) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-[13px] text-[var(--muted)]">
-        正在加载看板…
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-[13px] text-[var(--muted)]">
+        <span className="h-2 w-24 rounded-full skeleton" />
+        正在连接看板…
       </div>
     );
   }
@@ -352,18 +367,19 @@ export default function App() {
           onRefresh={() => fetchMyDashboard(false)}
           onOpenSetup={() => setSetupOpen(true)}
           onSwitchViewerUser={handleSwitchViewerUser}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
           onToggleTheme={toggleTheme}
           onLogout={handleLogout}
         />
 
-        <main className="flex-1 max-w-[1120px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
+        <main className="flex-1 max-w-[1120px] w-full mx-auto px-4 sm:px-6 pt-3 pb-12 space-y-4">
           {loadError && (
-            <div className="rounded-xl border border-[var(--red)]/30 bg-[var(--red-soft)] px-4 py-2.5 text-[12.5px] text-[var(--red)] flex items-center justify-between gap-2">
+            <div className="anim-rise rounded-[14px] bg-[var(--red-soft)] px-4 py-3 text-[13px] text-[var(--red)] flex items-center justify-between gap-2" role="alert">
               <span>{loadError}</span>
               <button
                 type="button"
                 onClick={() => fetchMyDashboard(false)}
-                className="underline cursor-pointer shrink-0"
+                className="press h-7 px-3 rounded-[8px] bg-[var(--card)] font-medium cursor-pointer shrink-0"
               >
                 重试
               </button>
@@ -379,13 +395,12 @@ export default function App() {
               onOpenSetup={() => setSetupOpen(true)}
             />
           ) : (
-            <div className="panel-card p-12 text-center text-[13px] text-[var(--muted)]">
-              加载中…
-            </div>
+            <DashboardSkeleton />
           )}
         </main>
 
         <SetupGuideModal open={setupOpen} onClose={() => setSetupOpen(false)} />
+        <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       </div>
     );
   }
@@ -398,6 +413,43 @@ export default function App() {
   const unassignedDevicesCount = overview?.fleet.unassigned_device_count ?? 0;
   const unassignedAccountsCount = overview?.fleet.unassigned_account_count ?? 0;
   const tierMismatchCount = overview?.fleet.tier_mismatch_count ?? 0;
+
+  const pendingItems: PendingItem[] = [];
+  if (unassignedDevicesCount > 0) {
+    pendingItems.push({
+      key: 'devices',
+      label: `${unassignedDevicesCount} 台设备待认领使用人`,
+      actionLabel: '认领',
+      onAction: () => openAdminTab('devices'),
+    });
+  }
+  if (unassignedAccountsCount > 0) {
+    pendingItems.push({
+      key: 'accounts',
+      label: `${unassignedAccountsCount} 个账号待归入订阅池`,
+      actionLabel: '归池',
+      onAction: () => openAdminTab('accounts'),
+    });
+  }
+  if (tierMismatchCount > 0) {
+    pendingItems.push({
+      key: 'tiers',
+      label: `${tierMismatchCount} 个账号套餐与池档位不符`,
+      actionLabel: '核对',
+      onAction: () => openAdminTab('accounts'),
+    });
+  }
+
+  const chargeSources: ChargeSource[] = (overview?.pools ?? []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    color: p.color,
+    planType: p.plan_type,
+    weeklyQuota: p.weekly_quota,
+    liveQuota: p.live_quota,
+    quotaWeekly: p.quota_weekly,
+    tokensWeek: p.tokens_week,
+  }));
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -423,68 +475,41 @@ export default function App() {
         onToggleCompact={() => setCompact((c) => !c)}
         onRefresh={() => fetchOverview(false)}
         onOpenSetup={() => setSetupOpen(true)}
+        pendingItems={pendingItems}
         onOpenAdmin={() =>
           openAdminTab(
             unassignedDevicesCount > 0 ? 'devices' : unassignedAccountsCount > 0 ? 'accounts' : 'pools'
           )
         }
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
       />
 
-      <main className="flex-1 max-w-[1220px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
+      <main className="flex-1 max-w-[1220px] w-full mx-auto px-4 sm:px-6 pt-3 pb-12 space-y-4">
         {loadError && (
-          <div className="rounded-xl border border-[var(--red)]/30 bg-[var(--red-soft)] px-4 py-2.5 text-[12.5px] text-[var(--red)] flex items-center justify-between gap-2">
+          <div className="anim-rise rounded-[14px] bg-[var(--red-soft)] px-4 py-3 text-[13px] text-[var(--red)] flex items-center justify-between gap-2" role="alert">
             <span>{loadError}</span>
             <button
               type="button"
               onClick={() => fetchOverview(false)}
-              className="underline cursor-pointer shrink-0"
+              className="press h-7 px-3 rounded-[8px] bg-[var(--card)] font-medium cursor-pointer shrink-0"
             >
               重试
             </button>
           </div>
         )}
 
-        {/* Unassigned Devices / Accounts / Tier Mismatch Banner */}
-        {overview && (unassignedDevicesCount > 0 || unassignedAccountsCount > 0 || tierMismatchCount > 0) && (
-          <div className="rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/50 px-4 py-2.5 text-[12.5px] text-[var(--amber)] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>
-                待核对配置：
-                {unassignedDevicesCount > 0 && <strong> {unassignedDevicesCount} 台设备待认领使用人</strong>}
-                {unassignedDevicesCount > 0 && (unassignedAccountsCount > 0 || tierMismatchCount > 0) && '，'}
-                {unassignedAccountsCount > 0 && <strong> {unassignedAccountsCount} 个账号待归入主账号池</strong>}
-                {unassignedAccountsCount > 0 && tierMismatchCount > 0 && '，'}
-                {tierMismatchCount > 0 && <strong> {tierMismatchCount} 个账号实测套餐与池档位不符</strong>}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {unassignedDevicesCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => openAdminTab('devices')}
-                  className="px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--amber)]/40 text-[11.5px] font-medium hover:bg-[var(--hover)] cursor-pointer"
-                >
-                  认领设备
-                </button>
-              )}
-              {(unassignedAccountsCount > 0 || tierMismatchCount > 0) && (
-                <button
-                  type="button"
-                  onClick={() => openAdminTab('accounts')}
-                  className="px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--amber)]/40 text-[11.5px] font-medium hover:bg-[var(--hover)] cursor-pointer"
-                >
-                  {tierMismatchCount > 0 && unassignedAccountsCount === 0 ? '核对套餐档位' : '配置账号归池'}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
         {overview ? (
           <>
+            <QuotaChargeStrip
+              sources={chargeSources}
+              nowMs={nowMs}
+              compact={compact}
+              onOpenPool={setSelectedPoolId}
+              onSelectUser={setSelectedUserId}
+            />
+
             <OverviewHero
               data={overview}
               viewMode={viewMode}
@@ -534,9 +559,7 @@ export default function App() {
             />
           </>
         ) : (
-          <div className="panel-card p-12 text-center text-[13px] text-[var(--muted)]">
-            加载中…
-          </div>
+          <DashboardSkeleton />
         )}
       </main>
 
@@ -571,6 +594,7 @@ export default function App() {
       />
 
       <SetupGuideModal open={setupOpen} onClose={() => setSetupOpen(false)} />
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <AdminDrawer
         open={adminOpen}
