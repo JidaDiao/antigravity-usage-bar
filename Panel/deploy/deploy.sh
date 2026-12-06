@@ -85,14 +85,16 @@ cp "$PANEL_DIR/deploy/nginx-panel.conf.example" "$STAGE_DIR/deploy/nginx-panel.c
 TARBALL="$STAGE_DIR/antigravity-panel.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$STAGE_DIR" backend frontend deploy
 
-echo "==> Uploading bundle to $SSH_TARGET:$REMOTE_DIR..."
-run_ssh "$SSH_TARGET" 'cat > /tmp/antigravity-panel.tar.gz' < "$TARBALL"
-
-echo "==> Installing and restarting antigravity-panel on remote host..."
-run_ssh "$SSH_TARGET" bash -s -- "$REMOTE_DIR" "$DOMAIN" <<'REMOTE'
+echo "==> Uploading and installing antigravity-panel on $SSH_TARGET:$REMOTE_DIR..."
+REMOTE_SCRIPT="$(cat <<'REMOTE'
 set -euo pipefail
 REMOTE_DIR="$1"
 DOMAIN="$2"
+INSTALL_SCRIPT="/tmp/agy-panel-install.sh"
+TAR_TMP="/tmp/antigravity-panel.tar.gz"
+trap 'rm -f "$TAR_TMP" "$INSTALL_SCRIPT"' EXIT
+
+cat > "$TAR_TMP"
 
 id -u agypanel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin agypanel
 mkdir -p "$REMOTE_DIR/data" /var/www/certbot
@@ -115,8 +117,8 @@ PY
 fi
 
 rm -rf "$REMOTE_DIR/backend/app" "$REMOTE_DIR/frontend/dist"
-tar --warning=no-unknown-keyword -xzf /tmp/antigravity-panel.tar.gz -C "$REMOTE_DIR"
-rm -f /tmp/antigravity-panel.tar.gz
+tar --warning=no-unknown-keyword -xzf "$TAR_TMP" -C "$REMOTE_DIR"
+rm -f "$TAR_TMP"
 
 if [ ! -d "$REMOTE_DIR/venv" ]; then
   python3 -m venv "$REMOTE_DIR/venv"
@@ -169,5 +171,8 @@ if [ "$HEALTH_OK" != "1" ]; then
   exit 1
 fi
 REMOTE
+)"
+REMOTE_B64="$(printf '%s\n' "$REMOTE_SCRIPT" | base64 | tr -d '\n')"
+run_ssh "$SSH_TARGET" "sh -c 'printf %s \"$REMOTE_B64\" | base64 -d > /tmp/agy-panel-install.sh && exec bash /tmp/agy-panel-install.sh \"\$1\" \"\$2\"' _ $(printf '%q' "$REMOTE_DIR") $(printf '%q' "$DOMAIN")" < "$TARBALL"
 
 echo "==> Done! Verify https://$DOMAIN/api/v1/health"
