@@ -40,12 +40,12 @@ Authorization: Bearer <optional-token>
 
 | HTTP 状态码 | 客户端判定 | 客户端行为 |
 | --- | --- | --- |
-| `200`–`299`（如 `200 OK` / `202 Accepted` / `204 No Content`） | **成功** | 记录最近成功时间，重置连续失败计数与退避周期；不强制要求响应体格式 |
+| `200`–`299`（如 `200 OK` / `202 Accepted` / `204 No Content`） | **成功** | 记录最近成功时间，重置连续失败计数与退避周期；若响应 JSON 中携带 `policy` 对象（见第 8 节），客户端原子落盘到本地策略缓存并按需调整同步周期 |
 | `401` / `403` | **鉴权失败** | 在状态中明确标记鉴权错误，进入指数退避 |
 | `3xx` | **失败（拒绝重定向）** | 提示检查服务器地址是否为最终 URL，进入指数退避 |
 | `4xx` / `5xx` / 网络超时 | **失败** | 记录状态码与服务端错误信息，进入指数退避 |
 
-- **错误详情透传**：当服务端返回非 `2xx` 时，建议返回类似 `{"error": "invalid token"}` 或 `{"message": "..."}` 的简短 JSON（或纯文本）。客户端会读取前 16 KB，优先提取 `error` / `message` 字段（截断至 200 字符）展示在 macOS 设置页或 `agy-usage sync status` 中。
+- **错误详情透传**：当服务端返回非 `2xx` 时，建议返回类似 `{"error": "invalid token"}`、`{"message": "..."}` 或 FastAPI 标准的 `{"detail": "..."}`（含 422 校验错误时的 `detail` 数组）的简短 JSON（或纯文本）。客户端会读取前 16 KB，优先提取 `error` / `message` / `detail` 字段（截断至 200 字符）展示在 macOS 设置页或 `agy-usage sync status` 中。
 - **失败退避策略**：设用户配置的周期为 `I` 分钟（可选 `1 / 5 / 15 / 30 / 60`，默认 `5`）。连续失败第 `k` 次（`k >= 1`）后，下次调度间隔为 `min(I * 2^k, 60)` 分钟。用户手动点击「立即推送」或修改配置后立即清零退避计数。
 
 ---
@@ -538,3 +538,100 @@ agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&toke
 
 - **macOS**：支持在「设置 → 远程推送」点 **「一键导入」**（自动识别剪贴板或展开粘贴框），也支持通过浏览器点击 `agy-sync://v1?...` 直接唤起面板并在用户确认后导入推送。
 - **Linux CLI**：支持 `agy-usage sync import '<agy-sync://v1?...>' --push`（同样支持 `--file <path>` 或标准输入管道）以及 `agy-usage sync export` 导出当前配置链接。
+
+---
+
+## 8. 预算策略响应与主动检查（`policy` & `GET /api/v1/quota/check`）
+
+为支持客户端全局 Hook 本机熔断（仅覆盖普通会话），服务端在保持请求体 Schema v1 向后兼容的前提下，于 `POST /api/v1/usage/push` 的 `200 OK` 响应体中新增可选字段，并提供轻量查询接口：
+
+### 8.1 `POST /api/v1/usage/push` 响应扩展
+
+```json
+{
+  "ok": true,
+  "event_id": "550e8400-e29b-41d4-a716-446655440000",
+  "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
+  "user_id": 2,
+  "member_id": 2,
+  "account_id": 1,
+  "duplicate": false,
+  "stale": false,
+  "hourly_upserted": 4,
+  "daily_upserted": 2,
+  "policy": {
+    "policy_schema_version": 1,
+    "policy_id": "9f2a1d3b4c5e6f70",
+    "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
+    "guard_enabled": true,
+    "allowed": false,
+    "decision": "block",
+    "fail_mode": "open",
+    "scope_note": "自定义预算本机拦截（仅覆盖普通会话）",
+    "highest_ratio": 1.042,
+    "suggested_sync_interval_seconds": 60,
+    "issued_at": "2026-12-06T10:15:00+08:00",
+    "expires_at": "2026-12-06T10:25:00+08:00",
+    "ttl_seconds": 600,
+    "user_message": "已达到拼车预算「MacBook 本周预算」（本周）上限：52.10M / 50.00M Tokens，已自动暂停本机普通会话调用。",
+    "matched_rule": {
+      "id": 3,
+      "name": "MacBook 本周预算",
+      "scope_type": "device",
+      "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
+      "user_id": null,
+      "account_id": null,
+      "pool_id": null,
+      "window_kind": "week",
+      "window_label": "本周",
+      "metric": "total_tokens",
+      "metric_label": "总 Tokens",
+      "action": "block",
+      "warn_ratio": 0.8,
+      "used": 52100000,
+      "limit": 50000000,
+      "ratio": 1.042,
+      "status": "exceeded",
+      "reset_at": "2026-12-07T00:00:00+08:00"
+    },
+    "evaluations": []
+  }
+}
+```
+
+#### `policy` 字段说明
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `policy_schema_version` | `integer` | 策略格式版本号，当前为 `1` |
+| `policy_id` | `string` | 基于设备上下文与当前评估结果生成的 16 位十六进制指纹 |
+| `device_id` | `string` | 策略对应的目标设备 ID |
+| `guard_enabled` | `boolean` | 服务端全局本机拦截开关状态 |
+| `allowed` | `boolean` | 本次评估是否允许继续普通会话（`guard_enabled=false` 时恒为 `true`） |
+| `decision` | `string` | `"allow"` \| `"warn"` \| `"block"` \| `"disabled"` |
+| `fail_mode` | `string` | 客户端缓存缺失或过期时的兜底策略：`"open"`（放行）或 `"closed"`（拦截） |
+| `scope_note` | `string` | 作用域说明（仅覆盖普通会话） |
+| `highest_ratio` | `number` | 命中的所有启用规则中的最高消耗比例（保留 4 位小数） |
+| `suggested_sync_interval_seconds` | `integer \| null` | 临近或超过阈值时建议客户端临时提频的同步间隔（秒）；无需提频或全局停用时为 `null` |
+| `issued_at` | `string` (ISO-8601) | 策略签发时间 |
+| `expires_at` | `string` (ISO-8601) | 策略过期时间（`issued_at + ttl_seconds`） |
+| `ttl_seconds` | `integer` | 策略缓存有效期（秒，默认 `600`） |
+| `user_message` | `string \| null` | 触发预警或拦截时展示给终端用户的中文提示（`5h` 窗口显示 `预计 HH:MM 窗口滚动`） |
+| `matched_rule` | `object \| null` | 优先级最高的命中规则详情（结构与 `evaluations` 元素一致） |
+| `evaluations` | `array<object>` | 当前设备命中的所有已启用规则的评估明细列表 |
+
+- `stale`：当客户端乱序上报了 `usage.generated_at` 早于服务端已应用快照的旧数据时为 `true`；服务端保留已有高水位账目（仅记审计日志 `stale_ignored`），仍返回 `200 OK` 与最新 `policy`。
+- `policy`：旧版客户端可安全忽略；新版客户端在 `200`–`299` 时原子落盘至 `~/.gemini/antigravity-usage/quota-policy.json`，若 `suggested_sync_interval_seconds` 非空且低于当前周期则自动临时提频；仅当 `policy` 尚未过期且大于 0 时提频生效，服务端返回成功响应但未携带 `policy` 时客户端会重置临时提频。
+
+### 8.2 `GET /api/v1/quota/check`
+
+- **用途**：客户端手动刷新或切号后主动拉取最新 `policy`，无需重新全量扫描日志推送。
+- **URL 推导规则**：客户端基于已配置的 `push_url` 去除末尾 `/` 后推导检查端点：
+  - 若 `push_url` 以 `/api/v1/usage/push` 结尾，替换该后缀为 `/api/v1/quota/check`（保留反向代理路径前缀，如 `https://host/proxy/api/v1/usage/push` → `https://host/proxy/api/v1/quota/check`）；
+  - 若 `push_url` 路径中包含 `/api/v1/` 或等于 `/api/v1`，保留其 `/api/v1` 前缀并拼接 `/quota/check`；
+  - 其他自定义根路径则回退为 `<origin>/api/v1/quota/check`，并附加 `?device_id=<url_encoded_device_id>`。
+- **参数**：Query `device_id=<uuid>`（或请求头 `X-Device-Id: <uuid>`）；两者均未提供时返回 `400 Bad Request`。
+- **鉴权与越权隔离**：复用 `Authorization: Bearer <token>`（缺少或无效 Token 返回 `401 Unauthorized`）。
+  - 若使用绑定特定使用人的 Token（`bound_user_id` 非空）：仅允许查询归属该使用人的设备；**无论目标设备归属他人还是不存在，统一返回 `403 Forbidden`**（避免暴露设备是否存在）。
+  - 若使用全组通用 Token（`bound_user_id` 为空）：可查询任意已建档设备；设备不存在时返回 `404 Not Found`。
+- **响应**：`{"ok": true, "policy": { ... }}`。

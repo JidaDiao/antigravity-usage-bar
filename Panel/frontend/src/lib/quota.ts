@@ -53,6 +53,29 @@ export function shortFamilyLabel(label: string): string {
   return label;
 }
 
+/** Maximum accepted token quota rule limit matching safe JS integer range and backend cap. */
+export const MAX_QUOTA_RULE_LIMIT = 9_000_000_000_000_000;
+
+/**
+ * Parse a human-friendly token limit string (e.g. `500000`, `500K`, `50M`, `1.5B`)
+ * into a positive safe integer bounded by `MAX_QUOTA_RULE_LIMIT`.
+ */
+export function parseTokenLimitInput(raw: string): number | null {
+  const cleaned = raw.trim().replaceAll(',', '').toUpperCase();
+  if (!cleaned) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*([KMB]?)$/.exec(cleaned);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = match[2];
+  const mult = unit === 'B' ? 1_000_000_000 : unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1;
+  const val = Math.round(num * mult);
+  if (!Number.isSafeInteger(val) || val <= 0 || val > MAX_QUOTA_RULE_LIMIT) {
+    return null;
+  }
+  return val;
+}
+
 /** Human duration without the "后重置" suffix, e.g. `3天5小时`, `2小时10分`, `25分钟`. */
 export function formatDurationZh(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return '';

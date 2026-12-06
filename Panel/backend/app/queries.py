@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from app.db import get_app_settings
 from app.pricing import classify_quota_family, estimate_api_cost_usd, quota_bucket_family
+from app.quota_policy import get_user_guard_summary
 from app.security import mask_email
 from app.tiers import check_tier_mismatch, infer_account_plan_type
 
@@ -3610,6 +3611,7 @@ def build_viewer_personal_dashboard(
         "devices": my_devices,
         "models": my_models,
         "sources": my_sources,
+        "guard_summary": get_user_guard_summary(conn, user_id=user_id, tz=tz, now=current),
     }
 
 

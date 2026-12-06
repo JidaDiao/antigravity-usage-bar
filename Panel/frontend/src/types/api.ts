@@ -8,6 +8,12 @@ export type AccountRole = 'primary' | 'family_member' | 'standalone' | 'unknown'
 export type PoolPlanType = 'ultra_20x' | 'ultra_5x' | 'ultra' | 'pro' | 'free' | 'custom';
 export type ViewMode = 'users' | 'pools';
 export type HistoryReattribMode = 'future_only' | 'backfill_unassigned' | 'reassign_all';
+export type GuardFailMode = 'open' | 'closed';
+export type QuotaRuleScopeType = 'device' | 'user' | 'account' | 'pool' | 'user_pool';
+export type QuotaRuleWindowKind = '5h' | 'today' | 'week' | 'month';
+export type QuotaRuleMetric = 'total_tokens' | 'weighted_usage';
+export type QuotaRuleAction = 'warn' | 'block';
+export type GuardDecision = 'disabled' | 'allow' | 'warn' | 'block';
 
 export interface ViewerUserIdentity {
   id: number;
@@ -449,6 +455,30 @@ export interface UserDetailResponse {
   sources: SourceBreakdownItem[];
 }
 
+export interface ViewerGuardRuleItem {
+  id: number;
+  name: string;
+  scope_type: QuotaRuleScopeType;
+  scope_label: string;
+  window_kind: QuotaRuleWindowKind;
+  window_label: string;
+  metric: QuotaRuleMetric;
+  action: QuotaRuleAction;
+  used: number;
+  limit: number;
+  ratio: number;
+  status: QuotaLevel;
+  reset_at: string;
+}
+
+export interface ViewerGuardSummary {
+  guard_enabled: boolean;
+  status: GuardDecision;
+  highest_ratio: number;
+  scope_note: string;
+  rules: ViewerGuardRuleItem[];
+}
+
 export interface PoolDetailResponse {
   pool: {
     id: number;
@@ -561,6 +591,7 @@ export interface ViewerPersonalDashboardResponse {
   devices: DeviceItem[];
   models: ModelBreakdownItem[];
   sources: SourceBreakdownItem[];
+  guard_summary?: ViewerGuardSummary;
 }
 
 export interface SetupGuideResponse {
@@ -586,6 +617,11 @@ export interface AdminSettings {
   group_monthly_token_limit: number | null;
   online_threshold_minutes: number;
   expose_group_token_to_viewers: boolean;
+  guard_enabled: boolean;
+  guard_policy_ttl_seconds: number;
+  guard_fast_sync_ratio: number;
+  guard_fast_sync_interval_seconds: number;
+  guard_fail_mode: GuardFailMode;
   group_ingest_token: string;
   group_ingest_token_preview: string;
   updated_at: string;
@@ -681,6 +717,37 @@ export interface AdminDeviceItem {
   last_received_at: string;
   last_trigger: string;
   is_online: boolean;
+  guard_status?: GuardDecision | null;
+  guard_highest_ratio?: number | null;
+  guard_matched_rule_name?: string | null;
+  last_policy_issued_at?: string | null;
+}
+
+export interface QuotaRuleItem {
+  id: number;
+  name: string;
+  scope_type: QuotaRuleScopeType;
+  scope_label: string;
+  target_label: string;
+  device_id: string | null;
+  user_id: number | null;
+  account_id: number | null;
+  pool_id: number | null;
+  window_kind: QuotaRuleWindowKind;
+  window_label: string;
+  metric: QuotaRuleMetric;
+  metric_label: string;
+  limit: number;
+  warn_ratio: number;
+  action: QuotaRuleAction;
+  enabled: boolean;
+  note: string | null;
+  used: number;
+  ratio: number;
+  status: QuotaLevel;
+  reset_at: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface PushTokenItem {
@@ -715,4 +782,4 @@ export interface IngestEventItem {
   account_email: string | null;
 }
 
-export type AdminTab = 'devices' | 'pools' | 'accounts' | 'users' | 'settings';
+export type AdminTab = 'devices' | 'pools' | 'accounts' | 'users' | 'guard' | 'settings';

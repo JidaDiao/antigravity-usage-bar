@@ -9,9 +9,11 @@ import {
   GitMerge,
   Layers,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Users,
@@ -30,9 +32,15 @@ import type {
   AdminUserItem,
   CostCurrency,
   CostSplitMode,
+  GuardFailMode,
   HistoryReattribMode,
   IngestEventItem,
   PoolPlanType,
+  QuotaRuleAction,
+  QuotaRuleItem,
+  QuotaRuleMetric,
+  QuotaRuleScopeType,
+  QuotaRuleWindowKind,
   Role,
 } from '../types/api';
 import {
@@ -42,6 +50,7 @@ import {
   planTypeLabel,
   relativeTime,
 } from '../lib/format';
+import { parseTokenLimitInput } from '../lib/quota';
 import { OverlayShell } from './ui/OverlayShell';
 
 interface AdminDrawerProps {
@@ -73,6 +82,7 @@ export function AdminDrawer({
   const [devices, setDevices] = useState<AdminDeviceItem[]>([]);
   const [tokensData, setTokensData] = useState<AdminTokensResponse | null>(null);
   const [events, setEvents] = useState<IngestEventItem[]>([]);
+  const [quotaRules, setQuotaRules] = useState<QuotaRuleItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -132,6 +142,35 @@ export function AdminDrawer({
   const [newViewerPw, setNewViewerPw] = useState('');
   const [newAdminPw, setNewAdminPw] = useState('');
 
+  // Guard global & rule drafts
+  const [guardEnabled, setGuardEnabled] = useState(false);
+  const [guardFailMode, setGuardFailMode] = useState<GuardFailMode>('open');
+  const [guardTtlSeconds, setGuardTtlSeconds] = useState('600');
+  const [guardFastSyncPct, setGuardFastSyncPct] = useState('85');
+  const [guardFastSyncPctInitial, setGuardFastSyncPctInitial] = useState('85');
+  const [guardFastSyncInterval, setGuardFastSyncInterval] = useState('60');
+
+  const [newRuleName, setNewRuleName] = useState('');
+  const [newRuleScope, setNewRuleScope] = useState<QuotaRuleScopeType>('device');
+  const [newRuleDeviceId, setNewRuleDeviceId] = useState('');
+  const [newRuleUserId, setNewRuleUserId] = useState('');
+  const [newRuleAccountId, setNewRuleAccountId] = useState('');
+  const [newRulePoolId, setNewRulePoolId] = useState('');
+  const [newRuleWindow, setNewRuleWindow] = useState<QuotaRuleWindowKind>('week');
+  const [newRuleMetric, setNewRuleMetric] = useState<QuotaRuleMetric>('total_tokens');
+  const [newRuleLimitText, setNewRuleLimitText] = useState('50M');
+  const [newRuleWarnPct, setNewRuleWarnPct] = useState('80');
+  const [newRuleAction, setNewRuleAction] = useState<QuotaRuleAction>('warn');
+
+  const [editingRuleId, setEditingRuleId] = useState<number | null>(null);
+  const [editRuleName, setEditRuleName] = useState('');
+  const [editRuleWindow, setEditRuleWindow] = useState<QuotaRuleWindowKind>('week');
+  const [editRuleMetric, setEditRuleMetric] = useState<QuotaRuleMetric>('total_tokens');
+  const [editRuleLimitText, setEditRuleLimitText] = useState('');
+  const [editRuleWarnPct, setEditRuleWarnPct] = useState('80');
+  const [editRuleAction, setEditRuleAction] = useState<QuotaRuleAction>('warn');
+  const [editRuleEnabled, setEditRuleEnabled] = useState(true);
+
   // Token drafts
   const [newTokenName, setNewTokenName] = useState('');
   const [newTokenUserId, setNewTokenUserId] = useState('');
@@ -153,6 +192,12 @@ export function AdminDrawer({
       setRevealGroupTok(false);
       setEditingUserId(null);
       setEditingPoolId(null);
+      setEditingRuleId(null);
+      setNewRuleName('');
+      setNewRuleDeviceId('');
+      setNewRuleUserId('');
+      setNewRuleAccountId('');
+      setNewRulePoolId('');
       setAdminPassword('');
       setAuthError(null);
       setOnlyUnassignedDevices(false);
@@ -199,7 +244,7 @@ export function AdminDrawer({
   const loadAllAdminData = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, u, p, a, d, t, e] = await Promise.all([
+      const [s, u, p, a, d, t, e, qr] = await Promise.all([
         api.getAdminSettings(),
         api.getAdminUsers(),
         api.getAdminPools(),
@@ -207,6 +252,7 @@ export function AdminDrawer({
         api.getAdminDevices(),
         api.getAdminTokens(),
         api.getAdminEvents(40),
+        api.getAdminQuotaRules(),
       ]);
       setSettings(s);
       setGroupName(s.group_name);
@@ -218,12 +264,20 @@ export function AdminDrawer({
       setGroupMonthlyLimit(s.group_monthly_token_limit !== null ? String(s.group_monthly_token_limit) : '');
       setOnlineMinutes(String(s.online_threshold_minutes));
       setExposeGroupToken(s.expose_group_token_to_viewers);
+      setGuardEnabled(s.guard_enabled);
+      setGuardFailMode(s.guard_fail_mode);
+      setGuardTtlSeconds(String(s.guard_policy_ttl_seconds));
+      const fastPctStr = String(Math.round((s.guard_fast_sync_ratio ?? 0.85) * 100));
+      setGuardFastSyncPct(fastPctStr);
+      setGuardFastSyncPctInitial(fastPctStr);
+      setGuardFastSyncInterval(String(s.guard_fast_sync_interval_seconds));
       setUsers(u.users);
       setPools(p.pools);
       setAccounts(a.accounts);
       setDevices(d.devices);
       setTokensData(t);
       setEvents(e.events);
+      setQuotaRules(qr.rules);
     } catch (err) {
       flash('err', err instanceof ApiError ? err.message : '加载管理数据失败');
     } finally {
@@ -674,6 +728,208 @@ export function AdminDrawer({
     }
   };
 
+  // --- Guard Handlers ---
+  const formatLimitDraft = (limit: number): string => {
+    if (limit % 1_000_000_000 === 0) return `${limit / 1_000_000_000}B`;
+    if (limit % 1_000_000 === 0) return `${limit / 1_000_000}M`;
+    if (limit % 1_000 === 0) return `${limit / 1_000}K`;
+    return String(limit);
+  };
+
+  const handleSaveGuardSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    const ttl = Number(guardTtlSeconds);
+    const ratioPct = Number(guardFastSyncPct);
+    const interval = Number(guardFastSyncInterval);
+    if (!Number.isInteger(ttl) || ttl < 60 || ttl > 86400) {
+      flash('err', '缓存有效期需为 60 ~ 86400 秒');
+      return;
+    }
+    if (!Number.isInteger(ratioPct) || ratioPct < 50 || ratioPct > 100) {
+      flash('err', '加速同步水位需为 50 ~ 100 之间的整数百分比');
+      return;
+    }
+    if (!Number.isInteger(interval) || interval < 15 || interval > 300) {
+      flash('err', '临近提频间隔需为 15 ~ 300 秒');
+      return;
+    }
+    const fastSyncRatio =
+      guardFastSyncPct === guardFastSyncPctInitial && settings?.guard_fast_sync_ratio !== undefined
+        ? settings.guard_fast_sync_ratio
+        : Number((ratioPct / 100).toFixed(2));
+    try {
+      await api.updateAdminSettings({
+        guard_enabled: guardEnabled,
+        guard_fail_mode: guardFailMode,
+        guard_policy_ttl_seconds: ttl,
+        guard_fast_sync_ratio: fastSyncRatio,
+        guard_fast_sync_interval_seconds: interval,
+      });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', '已保存本机拦截全局策略');
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '保存本机拦截策略失败');
+    }
+  };
+
+  const handleCreateQuotaRule = async (e: FormEvent) => {
+    e.preventDefault();
+    const name = newRuleName.trim();
+    if (!name) {
+      flash('err', '请填写规则名称');
+      return;
+    }
+    const limitVal = parseTokenLimitInput(newRuleLimitText);
+    if (limitVal === null) {
+      flash('err', 'Token 上限格式无效或超出安全上限，可填数字或如 50M / 500K');
+      return;
+    }
+    const warnPct = Number(newRuleWarnPct);
+    if (!Number.isInteger(warnPct) || warnPct < 1 || warnPct > 100) {
+      flash('err', '预警百分比需为 1 ~ 100 之间的整数');
+      return;
+    }
+
+    const payload: Parameters<typeof api.createAdminQuotaRule>[0] = {
+      name,
+      scope_type: newRuleScope,
+      window_kind: newRuleWindow,
+      metric: newRuleMetric,
+      limit_value: limitVal,
+      warn_ratio: Number((warnPct / 100).toFixed(2)),
+      action: newRuleAction,
+      enabled: true,
+    };
+
+    if (newRuleScope === 'device') {
+      if (!newRuleDeviceId) {
+        flash('err', '请选择目标设备');
+        return;
+      }
+      payload.device_id = newRuleDeviceId;
+    } else if (newRuleScope === 'user') {
+      if (!newRuleUserId) {
+        flash('err', '请选择目标成员');
+        return;
+      }
+      payload.user_id = Number(newRuleUserId);
+    } else if (newRuleScope === 'account') {
+      if (!newRuleAccountId) {
+        flash('err', '请选择目标账号');
+        return;
+      }
+      payload.account_id = Number(newRuleAccountId);
+    } else if (newRuleScope === 'pool') {
+      if (!newRulePoolId) {
+        flash('err', '请选择目标订阅池');
+        return;
+      }
+      payload.pool_id = Number(newRulePoolId);
+    } else if (newRuleScope === 'user_pool') {
+      if (!newRuleUserId || !newRulePoolId) {
+        flash('err', '请同时选择成员与订阅池');
+        return;
+      }
+      payload.user_id = Number(newRuleUserId);
+      payload.pool_id = Number(newRulePoolId);
+    }
+
+    try {
+      await api.createAdminQuotaRule(payload);
+      setNewRuleName('');
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已创建预算规则「${name}」`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '创建预算规则失败');
+    }
+  };
+
+  const startEditRule = (rule: QuotaRuleItem) => {
+    setEditingRuleId(rule.id);
+    setEditRuleName(rule.name);
+    setEditRuleWindow(rule.window_kind);
+    setEditRuleMetric(rule.metric);
+    setEditRuleLimitText(formatLimitDraft(rule.limit));
+    setEditRuleWarnPct(String(Math.round(rule.warn_ratio * 100)));
+    setEditRuleAction(rule.action);
+    setEditRuleEnabled(rule.enabled);
+  };
+
+  const handleSaveRule = async (e: FormEvent, ruleId: number) => {
+    e.preventDefault();
+    const name = editRuleName.trim();
+    if (!name) {
+      flash('err', '请填写规则名称');
+      return;
+    }
+    const limitVal = parseTokenLimitInput(editRuleLimitText);
+    if (limitVal === null) {
+      flash('err', 'Token 上限格式无效或超出安全上限，可填数字或如 50M / 500K');
+      return;
+    }
+    const warnPct = Number(editRuleWarnPct);
+    if (!Number.isInteger(warnPct) || warnPct < 1 || warnPct > 100) {
+      flash('err', '预警百分比需为 1 ~ 100 之间的整数');
+      return;
+    }
+    try {
+      await api.updateAdminQuotaRule(ruleId, {
+        name,
+        window_kind: editRuleWindow,
+        metric: editRuleMetric,
+        limit_value: limitVal,
+        warn_ratio: Number((warnPct / 100).toFixed(2)),
+        action: editRuleAction,
+        enabled: editRuleEnabled,
+      });
+      setEditingRuleId(null);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已更新规则「${name}」`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '更新规则失败');
+    }
+  };
+
+  const handleToggleRuleAction = async (rule: QuotaRuleItem) => {
+    const nextAction: QuotaRuleAction = rule.action === 'block' ? 'warn' : 'block';
+    try {
+      await api.updateAdminQuotaRule(rule.id, { action: nextAction });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', nextAction === 'block' ? `已将「${rule.name}」设为本机拦截` : `已将「${rule.name}」降级为仅预警`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '切换动作失败');
+    }
+  };
+
+  const handleToggleRuleEnabled = async (rule: QuotaRuleItem) => {
+    try {
+      await api.updateAdminQuotaRule(rule.id, { enabled: !rule.enabled });
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', !rule.enabled ? `已启用「${rule.name}」` : `已停用「${rule.name}」`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '切换状态失败');
+    }
+  };
+
+  const handleDeleteQuotaRule = async (rule: QuotaRuleItem) => {
+    if (!window.confirm(`确定删除预算规则「${rule.name}」吗？此操作不可撤销。`)) {
+      return;
+    }
+    try {
+      await api.deleteAdminQuotaRule(rule.id);
+      await loadAllAdminData();
+      onDataChanged();
+      flash('ok', `已删除规则「${rule.name}」`);
+    } catch (err) {
+      flash('err', err instanceof ApiError ? err.message : '删除规则失败');
+    }
+  };
+
   // --- Settings & Token handlers ---
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
@@ -873,6 +1129,12 @@ export function AdminDrawer({
                     icon: Users,
                   },
                   {
+                    id: 'guard',
+                    label: `本机拦截 (${quotaRules.filter((r) => r.enabled).length})`,
+                    badge: 0,
+                    icon: ShieldAlert,
+                  },
+                  {
                     id: 'settings',
                     label: '设置与密钥',
                     badge: 0,
@@ -989,6 +1251,28 @@ export function AdminDrawer({
                                     title="该设备历史累计观测到多个不同 Google 账号，如预期为一机一号请核对是否曾误切号"
                                   >
                                     历史含 {dev.distinct_account_count} 个账号
+                                  </span>
+                                )}
+                                {dev.guard_status && dev.guard_status !== 'disabled' && (
+                                  <span
+                                    className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${
+                                      dev.guard_status === 'block'
+                                        ? 'bg-[var(--red-soft)] text-[var(--red)]'
+                                        : dev.guard_status === 'warn'
+                                        ? 'bg-[var(--amber-soft)] text-[var(--amber)]'
+                                        : 'bg-[var(--green-soft)] text-[var(--green)]'
+                                    }`}
+                                    title={
+                                      dev.guard_matched_rule_name
+                                        ? `命中规则：${dev.guard_matched_rule_name}`
+                                        : '最近下发的本机预算策略状态'
+                                    }
+                                  >
+                                    {dev.guard_status === 'block'
+                                      ? '已拦截'
+                                      : dev.guard_status === 'warn'
+                                      ? '预警'
+                                      : '放行'}
                                   </span>
                                 )}
                               </div>
@@ -1782,8 +2066,459 @@ export function AdminDrawer({
                     })}
                   </div>
                 </div>
+              ) : tab === 'guard' ? (
+                /* ================= TAB 5: QUOTA GUARD ================= */
+                <div className="space-y-5 text-[12.5px]">
+                  <div className="rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/35 px-3.5 py-2.5 text-[12px] text-[var(--secondary)] space-y-1">
+                    <div className="font-medium text-[var(--fg)] flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5 text-[var(--amber)]" />
+                      能力边界：自定义 Token 预算本机拦截（仅覆盖普通会话）
+                    </div>
+                    <p className="text-[11.5px] text-[var(--muted)] leading-relaxed">
+                      通过客户端全局 Hook 在桌面 App / CLI 普通会话发起前拦截超额请求（属熟人防君子自律机制；子代理工作流暂未纳入）。
+                      其中 <code>5h</code> 窗口按「近 5 个整点小时」桶统计，与 Google 原生配额相互独立。
+                    </p>
+                  </div>
+
+                  {/* Global Guard Settings */}
+                  <form onSubmit={handleSaveGuardSettings} className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-medium text-[var(--fg)]">全局本机拦截总开关与同步参数</div>
+                        <div className="text-[11px] text-[var(--faint)]">
+                          总开关关闭时，面板仍计算水位供预览，但不会向任何客户端下发熔断指令
+                        </div>
+                      </div>
+                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={guardEnabled}
+                          onChange={(e) => setGuardEnabled(e.target.checked)}
+                          className="accent-[var(--accent)] w-4 h-4"
+                        />
+                        <span className="font-medium text-[var(--fg)]">
+                          {guardEnabled ? '已启用策略裁决' : '暂未启用'}
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">断网 / 缓存过期兜底</label>
+                        <select
+                          value={guardFailMode}
+                          onChange={(e) => setGuardFailMode(e.target.value as GuardFailMode)}
+                          className="panel-input w-full h-8 px-2 text-[12px]"
+                        >
+                          <option value="open">放行并告警（Fail-Open）</option>
+                          <option value="closed">保守拦截（Fail-Closed）</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">策略缓存有效期（秒）</label>
+                        <input
+                          type="number"
+                          min="60"
+                          max="86400"
+                          value={guardTtlSeconds}
+                          onChange={(e) => setGuardTtlSeconds(e.target.value)}
+                          className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">提频触发水位（%）</label>
+                        <input
+                          type="number"
+                          min="50"
+                          max="100"
+                          step="1"
+                          value={guardFastSyncPct}
+                          onChange={(e) => setGuardFastSyncPct(e.target.value)}
+                          className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">临近超额同步间隔（秒）</label>
+                        <input
+                          type="number"
+                          min="15"
+                          max="300"
+                          value={guardFastSyncInterval}
+                          onChange={(e) => setGuardFastSyncInterval(e.target.value)}
+                          className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="press h-8 px-3.5 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium cursor-pointer"
+                    >
+                      保存全局拦截设置
+                    </button>
+                  </form>
+
+                  {/* Create Rule Form */}
+                  <form onSubmit={handleCreateQuotaRule} className="rounded-[14px] bg-[var(--bg-tint)] p-4 space-y-3">
+                    <div className="font-medium text-[var(--fg)]">新增预算规则（默认「仅预警」，确认后再切换「本机拦截」）</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        placeholder="规则名称，如：小王本周拼车份额"
+                        value={newRuleName}
+                        onChange={(e) => setNewRuleName(e.target.value)}
+                        className="panel-input h-8 px-2.5 text-[12px]"
+                      />
+                      <select
+                        value={newRuleScope}
+                        onChange={(e) => {
+                          setNewRuleScope(e.target.value as QuotaRuleScopeType);
+                          setNewRuleDeviceId('');
+                          setNewRuleUserId('');
+                          setNewRuleAccountId('');
+                          setNewRulePoolId('');
+                        }}
+                        className="panel-input h-8 px-2 text-[12px]"
+                      >
+                        <option value="device">按单台设备（device）</option>
+                        <option value="user">按使用人（user）</option>
+                        <option value="user_pool">按使用人在订阅池份额（user_pool）</option>
+                        <option value="account">按 Google 账号（account）</option>
+                        <option value="pool">按整座订阅池（pool）</option>
+                      </select>
+                    </div>
+
+                    {/* Target selectors */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {newRuleScope === 'device' && (
+                        <select
+                          value={newRuleDeviceId}
+                          onChange={(e) => setNewRuleDeviceId(e.target.value)}
+                          className="panel-input h-8 px-2 text-[12px] sm:col-span-2"
+                        >
+                          <option value="">选择目标设备…</option>
+                          {devices.map((d) => (
+                            <option key={d.device_id} value={d.device_id}>
+                              {d.display_name} ({d.user_name ?? '待分配'})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {(newRuleScope === 'user' || newRuleScope === 'user_pool') && (
+                        <select
+                          value={newRuleUserId}
+                          onChange={(e) => setNewRuleUserId(e.target.value)}
+                          className={`panel-input h-8 px-2 text-[12px] ${newRuleScope === 'user' ? 'sm:col-span-2' : ''}`}
+                        >
+                          <option value="">选择使用人…</option>
+                          {users.map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {(newRuleScope === 'pool' || newRuleScope === 'user_pool') && (
+                        <select
+                          value={newRulePoolId}
+                          onChange={(e) => setNewRulePoolId(e.target.value)}
+                          className={`panel-input h-8 px-2 text-[12px] ${newRuleScope === 'pool' ? 'sm:col-span-2' : ''}`}
+                        >
+                          <option value="">选择订阅池…</option>
+                          {pools.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {newRuleScope === 'account' && (
+                        <select
+                          value={newRuleAccountId}
+                          onChange={(e) => setNewRuleAccountId(e.target.value)}
+                          className="panel-input h-8 px-2 text-[12px] sm:col-span-2"
+                        >
+                          <option value="">选择 Google 账号…</option>
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.display_name} ({a.email})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">统计窗口</label>
+                        <select
+                          value={newRuleWindow}
+                          onChange={(e) => setNewRuleWindow(e.target.value as QuotaRuleWindowKind)}
+                          className="panel-input w-full h-8 px-2 text-[12px]"
+                        >
+                          <option value="5h">近 5 个整点小时</option>
+                          <option value="today">今日</option>
+                          <option value="week">本周</option>
+                          <option value="month">本月</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">计算口径</label>
+                        <select
+                          value={newRuleMetric}
+                          onChange={(e) => setNewRuleMetric(e.target.value as QuotaRuleMetric)}
+                          className="panel-input w-full h-8 px-2 text-[12px]"
+                        >
+                          <option value="total_tokens">总 Tokens</option>
+                          <option value="weighted_usage">加权 Tokens (1:4:0.1)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">上限（支持 K/M/B）</label>
+                        <input
+                          type="text"
+                          value={newRuleLimitText}
+                          onChange={(e) => setNewRuleLimitText(e.target.value)}
+                          placeholder="如 50M"
+                          className="panel-input w-full h-8 px-2.5 text-[12px] tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--muted)] mb-1">触发动作</label>
+                        <select
+                          value={newRuleAction}
+                          onChange={(e) => setNewRuleAction(e.target.value as QuotaRuleAction)}
+                          className="panel-input w-full h-8 px-2 text-[12px]"
+                        >
+                          <option value="warn">仅预警（默认）</option>
+                          <option value="block">超额本机拦截</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--faint)]">
+                        <span>常用预设：</span>
+                        {['10M', '50M', '100M', '300M'].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setNewRuleLimitText(preset)}
+                            className="px-2 py-0.5 rounded border border-[var(--line)] hover:border-[var(--accent)] text-[var(--secondary)] cursor-pointer"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                        <span className="ml-2">预警水位</span>
+                        <input
+                          type="number"
+                          min="1"
+                          max="100"
+                          step="1"
+                          value={newRuleWarnPct}
+                          onChange={(e) => setNewRuleWarnPct(e.target.value)}
+                          className="panel-input w-14 h-6 px-1.5 text-[11px] tabular-nums"
+                        />
+                        <span>%</span>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!newRuleName.trim()}
+                        className="press h-8 px-3.5 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        添加规则
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Rules List */}
+                  <div className="space-y-2.5">
+                    {quotaRules.length === 0 ? (
+                      <div className="py-8 text-center text-[var(--faint)] rounded-xl border border-dashed border-[var(--separator)]">
+                        暂无自定义预算规则，可在上方添加
+                      </div>
+                    ) : (
+                      quotaRules.map((rule) => {
+                        const pct = Math.min(rule.ratio * 100, 100);
+                        const barColor =
+                          rule.status === 'exceeded'
+                            ? 'var(--red)'
+                            : rule.status === 'warning'
+                            ? 'var(--amber)'
+                            : 'var(--accent)';
+                        return (
+                          <div
+                            key={rule.id}
+                            className={`rounded-xl border p-3.5 space-y-2 ${
+                              rule.enabled
+                                ? 'border-[var(--separator)] bg-[var(--bg)]/55'
+                                : 'border-[var(--separator)] bg-[var(--bg)]/25 opacity-65'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-medium text-[var(--fg)]">{rule.name}</span>
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--secondary)]">
+                                    {rule.scope_label} · {rule.target_label}
+                                  </span>
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--segment-track)] text-[var(--muted)]">
+                                    {rule.window_label} · {rule.metric_label}
+                                  </span>
+                                  <span
+                                    className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${
+                                      rule.action === 'block'
+                                        ? 'bg-[var(--red-soft)] text-[var(--red)]'
+                                        : 'bg-[var(--amber-soft)] text-[var(--amber)]'
+                                    }`}
+                                  >
+                                    {rule.action === 'block' ? '超额拦截' : '仅预警'}
+                                  </span>
+                                </div>
+                                <div className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                                  已用 {formatTokens(rule.used, false)} / 上限 {formatTokens(rule.limit, false)}（
+                                  {(rule.ratio * 100).toFixed(1)}%）
+                                </div>
+                              </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditRule(rule)}
+                                    className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--accent)] text-[var(--muted)] hover:text-[var(--fg)] flex items-center justify-center cursor-pointer"
+                                    title="编辑规则"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleRuleAction(rule)}
+                                    className="h-7 px-2 rounded-md border border-[var(--line)] hover:border-[var(--accent)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
+                                  >
+                                    {rule.action === 'block' ? '改仅预警' : '开拦截'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleRuleEnabled(rule)}
+                                    className="h-7 px-2 rounded-md border border-[var(--line)] hover:border-[var(--accent)] text-[11.5px] text-[var(--secondary)] cursor-pointer"
+                                  >
+                                    {rule.enabled ? '停用' : '启用'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteQuotaRule(rule)}
+                                    className="h-7 w-7 rounded-md border border-[var(--line)] hover:border-[var(--red)] text-[var(--muted)] hover:text-[var(--red)] flex items-center justify-center cursor-pointer"
+                                    title="删除规则"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                              {editingRuleId === rule.id && (
+                                <form
+                                  onSubmit={(e) => handleSaveRule(e, rule.id)}
+                                  className="rounded-lg bg-[var(--bg-tint)] border border-[var(--separator)] p-3 space-y-2.5"
+                                >
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <input
+                                      type="text"
+                                      value={editRuleName}
+                                      onChange={(e) => setEditRuleName(e.target.value)}
+                                      placeholder="规则名称"
+                                      className="panel-input h-8 px-2.5 text-[12px]"
+                                    />
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <select
+                                        value={editRuleWindow}
+                                        onChange={(e) => setEditRuleWindow(e.target.value as QuotaRuleWindowKind)}
+                                        className="panel-input h-8 px-2 text-[12px]"
+                                      >
+                                        <option value="5h">近 5 个整点小时</option>
+                                        <option value="today">今日</option>
+                                        <option value="week">本周</option>
+                                        <option value="month">本月</option>
+                                      </select>
+                                      <select
+                                        value={editRuleMetric}
+                                        onChange={(e) => setEditRuleMetric(e.target.value as QuotaRuleMetric)}
+                                        className="panel-input h-8 px-2 text-[12px]"
+                                      >
+                                        <option value="total_tokens">总 Tokens</option>
+                                        <option value="weighted_usage">加权 Tokens</option>
+                                      </select>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <input
+                                      type="text"
+                                      value={editRuleLimitText}
+                                      onChange={(e) => setEditRuleLimitText(e.target.value)}
+                                      placeholder="上限如 50M"
+                                      className="panel-input w-28 h-8 px-2.5 text-[12px] tabular-nums"
+                                    />
+                                    <div className="flex items-center gap-1 text-[11px] text-[var(--muted)]">
+                                      <span>预警</span>
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        max="100"
+                                        step="1"
+                                        value={editRuleWarnPct}
+                                        onChange={(e) => setEditRuleWarnPct(e.target.value)}
+                                        className="panel-input w-14 h-8 px-1.5 text-[12px] tabular-nums"
+                                      />
+                                      <span>%</span>
+                                    </div>
+                                    <select
+                                      value={editRuleAction}
+                                      onChange={(e) => setEditRuleAction(e.target.value as QuotaRuleAction)}
+                                      className="panel-input h-8 px-2 text-[12px]"
+                                    >
+                                      <option value="warn">仅预警</option>
+                                      <option value="block">超额本机拦截</option>
+                                    </select>
+                                    <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--secondary)] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={editRuleEnabled}
+                                        onChange={(e) => setEditRuleEnabled(e.target.checked)}
+                                      />
+                                      启用
+                                    </label>
+                                    <div className="flex items-center gap-1.5 ml-auto">
+                                      <button
+                                        type="submit"
+                                        className="press h-7 px-2.5 rounded-md bg-[var(--fg)] text-[var(--bg)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                        保存
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingRuleId(null)}
+                                        className="h-7 px-2 rounded-md border border-[var(--line)] text-[11.5px] text-[var(--secondary)] inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                        取消
+                                      </button>
+                                    </div>
+                                  </div>
+                                </form>
+                              )}
+                            <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                              <div
+                                className="h-full rounded-full"
+                                style={{ width: `${pct}%`, backgroundColor: barColor }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
               ) : (
-                /* ================= TAB 5: SETTINGS & TOKENS ================= */
+                /* ================= TAB 6: SETTINGS & TOKENS ================= */
                 <div className="space-y-5 text-[12.5px]">
                   <form onSubmit={handleSaveSettings} className="space-y-4">
                     <div className="space-y-1.5">

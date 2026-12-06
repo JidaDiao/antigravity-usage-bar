@@ -9,6 +9,10 @@ from zoneinfo import ZoneInfo
 from app.schemas import AccountPayload, RemoteUsagePushPayload
 
 
+class DeviceOwnershipError(PermissionError):
+    """Raised when a bound personal push token attempts to push or replay another user's device."""
+
+
 @dataclass(frozen=True)
 class IngestResult:
     event_id: str
@@ -18,6 +22,7 @@ class IngestResult:
     duplicate: bool
     hourly_upserted: int
     daily_upserted: int
+    stale: bool = False
 
 
 def _normalize_hour_bucket(raw_iso: str, tz: ZoneInfo) -> tuple[str, str]:
@@ -809,6 +814,22 @@ def ingest_usage_payload(
         (payload.event_id,),
     ).fetchone()
     if existing_event is not None:
+        if bound_user_id is not None:
+            if str(existing_event["device_id"]) != payload.device.device_id:
+                raise DeviceOwnershipError("token is not authorized for this device")
+            ev_user_id = int(existing_event["user_id"]) if existing_event["user_id"] is not None else None
+            if ev_user_id is not None and ev_user_id != bound_user_id:
+                raise DeviceOwnershipError("token is not authorized for this device")
+            dev_owner = conn.execute(
+                "SELECT user_id FROM devices WHERE device_id = ?",
+                (str(existing_event["device_id"]),),
+            ).fetchone()
+            if (
+                dev_owner is not None
+                and dev_owner["user_id"] is not None
+                and int(dev_owner["user_id"]) != bound_user_id
+            ):
+                raise DeviceOwnershipError("token is not authorized for this device")
         return IngestResult(
             event_id=payload.event_id,
             device_id=str(existing_event["device_id"]),
@@ -824,27 +845,41 @@ def ingest_usage_payload(
     account_email = primary.email.strip().lower() if primary is not None else None
     account_name = primary.name if primary is not None else None
 
-    # 1. Auto-discover accounts (never auto-creates or mutates users).
-    observed_account_id = _upsert_observed_accounts(conn, payload=payload, tz=tz, now_iso=now_iso)
-
-    # 2. Resolve device ownership & effective account independently.
+    # 1. Check device ownership & out-of-order staleness BEFORE mutating accounts/devices.
     existing_device = conn.execute(
-        "SELECT user_id, observed_account_id, manual_account_id FROM devices WHERE device_id = ?",
+        "SELECT user_id, observed_account_id, manual_account_id, last_usage_generated_at FROM devices WHERE device_id = ?",
         (device.device_id,),
     ).fetchone()
+    if bound_user_id is not None and existing_device is not None:
+        existing_dev_user_id = int(existing_device["user_id"]) if existing_device["user_id"] is not None else None
+        if existing_dev_user_id is not None and existing_dev_user_id != bound_user_id:
+            raise DeviceOwnershipError("token is not authorized for this device")
 
-    resolved_bound_user_id: int | None = None
-    if bound_user_id is not None:
-        u_row = conn.execute("SELECT id FROM users WHERE id = ?", (bound_user_id,)).fetchone()
-        if u_row is not None:
-            resolved_bound_user_id = int(u_row["id"])
+    max_gen_dt = current + timedelta(minutes=5)
+    raw_incoming_gen_dt = _parse_iso_datetime(payload.usage.generated_at, tz)
+    incoming_gen_dt = min(raw_incoming_gen_dt, max_gen_dt) if raw_incoming_gen_dt is not None else None
+    clamped_generated_at = (
+        incoming_gen_dt.isoformat(timespec="seconds")
+        if incoming_gen_dt is not None
+        else payload.usage.generated_at
+    )
+    raw_prev_gen_dt = (
+        _parse_iso_datetime(existing_device["last_usage_generated_at"], tz)
+        if existing_device is not None
+        else None
+    )
+    prev_gen_dt = min(raw_prev_gen_dt, max_gen_dt) if raw_prev_gen_dt is not None else None
+    is_stale = (
+        existing_device is not None
+        and prev_gen_dt is not None
+        and incoming_gen_dt is not None
+        and incoming_gen_dt < prev_gen_dt
+    )
 
-    should_auto_backfill_unassigned = False
-    if existing_device is not None:
+    if is_stale:
+        assert existing_device is not None
+        # Stale out-of-order snapshots keep existing device ownership & account metadata untouched.
         user_id = int(existing_device["user_id"]) if existing_device["user_id"] is not None else None
-        # Only fill user_id if still unassigned AND a bound personal token was used.
-        if user_id is None and resolved_bound_user_id is not None:
-            user_id = resolved_bound_user_id
         prev_obs_acc = (
             int(existing_device["observed_account_id"])
             if existing_device["observed_account_id"] is not None
@@ -855,39 +890,226 @@ def ingest_usage_payload(
             if existing_device["manual_account_id"] is not None
             else None
         )
-        # Keep previously observed account if current push has no account (e.g. daemon temporarily stopped).
-        stored_observed_acc = observed_account_id if observed_account_id is not None else prev_obs_acc
-        # Under one-account-per-device usage, seamlessly backfill prior account_id=0 history
-        # when a device observes its first real account.
-        if prev_obs_acc is None and manual_acc is None and observed_account_id is not None:
-            should_auto_backfill_unassigned = True
+        stored_observed_acc = prev_obs_acc
+        should_auto_backfill_unassigned = False
+        effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
     else:
-        user_id = resolved_bound_user_id
-        manual_acc = None
-        stored_observed_acc = observed_account_id
+        # 2. Auto-discover accounts (never auto-creates or mutates users).
+        observed_account_id = _upsert_observed_accounts(conn, payload=payload, tz=tz, now_iso=now_iso)
 
-    effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
+        resolved_bound_user_id: int | None = None
+        if bound_user_id is not None:
+            u_row = conn.execute("SELECT id FROM users WHERE id = ?", (bound_user_id,)).fetchone()
+            if u_row is not None:
+                resolved_bound_user_id = int(u_row["id"])
 
-    # If the device is still unassigned and its effective account has a configured default_user_id,
-    # automatically bind the device to that user so pre-registered accounts need zero manual claiming.
-    if user_id is None and effective_account_id > 0:
-        acc_owner = conn.execute(
-            """
-            SELECT a.default_user_id
-            FROM accounts a
-            JOIN users u ON u.id = a.default_user_id
-            WHERE a.id = ?
-            """,
-            (effective_account_id,),
-        ).fetchone()
-        if acc_owner is not None and acc_owner["default_user_id"] is not None:
-            user_id = int(acc_owner["default_user_id"])
+        should_auto_backfill_unassigned = False
+        if existing_device is not None:
+            user_id = int(existing_device["user_id"]) if existing_device["user_id"] is not None else None
+            # Only fill user_id if still unassigned AND a bound personal token was used.
+            if user_id is None and resolved_bound_user_id is not None:
+                user_id = resolved_bound_user_id
+            prev_obs_acc = (
+                int(existing_device["observed_account_id"])
+                if existing_device["observed_account_id"] is not None
+                else None
+            )
+            manual_acc = (
+                int(existing_device["manual_account_id"])
+                if existing_device["manual_account_id"] is not None
+                else None
+            )
+            # Keep previously observed account if current push has no account (e.g. daemon temporarily stopped).
+            stored_observed_acc = observed_account_id if observed_account_id is not None else prev_obs_acc
+            # Under one-account-per-device usage, seamlessly backfill prior account_id=0 history
+            # when a device observes its first real account.
+            if prev_obs_acc is None and manual_acc is None and observed_account_id is not None:
+                should_auto_backfill_unassigned = True
+        else:
+            user_id = resolved_bound_user_id
+            manual_acc = None
+            stored_observed_acc = observed_account_id
+
+        effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
+
+        # If the device is still unassigned and its effective account has a configured default_user_id,
+        # automatically bind the device to that user so pre-registered accounts need zero manual claiming.
+        if user_id is None and effective_account_id > 0:
+            acc_owner = conn.execute(
+                """
+                SELECT a.default_user_id
+                FROM accounts a
+                JOIN users u ON u.id = a.default_user_id
+                WHERE a.id = ?
+                """,
+                (effective_account_id,),
+            ).fetchone()
+            if acc_owner is not None and acc_owner["default_user_id"] is not None:
+                user_id = int(acc_owner["default_user_id"])
 
     summary_json = json.dumps(
         payload.usage.summary.model_dump(by_alias=True),
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+    if is_stale:
+        # Reject out-of-order stale snapshots from overwriting newer hourly/recent-daily counts.
+        # Keep device heartbeat fresh and allow strictly higher-total historical backfill (< yesterday).
+        conn.execute(
+            "UPDATE devices SET last_received_at = ? WHERE device_id = ?",
+            (now_iso, device.device_id),
+        )
+        daily_count = 0
+        for bucket in payload.usage.buckets.daily:
+            if bucket.date >= yesterday_str:
+                continue
+            model_key = bucket.model or ""
+            inc_vals = (
+                bucket.input_tokens,
+                bucket.output_tokens,
+                bucket.cache_read_tokens,
+                bucket.responses,
+                bucket.tool_calls,
+            )
+            inc_tot = inc_vals[0] + inc_vals[1] + inc_vals[2]
+            prev_row = conn.execute(
+                """
+                SELECT input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                FROM usage_daily
+                WHERE device_id = ? AND date = ? AND source = ? AND model_key = ?
+                """,
+                (device.device_id, bucket.date, bucket.source, model_key),
+            ).fetchone()
+            if prev_row is None:
+                prev_vals = (0, 0, 0, 0, 0)
+                auth_vals = inc_vals
+            else:
+                prev_vals = (
+                    int(prev_row["input_tokens"]),
+                    int(prev_row["output_tokens"]),
+                    int(prev_row["cache_read_tokens"]),
+                    int(prev_row["responses"]),
+                    int(prev_row["tool_calls"]),
+                )
+                prev_tot = int(prev_row["total_tokens"])
+                if inc_tot <= prev_tot:
+                    continue
+                auth_vals = inc_vals
+            auth_tot = auth_vals[0] + auth_vals[1] + auth_vals[2]
+            conn.execute(
+                """
+                INSERT INTO usage_daily (
+                    device_id, date, source, model_key, model, display_name,
+                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, date, source, model_key) DO UPDATE SET
+                    model = excluded.model,
+                    display_name = excluded.display_name,
+                    input_tokens = excluded.input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    total_tokens = excluded.total_tokens,
+                    responses = excluded.responses,
+                    tool_calls = excluded.tool_calls
+                """,
+                (
+                    device.device_id,
+                    bucket.date,
+                    bucket.source,
+                    model_key,
+                    bucket.model,
+                    bucket.display_name,
+                    auth_vals[0],
+                    auth_vals[1],
+                    auth_vals[2],
+                    auth_tot,
+                    auth_vals[3],
+                    auth_vals[4],
+                ),
+            )
+            _apply_usage_ledger_bucket(
+                conn,
+                is_hourly=False,
+                device_id=device.device_id,
+                time_key=bucket.date,
+                date_key=None,
+                source=bucket.source,
+                model_key=model_key,
+                model=bucket.model,
+                display_name=bucket.display_name,
+                prev=prev_vals,
+                new=auth_vals,
+                effective_account_id=effective_account_id,
+            )
+            daily_count += 1
+
+        for bucket in payload.usage.buckets.daily_prompts:
+            if bucket.date >= yesterday_str:
+                continue
+            prev_row = conn.execute(
+                "SELECT user_prompts FROM prompts_daily WHERE device_id = ? AND date = ? AND source = ?",
+                (device.device_id, bucket.date, bucket.source),
+            ).fetchone()
+            prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
+            if bucket.user_prompts <= prev_prompts:
+                continue
+            conn.execute(
+                """
+                INSERT INTO prompts_daily (device_id, date, source, user_prompts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(device_id, date, source) DO UPDATE SET
+                    user_prompts = excluded.user_prompts
+                """,
+                (device.device_id, bucket.date, bucket.source, bucket.user_prompts),
+            )
+            _apply_prompt_ledger_bucket(
+                conn,
+                is_hourly=False,
+                device_id=device.device_id,
+                time_key=bucket.date,
+                date_key=None,
+                source=bucket.source,
+                prev_prompts=prev_prompts,
+                new_prompts=bucket.user_prompts,
+                effective_account_id=effective_account_id,
+            )
+
+        conn.execute(
+            """
+            INSERT INTO ingest_events (
+                event_id, device_id, user_id, account_id, trigger, sent_at, received_at, status, token_label
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'stale_ignored', ?)
+            """,
+            (
+                payload.event_id,
+                device.device_id,
+                user_id,
+                effective_account_id if effective_account_id > 0 else None,
+                payload.trigger,
+                payload.sent_at,
+                now_iso,
+                token_label,
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM ingest_events
+            WHERE event_id NOT IN (
+                SELECT event_id FROM ingest_events ORDER BY received_at DESC LIMIT 500
+            )
+            """
+        )
+        return IngestResult(
+            event_id=payload.event_id,
+            device_id=device.device_id,
+            user_id=user_id,
+            account_id=effective_account_id if effective_account_id > 0 else None,
+            duplicate=False,
+            hourly_upserted=0,
+            daily_upserted=daily_count,
+            stale=True,
+        )
 
     conn.execute(
         """
@@ -896,8 +1118,8 @@ def ingest_usage_payload(
             label, hostname, platform, os_version, arch, client_kind, client_version,
             member_display_name, account_email, account_name, account_source,
             account_observed_at, last_sent_at, last_received_at, last_trigger,
-            file_count, read_failures, last_summary_json
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            file_count, read_failures, last_summary_json, last_usage_generated_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id) DO UPDATE SET
             user_id = excluded.user_id,
             observed_account_id = excluded.observed_account_id,
@@ -918,7 +1140,8 @@ def ingest_usage_payload(
             last_trigger = excluded.last_trigger,
             file_count = excluded.file_count,
             read_failures = excluded.read_failures,
-            last_summary_json = excluded.last_summary_json
+            last_summary_json = excluded.last_summary_json,
+            last_usage_generated_at = excluded.last_usage_generated_at
         """,
         (
             device.device_id,
@@ -943,9 +1166,11 @@ def ingest_usage_payload(
             payload.usage.file_count,
             payload.usage.read_failures,
             summary_json,
+            clamped_generated_at,
         ),
     )
 
+    # Note: future Phase 2 per-request unattributed buckets should opt out of automatic backfill.
     if should_auto_backfill_unassigned and effective_account_id > 0:
         reattribute_device_account_history(
             conn,

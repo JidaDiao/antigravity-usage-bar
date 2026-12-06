@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import json
 import shlex
 import sqlite3
 from urllib.parse import quote, urlencode
@@ -10,16 +11,19 @@ from app.db import ACCOUNT_ROLES, MEMBER_COLOR_TOKENS, POOL_PLAN_TYPES, get_app_
 from app.deps import get_runtime, is_https_request, require_admin
 from app.ingest import reattribute_device_account_history
 from app.queries import _account_display_name, _device_display_name, _effective_account_id, _parse_account_live_quota, _parse_iso
+from app.quota_policy import list_quota_rules_with_usage
 from app.tiers import check_tier_mismatch, infer_account_plan_type
 from app.schemas import (
     CreateAccountRequest,
     CreatePoolRequest,
     CreatePushTokenRequest,
+    CreateQuotaRuleRequest,
     CreateUserRequest,
     MergeUsersRequest,
     UpdateAccountRequest,
     UpdateDeviceRequest,
     UpdatePoolRequest,
+    UpdateQuotaRuleRequest,
     UpdateSettingsRequest,
     UpdateUserRequest,
 )
@@ -48,6 +52,11 @@ def _serialize_settings(row: sqlite3.Row) -> dict[str, object]:
         "group_monthly_token_limit": row["group_monthly_token_limit"],
         "online_threshold_minutes": int(row["online_threshold_minutes"]),
         "expose_group_token_to_viewers": bool(row["expose_group_token_to_viewers"]),
+        "guard_enabled": bool(row["guard_enabled"]),
+        "guard_policy_ttl_seconds": int(row["guard_policy_ttl_seconds"] or 600),
+        "guard_fast_sync_ratio": float(row["guard_fast_sync_ratio"] or 0.85),
+        "guard_fast_sync_interval_seconds": int(row["guard_fast_sync_interval_seconds"] or 60),
+        "guard_fail_mode": str(row["guard_fail_mode"] or "open"),
         "group_ingest_token": str(row["group_ingest_token"]),
         "group_ingest_token_preview": token_preview(str(row["group_ingest_token"])),
         "updated_at": str(row["updated_at"]),
@@ -173,6 +182,16 @@ def update_admin_settings(
             updates["online_threshold_minutes"] = body.online_threshold_minutes
         if body.expose_group_token_to_viewers is not None:
             updates["expose_group_token_to_viewers"] = 1 if body.expose_group_token_to_viewers else 0
+        if body.guard_enabled is not None:
+            updates["guard_enabled"] = 1 if body.guard_enabled else 0
+        if body.guard_policy_ttl_seconds is not None:
+            updates["guard_policy_ttl_seconds"] = body.guard_policy_ttl_seconds
+        if body.guard_fast_sync_ratio is not None:
+            updates["guard_fast_sync_ratio"] = body.guard_fast_sync_ratio
+        if body.guard_fast_sync_interval_seconds is not None:
+            updates["guard_fast_sync_interval_seconds"] = body.guard_fast_sync_interval_seconds
+        if body.guard_fail_mode is not None:
+            updates["guard_fail_mode"] = body.guard_fail_mode
 
         if body.new_viewer_password is not None:
             updates["viewer_password_hash"] = hash_password(body.new_viewer_password)
@@ -404,6 +423,7 @@ def merge_admin_users(
         moved = conn.execute("UPDATE devices SET user_id = ? WHERE user_id = ?", (dst_id, src_id)).rowcount
         conn.execute("UPDATE accounts SET default_user_id = ? WHERE default_user_id = ?", (dst_id, src_id))
         conn.execute("UPDATE push_tokens SET bound_user_id = ? WHERE bound_user_id = ?", (dst_id, src_id))
+        conn.execute("UPDATE quota_rules SET user_id = ? WHERE user_id = ?", (dst_id, src_id))
         conn.execute("UPDATE ingest_events SET user_id = ? WHERE user_id = ?", (dst_id, src_id))
         conn.execute("DELETE FROM users WHERE id = ?", (src_id,))
 
@@ -972,6 +992,21 @@ def list_admin_devices(
             )
 
             last_dt = _parse_iso(d["last_received_at"], tz)
+            guard_status = None
+            guard_highest_ratio = None
+            guard_matched_rule_name = None
+            raw_policy = d["last_policy_json"]
+            if raw_policy:
+                try:
+                    parsed_policy = json.loads(raw_policy)
+                    if isinstance(parsed_policy, dict):
+                        guard_status = parsed_policy.get("decision")
+                        guard_highest_ratio = parsed_policy.get("highest_ratio")
+                        mr = parsed_policy.get("matched_rule")
+                        if isinstance(mr, dict):
+                            guard_matched_rule_name = mr.get("name")
+                except (ValueError, TypeError):
+                    pass
             items.append(
                 {
                     "device_id": did,
@@ -1007,6 +1042,10 @@ def list_admin_devices(
                     "last_received_at": d["last_received_at"],
                     "last_trigger": d["last_trigger"],
                     "is_online": last_dt is not None and last_dt >= online_cutoff,
+                    "guard_status": guard_status,
+                    "guard_highest_ratio": guard_highest_ratio,
+                    "guard_matched_rule_name": guard_matched_rule_name,
+                    "last_policy_issued_at": d["last_policy_issued_at"],
                 }
             )
     return {"devices": items}
@@ -1269,3 +1308,134 @@ def list_admin_events(
         ).fetchall()
         events = [dict(r) for r in rows]
     return {"events": events}
+
+
+# --- Quota Guard Rules ---
+
+
+@router.get("/quota-rules")
+def list_admin_quota_rules(
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    tz = runtime.settings.timezone
+    with runtime.db.read_connection() as conn:
+        rules = list_quota_rules_with_usage(conn, tz=tz)
+    return {"rules": rules}
+
+
+@router.post("/quota-rules", status_code=status.HTTP_201_CREATED)
+def create_admin_quota_rule(
+    body: CreateQuotaRuleRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    tz = runtime.settings.timezone
+    now = datetime.now(tz)
+    now_iso = now.isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        if body.device_id is not None:
+            if conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (body.device_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标设备不存在")
+        if body.user_id is not None:
+            if conn.execute("SELECT 1 FROM users WHERE id = ?", (body.user_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标成员不存在")
+        if body.account_id is not None:
+            if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (body.account_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标账号不存在")
+        if body.pool_id is not None:
+            if conn.execute("SELECT 1 FROM subscription_pools WHERE id = ?", (body.pool_id,)).fetchone() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标订阅池不存在")
+
+        cursor = conn.execute(
+            """
+            INSERT INTO quota_rules (
+                name, scope_type, device_id, user_id, account_id, pool_id,
+                window_kind, metric, limit_value, warn_ratio, action, enabled, note,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.name,
+                body.scope_type,
+                body.device_id,
+                body.user_id,
+                body.account_id,
+                body.pool_id,
+                body.window_kind,
+                body.metric,
+                body.limit_value,
+                body.warn_ratio,
+                body.action,
+                1 if body.enabled else 0,
+                body.note.strip() if body.note and body.note.strip() else None,
+                now_iso,
+                now_iso,
+            ),
+        )
+        new_id = int(cursor.lastrowid)
+        rules = list_quota_rules_with_usage(conn, tz=tz, now=now)
+        created = next((r for r in rules if r["id"] == new_id), None)
+    return created or {"id": new_id}
+
+
+@router.patch("/quota-rules/{rule_id}")
+def update_admin_quota_rule(
+    rule_id: int,
+    body: UpdateQuotaRuleRequest,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    tz = runtime.settings.timezone
+    now = datetime.now(tz)
+    now_iso = now.isoformat(timespec="seconds")
+
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT id FROM quota_rules WHERE id = ?", (rule_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该预算规则")
+
+        updates: dict[str, object] = {"updated_at": now_iso}
+        if body.name is not None:
+            updates["name"] = body.name
+        if body.window_kind is not None:
+            updates["window_kind"] = body.window_kind
+        if body.metric is not None:
+            updates["metric"] = body.metric
+        if body.limit_value is not None:
+            updates["limit_value"] = body.limit_value
+        if body.warn_ratio is not None:
+            updates["warn_ratio"] = body.warn_ratio
+        if body.action is not None:
+            updates["action"] = body.action
+        if body.enabled is not None:
+            updates["enabled"] = 1 if body.enabled else 0
+        if body.clear_note:
+            updates["note"] = None
+        elif body.note is not None:
+            updates["note"] = body.note.strip() or None
+
+        assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+        conn.execute(f"UPDATE quota_rules SET {assignments} WHERE id = ?", [*updates.values(), rule_id])
+        rules = list_quota_rules_with_usage(conn, tz=tz, now=now)
+        updated = next((r for r in rules if r["id"] == rule_id), None)
+    return updated or {"ok": True, "id": rule_id}
+
+
+@router.delete("/quota-rules/{rule_id}")
+def delete_admin_quota_rule(
+    rule_id: int,
+    request: Request,
+    _: SessionClaims = Depends(require_admin),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    with runtime.db.write_connection() as conn:
+        existing = conn.execute("SELECT id FROM quota_rules WHERE id = ?", (rule_id,)).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该预算规则")
+        conn.execute("DELETE FROM quota_rules WHERE id = ?", (rule_id,))
+    return {"ok": True, "deleted_rule_id": rule_id}

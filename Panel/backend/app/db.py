@@ -11,7 +11,7 @@ from app.config import Settings
 from app.security import hash_password
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MEMBER_COLOR_TOKENS = (
     "indigo",
@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
     group_monthly_token_limit INTEGER,
     online_threshold_minutes INTEGER NOT NULL DEFAULT 15,
     expose_group_token_to_viewers INTEGER NOT NULL DEFAULT 1,
+    guard_enabled INTEGER NOT NULL DEFAULT 0,
+    guard_policy_ttl_seconds INTEGER NOT NULL DEFAULT 600,
+    guard_fast_sync_ratio REAL NOT NULL DEFAULT 0.85,
+    guard_fast_sync_interval_seconds INTEGER NOT NULL DEFAULT 60,
+    guard_fail_mode TEXT NOT NULL DEFAULT 'open',
     viewer_password_hash TEXT NOT NULL,
     admin_password_hash TEXT NOT NULL,
     group_ingest_token TEXT NOT NULL,
@@ -126,7 +131,10 @@ CREATE TABLE IF NOT EXISTS devices (
     last_trigger TEXT NOT NULL,
     file_count INTEGER NOT NULL DEFAULT 0,
     read_failures INTEGER NOT NULL DEFAULT 0,
-    last_summary_json TEXT NOT NULL
+    last_summary_json TEXT NOT NULL,
+    last_usage_generated_at TEXT,
+    last_policy_json TEXT,
+    last_policy_issued_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS usage_hourly (
@@ -256,6 +264,25 @@ CREATE TABLE IF NOT EXISTS ingest_events (
     status TEXT NOT NULL,
     token_label TEXT NOT NULL DEFAULT 'group'
 );
+
+CREATE TABLE IF NOT EXISTS quota_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('device', 'user', 'account', 'pool', 'user_pool')),
+    device_id TEXT REFERENCES devices(device_id) ON DELETE CASCADE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    pool_id INTEGER REFERENCES subscription_pools(id) ON DELETE CASCADE,
+    window_kind TEXT NOT NULL CHECK (window_kind IN ('5h', 'today', 'week', 'month')),
+    metric TEXT NOT NULL DEFAULT 'total_tokens' CHECK (metric IN ('total_tokens', 'weighted_usage')),
+    limit_value INTEGER NOT NULL CHECK (limit_value > 0),
+    warn_ratio REAL NOT NULL DEFAULT 0.8 CHECK (warn_ratio > 0 AND warn_ratio <= 1.0),
+    action TEXT NOT NULL DEFAULT 'warn' CHECK (action IN ('warn', 'block')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 INDEX_SQL = """
@@ -276,6 +303,7 @@ CREATE INDEX IF NOT EXISTS idx_account_prompts_daily_date_account ON account_pro
 CREATE INDEX IF NOT EXISTS idx_account_prompts_hourly_date_account ON account_prompts_hourly(date_key, account_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_account_prompts_hourly_bucket_account ON account_prompts_hourly(bucket_start, account_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_ingest_events_received ON ingest_events(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_quota_rules_enabled_scope ON quota_rules(enabled, scope_type, window_kind);
 """
 
 
@@ -289,6 +317,70 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate v2 schema to v3 (guard settings, device watermark/policy cache, quota_rules)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        app_cols = _table_columns(conn, "app_settings")
+        app_additions = [
+            ("guard_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("guard_policy_ttl_seconds", "INTEGER NOT NULL DEFAULT 600"),
+            ("guard_fast_sync_ratio", "REAL NOT NULL DEFAULT 0.85"),
+            ("guard_fast_sync_interval_seconds", "INTEGER NOT NULL DEFAULT 60"),
+            ("guard_fail_mode", "TEXT NOT NULL DEFAULT 'open'"),
+        ]
+        for col, ddl in app_additions:
+            if col not in app_cols:
+                conn.execute(f"ALTER TABLE app_settings ADD COLUMN {col} {ddl}")
+
+        dev_cols = _table_columns(conn, "devices")
+        dev_additions = [
+            ("last_usage_generated_at", "TEXT"),
+            ("last_policy_json", "TEXT"),
+            ("last_policy_issued_at", "TEXT"),
+        ]
+        for col, ddl in dev_additions:
+            if col not in dev_cols:
+                conn.execute(f"ALTER TABLE devices ADD COLUMN {col} {ddl}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                scope_type TEXT NOT NULL CHECK (scope_type IN ('device', 'user', 'account', 'pool', 'user_pool')),
+                device_id TEXT REFERENCES devices(device_id) ON DELETE CASCADE,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+                pool_id INTEGER REFERENCES subscription_pools(id) ON DELETE CASCADE,
+                window_kind TEXT NOT NULL CHECK (window_kind IN ('5h', 'today', 'week', 'month')),
+                metric TEXT NOT NULL DEFAULT 'total_tokens' CHECK (metric IN ('total_tokens', 'weighted_usage')),
+                limit_value INTEGER NOT NULL CHECK (limit_value > 0),
+                warn_ratio REAL NOT NULL DEFAULT 0.8 CHECK (warn_ratio > 0 AND warn_ratio <= 1.0),
+                action TEXT NOT NULL DEFAULT 'warn' CHECK (action IN ('warn', 'block')),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                note TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quota_rules_enabled_scope ON quota_rules(enabled, scope_type, window_kind)"
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def _migrate_v1_to_v2(conn: sqlite3.Connection, now_iso: str) -> None:
@@ -707,10 +799,10 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, now_iso: str) -> None:
         conn.execute("DROP TABLE members")
         for stmt in INDEX_SQL.strip().split(";"):
             cleaned = stmt.strip()
-            if cleaned:
+            if cleaned and "quota_rules" not in cleaned:
                 conn.execute(cleaned)
 
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.execute("PRAGMA user_version = 2;")
 
         # Validate foreign keys BEFORE committing so any violation rolls back atomically.
         fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -747,11 +839,12 @@ class Database:
 
             if has_legacy_members and not has_users:
                 _migrate_v1_to_v2(conn, now_iso)
+                _migrate_v2_to_v3(conn)
             else:
                 conn.executescript(SCHEMA_SQL)
                 conn.executescript(INDEX_SQL)
                 if version < SCHEMA_VERSION:
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+                    _migrate_v2_to_v3(conn)
         finally:
             conn.close()
 

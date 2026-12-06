@@ -5,7 +5,7 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -464,6 +464,11 @@ class UpdateSettingsRequest(BaseModel):
     clear_group_monthly_token_limit: bool = False
     online_threshold_minutes: int | None = Field(default=None, ge=1, le=1440)
     expose_group_token_to_viewers: bool | None = None
+    guard_enabled: bool | None = None
+    guard_policy_ttl_seconds: int | None = Field(default=None, ge=60, le=86400)
+    guard_fast_sync_ratio: float | None = Field(default=None, ge=0.5, le=1.0)
+    guard_fast_sync_interval_seconds: int | None = Field(default=None, ge=15, le=300)
+    guard_fail_mode: Literal["open", "closed"] | None = None
     new_viewer_password: str | None = Field(default=None, min_length=4, max_length=128)
     new_admin_password: str | None = Field(default=None, min_length=6, max_length=128)
 
@@ -606,3 +611,90 @@ class CreatePushTokenRequest(BaseModel):
 
     def resolved_bound_user_id(self) -> int | None:
         return self.bound_user_id if self.bound_user_id is not None else self.bound_member_id
+
+
+QuotaRuleScopeLiteral = Literal["device", "user", "account", "pool", "user_pool"]
+QuotaRuleWindowLiteral = Literal["5h", "today", "week", "month"]
+QuotaRuleMetricLiteral = Literal["total_tokens", "weighted_usage"]
+QuotaRuleActionLiteral = Literal["warn", "block"]
+
+
+class CreateQuotaRuleRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    scope_type: QuotaRuleScopeLiteral
+    device_id: str | None = Field(default=None, max_length=128)
+    user_id: int | None = Field(default=None, ge=1)
+    account_id: int | None = Field(default=None, ge=1)
+    pool_id: int | None = Field(default=None, ge=1)
+    window_kind: QuotaRuleWindowLiteral
+    metric: QuotaRuleMetricLiteral = "total_tokens"
+    limit_value: int = Field(ge=1)
+    warn_ratio: float = Field(default=0.8, gt=0.0, le=1.0)
+    action: QuotaRuleActionLiteral = "warn"
+    enabled: bool = True
+    note: str | None = Field(default=None, max_length=240)
+
+    @field_validator("name")
+    @classmethod
+    def strip_rule_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("规则名称不能为空")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_scope_targets(self) -> "CreateQuotaRuleRequest":
+        s = self.scope_type
+        if s == "device":
+            if not self.device_id or not self.device_id.strip():
+                raise ValueError("device 规则必须指定 device_id")
+            self.device_id = self.device_id.strip()
+            self.user_id = None
+            self.account_id = None
+            self.pool_id = None
+        elif s == "user":
+            if self.user_id is None:
+                raise ValueError("user 规则必须指定 user_id")
+            self.device_id = None
+            self.account_id = None
+            self.pool_id = None
+        elif s == "account":
+            if self.account_id is None:
+                raise ValueError("account 规则必须指定 account_id")
+            self.device_id = None
+            self.user_id = None
+            self.pool_id = None
+        elif s == "pool":
+            if self.pool_id is None:
+                raise ValueError("pool 规则必须指定 pool_id")
+            self.device_id = None
+            self.user_id = None
+            self.account_id = None
+        elif s == "user_pool":
+            if self.user_id is None or self.pool_id is None:
+                raise ValueError("user_pool 规则必须同时指定 user_id 和 pool_id")
+            self.device_id = None
+            self.account_id = None
+        return self
+
+
+class UpdateQuotaRuleRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    window_kind: QuotaRuleWindowLiteral | None = None
+    metric: QuotaRuleMetricLiteral | None = None
+    limit_value: int | None = Field(default=None, ge=1)
+    warn_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
+    action: QuotaRuleActionLiteral | None = None
+    enabled: bool | None = None
+    note: str | None = Field(default=None, max_length=240)
+    clear_note: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def strip_optional_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("规则名称不能为空")
+        return cleaned

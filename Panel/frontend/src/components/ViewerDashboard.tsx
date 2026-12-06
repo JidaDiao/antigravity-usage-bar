@@ -8,6 +8,7 @@ import {
   MonitorCheck,
   Plug,
   Server,
+  ShieldAlert,
   Sparkles,
   Users,
   Wallet,
@@ -288,6 +289,80 @@ export function ViewerDashboard({
                 </div>
               </div>
             )}
+          </div>
+        )}
+
+        {data.guard_summary && data.guard_summary.rules.length > 0 && (
+          <div className="rounded-[14px] border border-[var(--separator)] bg-[var(--bg-tint)] px-3.5 py-3 space-y-2 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[var(--fg)] inline-flex items-center gap-1.5">
+                <ShieldAlert
+                  className="w-3.5 h-3.5"
+                  style={{
+                    color:
+                      data.guard_summary.status === 'block'
+                        ? 'var(--red)'
+                        : data.guard_summary.status === 'warn'
+                        ? 'var(--amber)'
+                        : 'var(--accent)',
+                  }}
+                />
+                我的预算护栏
+                <span className="text-[11px] font-normal text-[var(--faint)]">
+                  · {data.guard_summary.scope_note}
+                </span>
+              </span>
+              <span
+                className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${
+                  data.guard_summary.status === 'block'
+                    ? 'bg-[var(--red-soft)] text-[var(--red)]'
+                    : data.guard_summary.status === 'warn'
+                    ? 'bg-[var(--amber-soft)] text-[var(--amber)]'
+                    : data.guard_summary.status === 'disabled'
+                    ? 'bg-[var(--segment-track)] text-[var(--muted)]'
+                    : 'bg-[var(--green-soft)] text-[var(--green)]'
+                }`}
+              >
+                {data.guard_summary.status === 'block'
+                  ? '已触发本机拦截'
+                  : data.guard_summary.status === 'warn'
+                  ? '接近预算上限'
+                  : data.guard_summary.status === 'disabled'
+                  ? '全局拦截未开启'
+                  : '预算正常'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {data.guard_summary.rules.map((r) => (
+                <div key={r.id} className="rounded-lg bg-[var(--card)]/70 border border-[var(--separator)] px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2 tabular-nums">
+                    <span className="truncate font-medium text-[var(--secondary)]">
+                      {r.name}
+                      <span className="text-[11px] font-normal text-[var(--faint)]">
+                        （{r.scope_label} · {r.window_label} · {r.metric === 'weighted_usage' ? '加权 Tokens' : '总 Tokens'} · {r.action === 'block' ? '超额拦截' : '仅预警'}）
+                      </span>
+                    </span>
+                    <span className="text-[11.5px] text-[var(--fg)] shrink-0">
+                      {formatTokens(r.used, compact)} / {formatTokens(r.limit, compact)}（{(r.ratio * 100).toFixed(1)}%）
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.min(r.ratio * 100, 100)}%`,
+                        backgroundColor:
+                          r.status === 'exceeded'
+                            ? 'var(--red)'
+                            : r.status === 'warning'
+                            ? 'var(--amber)'
+                            : 'var(--accent)',
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

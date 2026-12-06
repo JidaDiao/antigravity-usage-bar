@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { formatDurationZh, projectBurn, shortFamilyLabel } from './quota';
+import {
+  MAX_QUOTA_RULE_LIMIT,
+  formatDurationZh,
+  parseTokenLimitInput,
+  projectBurn,
+  shortFamilyLabel,
+} from './quota';
 
 const H = 3600 * 1000;
 const start = Date.parse('2026-12-01T00:00:00+08:00');
@@ -47,5 +53,27 @@ describe('labels', () => {
     expect(formatDurationZh(2 * 3600 + 600)).toBe('2小时10分');
     expect(formatDurationZh(77 * 3600)).toBe('3天5小时');
     expect(formatDurationZh(0)).toBe('');
+  });
+});
+
+describe('parseTokenLimitInput', () => {
+  it('parses integer, decimal, comma-separated, and K/M/B inputs', () => {
+    expect(parseTokenLimitInput('500000')).toBe(500_000);
+    expect(parseTokenLimitInput(' 1,250,000 ')).toBe(1_250_000);
+    expect(parseTokenLimitInput('500k')).toBe(500_000);
+    expect(parseTokenLimitInput('50M')).toBe(50_000_000);
+    expect(parseTokenLimitInput('1.5B')).toBe(1_500_000_000);
+    expect(parseTokenLimitInput(String(MAX_QUOTA_RULE_LIMIT))).toBe(MAX_QUOTA_RULE_LIMIT);
+  });
+
+  it('rejects empty, zero, negative, malformed, or overflowing inputs', () => {
+    expect(parseTokenLimitInput('')).toBeNull();
+    expect(parseTokenLimitInput('   ')).toBeNull();
+    expect(parseTokenLimitInput('0')).toBeNull();
+    expect(parseTokenLimitInput('-10M')).toBeNull();
+    expect(parseTokenLimitInput('10T')).toBeNull();
+    expect(parseTokenLimitInput('abc')).toBeNull();
+    expect(parseTokenLimitInput('9000000000000001')).toBeNull();
+    expect(parseTokenLimitInput('10000000B')).toBeNull();
   });
 });

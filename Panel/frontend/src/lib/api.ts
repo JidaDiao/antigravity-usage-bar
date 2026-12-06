@@ -9,6 +9,11 @@ import type {
   IngestEventItem,
   OverviewResponse,
   PoolDetailResponse,
+  QuotaRuleAction,
+  QuotaRuleItem,
+  QuotaRuleMetric,
+  QuotaRuleScopeType,
+  QuotaRuleWindowKind,
   RangeKey,
   Role,
   SetupGuideResponse,
@@ -17,6 +22,33 @@ import type {
   ViewerPersonalDashboardResponse,
   ViewerUserIdentity,
 } from '../types/api';
+
+export interface CreateQuotaRulePayload {
+  name: string;
+  scope_type: QuotaRuleScopeType;
+  device_id?: string;
+  user_id?: number;
+  account_id?: number;
+  pool_id?: number;
+  window_kind: QuotaRuleWindowKind;
+  metric: QuotaRuleMetric;
+  limit_value: number;
+  warn_ratio: number;
+  action: QuotaRuleAction;
+  enabled: boolean;
+  note?: string | null;
+}
+
+export interface UpdateQuotaRulePayload {
+  name?: string;
+  window_kind?: QuotaRuleWindowKind;
+  metric?: QuotaRuleMetric;
+  limit_value?: number;
+  warn_ratio?: number;
+  action?: QuotaRuleAction;
+  enabled?: boolean;
+  note?: string | null;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -48,10 +80,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    const errObj = data as { error?: string; detail?: string } | null;
+    const errObj = data as { error?: string; detail?: unknown } | null;
+    const detailText =
+      typeof errObj?.detail === 'string'
+        ? errObj.detail
+        : Array.isArray(errObj?.detail)
+        ? errObj.detail
+            .map((item) =>
+              item && typeof item === 'object' && typeof (item as { msg?: unknown }).msg === 'string'
+                ? (item as { msg: string }).msg
+                : ''
+            )
+            .filter(Boolean)
+            .join('；')
+        : '';
     const msg =
       (typeof errObj?.error === 'string' && errObj.error) ||
-      (typeof errObj?.detail === 'string' && errObj.detail) ||
+      detailText ||
       `请求失败 (${res.status})`;
     throw new ApiError(res.status, msg);
   }
@@ -247,4 +292,22 @@ export const api = {
     ),
 
   getAdminEvents: (limit = 50) => request<{ events: IngestEventItem[] }>(`/api/admin/events?limit=${limit}`),
+
+  // Admin Quota Guard Rules
+  getAdminQuotaRules: () => request<{ rules: QuotaRuleItem[] }>('/api/admin/quota-rules'),
+
+  createAdminQuotaRule: (payload: CreateQuotaRulePayload) =>
+    request<QuotaRuleItem>('/api/admin/quota-rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminQuotaRule: (ruleId: number, payload: UpdateQuotaRulePayload) =>
+    request<QuotaRuleItem>(`/api/admin/quota-rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAdminQuotaRule: (ruleId: number) =>
+    request<{ ok: boolean }>(`/api/admin/quota-rules/${ruleId}`, { method: 'DELETE' }),
 };

@@ -224,6 +224,9 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                       <strong>手动配置（兼容旧版）</strong>：打开「定时推送到服务器」开关，分别粘贴上方的服务器地址与鉴权 Token，推荐周期保持{' '}
                       <strong>{guide.recommended_interval_minutes} 分钟</strong>，点「立即推送」确认显示绿色「同步成功 · HTTP 200」。
                     </li>
+                    <li>
+                      <strong>可选：开启本机超额拦截（普通会话）</strong>：在设置页的「本机超额拦截」卡片点击「开启本机拦截」，即可在超额时自动暂停桌面 App / CLI 普通会话调用（不影响已有其他 Hook）。
+                    </li>
                   </ol>
                   {guide.token_visible && guide.import_uri && (
                     <div className="pt-2 border-t border-[var(--separator)] flex items-center justify-between gap-2 text-[12px] text-[var(--faint)]">
@@ -261,6 +264,15 @@ export function SetupGuideModal({ open, onClose }: SetupGuideModalProps) {
                     </div>
                     <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--muted)]">
                       {guide.linux_config_command} &amp;&amp; {guide.linux_push_command}
+                    </pre>
+                  </div>
+                  <div className="space-y-1.5 pt-1 border-t border-[var(--separator)]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] text-[var(--muted)]">可选：安装全局 Hook 本机预算拦截（仅普通会话）</span>
+                      <CopyButton text="agy-usage guard install && agy-usage guard status" label="复制命令" />
+                    </div>
+                    <pre className="text-[12px] font-mono bg-[var(--bg)] border border-[var(--line)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all select-all text-[var(--secondary)]">
+                      agy-usage guard install &amp;&amp; agy-usage guard status
                     </pre>
                   </div>
                 </div>
