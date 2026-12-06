@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import { ChevronRight, PlugZap } from 'lucide-react';
+import { Calculator, ChevronRight, PlugZap } from 'lucide-react';
 import type { LiveQuotaSnapshot, PoolPlanType, QuotaStatus, WeeklyQuotaBreakdown } from '../types/api';
-import { formatPercent, formatTokens, memberColorVar, memberInitial, planTypeShortLabel, relativeTime } from '../lib/format';
-import { formatDurationZh, projectBurn, shortFamilyLabel, type BurnProjection } from '../lib/quota';
+import { formatCurrency, formatExact, formatPercent, formatTokens, memberColorVar, memberInitial, planTypeShortLabel, relativeTime } from '../lib/format';
+import { formatDurationZh, shortFamilyLabel } from '../lib/quota';
 import { groupLiveQuotaBuckets } from './LiveQuotaPanel';
 import { computeLiveBucketTiming, computeWeeklyBarLayout } from './WeeklyQuotaDistribution';
 import { AnimatedNumber } from './ui/AnimatedNumber';
@@ -38,7 +38,11 @@ interface TankRow {
   isExpired: boolean;
   resetInSeconds: number | null;
   segments: TankSegment[];
-  projection: BurnProjection;
+  cycleTokens: number | null;
+  cycleApiCostUsd: number | null;
+  estimatedFullWeekTokens: number | null;
+  estimatedFullWeekApiCostUsd: number | null;
+  lowConfidence: boolean;
 }
 
 interface Participant {
@@ -76,9 +80,11 @@ function buildRows(src: ChargeSource, nowMs: number): { rows: TankRow[]; fiveHou
           shareOfUsed: s.shareOfUsed,
           tokens: s.tokens,
         })),
-        projection: timing.isExpired
-          ? { projectedUsedFraction: null, exhaustInSeconds: null, exhaustsBeforeReset: false }
-          : projectBurn(bucket.used_fraction, bucket.cycle_start, bucket.reset_time, nowMs),
+        cycleTokens: bucket.cycle_tokens,
+        cycleApiCostUsd: bucket.cycle_api_cost_usd,
+        estimatedFullWeekTokens: timing.isExpired ? null : bucket.estimated_full_week_tokens,
+        estimatedFullWeekApiCostUsd: timing.isExpired ? null : bucket.estimated_full_week_api_cost_usd,
+        lowConfidence: timing.isExpired ? false : bucket.low_confidence,
       });
     }
   }
@@ -96,7 +102,11 @@ function buildRows(src: ChargeSource, nowMs: number): { rows: TankRow[]; fiveHou
           isExpired: b.isExpired,
           resetInSeconds: b.resetInSeconds,
           segments: [],
-          projection: { projectedUsedFraction: null, exhaustInSeconds: null, exhaustsBeforeReset: false },
+          cycleTokens: null,
+          cycleApiCostUsd: null,
+          estimatedFullWeekTokens: null,
+          estimatedFullWeekApiCostUsd: null,
+          lowConfidence: false,
         };
         if (b.window === '5h') fiveHour.push(row);
         else if (noWeeklyRows) rows.push(row);
@@ -132,46 +142,10 @@ function remainingTone(remainingPct: number, expired: boolean): string {
   return 'text-[var(--fg)]';
 }
 
-/** The humane one-liner under each pool: what the pace means in plain words. */
-function paceSentence(rows: TankRow[]): { text: string; tone: 'ok' | 'warn' | 'danger' | 'quiet' } | null {
-  const active = rows.filter((r) => !r.isExpired);
-  const risky = active
-    .filter((r) => r.projection.exhaustsBeforeReset && r.projection.exhaustInSeconds !== null)
-    .sort((a, b) => (a.projection.exhaustInSeconds ?? 0) - (b.projection.exhaustInSeconds ?? 0))[0];
-  if (risky) {
-    const early = (risky.resetInSeconds ?? 0) - (risky.projection.exhaustInSeconds ?? 0);
-    if ((risky.projection.exhaustInSeconds ?? 0) <= 0) {
-      return { text: `${risky.label} 已经用完，${formatDurationZh(risky.resetInSeconds)}后恢复`, tone: 'danger' };
-    }
-    return {
-      text: `按现在的速度，${risky.label} 约 ${formatDurationZh(risky.projection.exhaustInSeconds)}后用完，比重置早 ${formatDurationZh(early)}`,
-      tone: early > 24 * 3600 ? 'danger' : 'warn',
-    };
-  }
-  const projected = active
-    .filter((r) => r.projection.projectedUsedFraction !== null)
-    .sort((a, b) => (b.projection.projectedUsedFraction ?? 0) - (a.projection.projectedUsedFraction ?? 0))[0];
-  if (projected) {
-    return {
-      text: `节奏健康：按现在的速度，重置时 ${projected.label} 约用到 ${Math.round(
-        (projected.projection.projectedUsedFraction ?? 0) * 100
-      )}%`,
-      tone: 'ok',
-    };
-  }
-  if (active.length === 0 && rows.length > 0) return { text: '额度已重置，电量回满', tone: 'ok' };
-  return null;
-}
-
 function Tank({ row, index, compact }: { row: TankRow; index: number; compact: boolean }) {
   const [hover, setHover] = useState<{ seg: TankSegment; centerPct: number } | null>(null);
   const remainingPct = row.isExpired ? 100 : Math.max(0, 100 - row.usedPct);
   const low = !row.isExpired && remainingPct <= 20;
-  const ghostEnd =
-    row.projection.projectedUsedFraction !== null
-      ? Math.min(100, row.projection.projectedUsedFraction * 100)
-      : null;
-  const ghostWidth = ghostEnd !== null ? Math.max(0, ghostEnd - row.usedPct) : 0;
   const tinyUsed = !row.isExpired && row.usedPct > 0 && row.usedPct < 1;
 
   let cursor = 0;
@@ -184,14 +158,44 @@ function Tank({ row, index, compact }: { row: TankRow; index: number; compact: b
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5">
-      <div className="flex items-baseline justify-between gap-2 col-span-2 sm:col-span-1">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 col-span-2 sm:col-span-1">
         <span className="text-[13px] font-semibold text-[var(--fg)]">
           {row.label}
           <span className="ml-1.5 text-[12px] font-normal text-[var(--faint)]">{row.windowLabel}</span>
         </span>
-        <span className="sm:hidden text-[12px] text-[var(--muted)] tabular-nums">
-          {row.isExpired ? '已重置' : formatDurationZh(row.resetInSeconds) ? `${formatDurationZh(row.resetInSeconds)}后重置` : ''}
-        </span>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] tabular-nums">
+          {!row.isExpired && row.estimatedFullWeekTokens !== null && (
+            <span
+              className="inline-flex flex-wrap items-center gap-1.5 text-[var(--muted)]"
+              title={`按当前已用比例推算：本周用完约 ${formatExact(row.estimatedFullWeekTokens)} Token${
+                row.estimatedFullWeekApiCostUsd !== null
+                  ? `（等值 API 约 ${formatCurrency(row.estimatedFullWeekApiCostUsd, 'USD')}）`
+                  : ''
+              }；本周已用 ${formatExact(row.cycleTokens ?? 0)} Token`}
+            >
+              <span>满周估</span>
+              <strong className="font-semibold text-[var(--fg)]">
+                ≈ {formatTokens(row.estimatedFullWeekTokens, compact)}
+              </strong>
+              {row.estimatedFullWeekApiCostUsd !== null && (
+                <>
+                  <span className="text-[var(--faint)]">·</span>
+                  <strong className="font-semibold text-[var(--accent)]">
+                    ≈ {formatCurrency(row.estimatedFullWeekApiCostUsd, 'USD')}
+                  </strong>
+                </>
+              )}
+              {row.lowConfidence && (
+                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[10.5px] font-medium">
+                  样本&lt;5%
+                </span>
+              )}
+            </span>
+          )}
+          <span className="sm:hidden text-[var(--muted)]">
+            {row.isExpired ? '已重置' : formatDurationZh(row.resetInSeconds) ? `${formatDurationZh(row.resetInSeconds)}后重置` : ''}
+          </span>
+        </div>
       </div>
       <div className="hidden sm:block" />
 
@@ -240,13 +244,6 @@ function Tank({ row, index, compact }: { row: TankRow; index: number; compact: b
                 )}
               </div>
             )}
-            {ghostWidth > 0.5 && (
-              <div
-                className="tank-ghost absolute inset-y-0 rounded-[7px]"
-                style={{ left: `${row.usedPct}%`, width: `${ghostWidth}%`, ['--i' as string]: index }}
-                title={`按当前速度，重置时约用到 ${Math.round(ghostEnd ?? 0)}%`}
-              />
-            )}
           </div>
         </div>
         <span aria-hidden="true" className="w-[5px] h-4 rounded-r-[3px] bg-[var(--tank-shell)] shrink-0" />
@@ -293,7 +290,13 @@ interface PoolChargeCardProps {
 export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelectUser }: PoolChargeCardProps) {
   const { rows, fiveHour } = useMemo(() => buildRows(source, nowMs), [source, nowMs]);
   const participants = useMemo(() => participantsOf(source), [source]);
-  const pace = paceSentence(rows);
+  const wq = source.weeklyQuota;
+  const allExpired = rows.length > 0 && rows.every((r) => r.isExpired);
+  const hasFullWeekEstimate =
+    Boolean(wq?.has_weekly_quota) &&
+    wq?.estimated_full_week_tokens !== null &&
+    wq?.estimated_full_week_tokens !== undefined &&
+    !allExpired;
   const observedAt = source.weeklyQuota?.observed_at ?? source.liveQuota?.observed_at ?? null;
   const mismatch = Boolean(source.weeklyQuota?.mismatch_warning || source.liveQuota?.mismatch_warning);
 
@@ -366,20 +369,45 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
         </div>
       )}
 
-      {(fiveHour.length > 0 || pace || mismatch) && (
+      {(fiveHour.length > 0 || hasFullWeekEstimate || allExpired || mismatch || (participants.length > 0 && onSelectUser)) && (
         <footer className="flex flex-col gap-2 pt-3 border-t border-[var(--separator)]">
-          {pace && (
-            <p
-              className={`text-[12.5px] leading-snug ${
-                pace.tone === 'danger'
-                  ? 'text-[var(--red)]'
-                  : pace.tone === 'warn'
-                  ? 'text-[var(--amber)]'
-                  : 'text-[var(--muted)]'
-              }`}
-            >
-              {pace.text}
-            </p>
+          {hasFullWeekEstimate && wq && wq.estimated_full_week_tokens !== null && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
+              <span className="inline-flex items-center gap-1 text-[var(--secondary)] font-medium">
+                <Calculator className="w-3.5 h-3.5 text-[var(--accent)]" />
+                满周总估
+              </span>
+              <span
+                className="font-semibold text-[var(--fg)]"
+                title={`按当前已用比例推算整池满周可用 ${formatExact(wq.estimated_full_week_tokens)} Token`}
+              >
+                ≈ {formatTokens(wq.estimated_full_week_tokens, compact)} Token
+              </span>
+              {wq.estimated_full_week_api_cost_usd !== null && (
+                <>
+                  <span className="text-[var(--faint)]">·</span>
+                  <span className="font-semibold text-[var(--accent)]">
+                    ≈ {formatCurrency(wq.estimated_full_week_api_cost_usd, 'USD')}
+                  </span>
+                </>
+              )}
+              <span className="text-[var(--faint)]">
+                （本周已用 {formatTokens(wq.cycle_total_tokens, compact)} · {formatCurrency(wq.cycle_api_cost_usd, 'USD')}）
+              </span>
+              {wq.is_partial_estimate && (
+                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
+                  部分估算
+                </span>
+              )}
+              {wq.low_confidence && (
+                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
+                  样本&lt;5%
+                </span>
+              )}
+            </div>
+          )}
+          {!hasFullWeekEstimate && allExpired && (
+            <p className="text-[12.5px] leading-snug text-[var(--muted)]">额度已重置，电量回满</p>
           )}
           {mismatch && (
             <p className="text-[12px] text-[var(--amber)]">池内账号的剩余比例差异较大，可能有账号归错池</p>

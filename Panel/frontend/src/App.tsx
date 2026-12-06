@@ -15,7 +15,8 @@ import type {
 import { LoginGate } from './components/LoginGate';
 import { ViewerIdentityGate } from './components/ViewerIdentityGate';
 import { ViewerDashboard } from './components/ViewerDashboard';
-import { HeaderBar, RANGE_OPTIONS, type PendingItem } from './components/HeaderBar';
+import { HeaderBar, type PendingItem } from './components/HeaderBar';
+import { HistoryFilterBar, RANGE_OPTIONS } from './components/HistoryFilterBar';
 import { QuotaChargeStrip, type ChargeSource } from './components/QuotaCharge';
 import { ShortcutsDialog } from './components/ShortcutsDialog';
 import { DashboardSkeleton } from './components/ui/Skeleton';
@@ -217,7 +218,7 @@ export default function App() {
         setViewMode((m) => (m === 'users' ? 'pools' : 'users'));
       } else if (e.key === '?') {
         setShortcutsOpen(true);
-      } else if (/^[1-7]$/.test(e.key)) {
+      } else if (/^[1-8]$/.test(e.key)) {
         const opt = RANGE_OPTIONS[Number(e.key) - 1];
         if (opt) setRange(opt.key);
       }
@@ -341,28 +342,34 @@ export default function App() {
 
   // Regular viewer personal view: ONLY sees own participated subscriptions, own usage, co-sharers & shares %.
   if (auth.role === 'viewer' && auth.viewer_user) {
+    const viewerFilterBar = (
+      <HistoryFilterBar
+        range={range}
+        customFrom={customFrom}
+        customTo={customTo}
+        source={source}
+        showTopDivider={(myDashboard?.subscriptions.length ?? 0) > 0}
+        onRangeChange={setRange}
+        onCustomRangeApply={(from, to) => {
+          setCustomFrom(from);
+          setCustomTo(to);
+          setRange('custom');
+        }}
+        onSourceChange={setSource}
+      />
+    );
+
     return (
       <div className="min-h-screen flex flex-col">
         <HeaderBar
           groupName={myDashboard?.group_name ?? auth.group_name}
           role="viewer"
           viewerUser={auth.viewer_user}
-          range={range}
-          customFrom={customFrom}
-          customTo={customTo}
-          source={source}
           compact={compact}
           theme={theme}
           loading={loading}
           lastUpdatedAt={myDashboard?.generated_at ?? null}
           nowMs={nowMs}
-          onRangeChange={setRange}
-          onCustomRangeApply={(from, to) => {
-            setCustomFrom(from);
-            setCustomTo(to);
-            setRange('custom');
-          }}
-          onSourceChange={setSource}
           onToggleCompact={() => setCompact((c) => !c)}
           onRefresh={() => fetchMyDashboard(false)}
           onOpenSetup={() => setSetupOpen(true)}
@@ -391,6 +398,7 @@ export default function App() {
               data={myDashboard}
               compact={compact}
               nowMs={nowMs}
+              filterBar={viewerFilterBar}
               onToggleCompact={() => setCompact((c) => !c)}
               onOpenSetup={() => setSetupOpen(true)}
             />
@@ -456,22 +464,11 @@ export default function App() {
       <HeaderBar
         groupName={overview?.group.name ?? auth.group_name}
         role={auth.role}
-        range={range}
-        customFrom={customFrom}
-        customTo={customTo}
-        source={source}
         compact={compact}
         theme={theme}
         loading={loading}
         lastUpdatedAt={overview?.generated_at ?? null}
         nowMs={nowMs}
-        onRangeChange={setRange}
-        onCustomRangeApply={(from, to) => {
-          setCustomFrom(from);
-          setCustomTo(to);
-          setRange('custom');
-        }}
-        onSourceChange={setSource}
         onToggleCompact={() => setCompact((c) => !c)}
         onRefresh={() => fetchOverview(false)}
         onOpenSetup={() => setSetupOpen(true)}
@@ -508,6 +505,21 @@ export default function App() {
               compact={compact}
               onOpenPool={setSelectedPoolId}
               onSelectUser={setSelectedUserId}
+            />
+
+            <HistoryFilterBar
+              range={range}
+              customFrom={customFrom}
+              customTo={customTo}
+              source={source}
+              showTopDivider={chargeSources.length > 0}
+              onRangeChange={setRange}
+              onCustomRangeApply={(from, to) => {
+                setCustomFrom(from);
+                setCustomTo(to);
+                setRange('custom');
+              }}
+              onSourceChange={setSource}
             />
 
             <OverviewHero

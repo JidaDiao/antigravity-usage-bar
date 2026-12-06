@@ -473,18 +473,6 @@ body {
   animation-delay: calc(140ms + var(--i, 0) * 110ms);
 }
 
-/* Projected-use ghost: hatched, so it reads as "not yet" rather than real usage. */
-.tank-ghost {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--faint) 26%, transparent) 0 4px,
-    transparent 4px 8px
-  );
-  border: 1.5px dashed color-mix(in srgb, var(--faint) 70%, transparent);
-  animation: fade-in 500ms var(--ease-out) both;
-  animation-delay: calc(700ms + var(--i, 0) * 110ms);
-}
-
 .tank-low {
   animation: tank-breathe 2.4s var(--ease-in-out) infinite;
 }

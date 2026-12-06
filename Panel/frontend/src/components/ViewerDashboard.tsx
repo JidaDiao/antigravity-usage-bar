@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Cpu,
@@ -35,6 +35,7 @@ interface ViewerDashboardProps {
   data: ViewerPersonalDashboardResponse;
   compact: boolean;
   nowMs: number;
+  filterBar?: ReactNode;
   onToggleCompact: () => void;
   onOpenSetup: () => void;
 }
@@ -43,6 +44,7 @@ export function ViewerDashboard({
   data,
   compact,
   nowMs,
+  filterBar,
   onToggleCompact,
   onOpenSetup,
 }: ViewerDashboardProps) {
@@ -90,6 +92,7 @@ export function ViewerDashboard({
   return (
     <div className="space-y-4">
       <QuotaChargeStrip sources={chargeSources} nowMs={nowMs} compact={compact} />
+      {filterBar}
 
       {/* 1. Personal Overview Hero */}
       <section className="panel-card p-5 sm:p-6 space-y-5 anim-rise" style={{ ['--i' as string]: 2 }}>
