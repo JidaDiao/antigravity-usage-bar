@@ -15,7 +15,7 @@ from app.security import mask_email
 from app.tiers import check_tier_mismatch, infer_account_plan_type
 
 
-VALID_RANGES = ("5h", "today", "week", "7d", "30d", "month", "all", "custom")
+VALID_RANGES = ("5h", "24h", "today", "week", "7d", "30d", "month", "all", "custom")
 VALID_SOURCES = ("all", "App", "CLI")
 MAX_CUSTOM_RANGE_DAYS = 366
 
@@ -91,9 +91,13 @@ def _week_start(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
-def _five_hour_slot_keys(current: datetime) -> list[datetime]:
+def _rolling_hour_slot_keys(current: datetime, hours: int) -> list[datetime]:
     current_hour = current.replace(minute=0, second=0, microsecond=0)
-    return [current_hour - timedelta(hours=offset) for offset in range(4, -1, -1)]
+    return [current_hour - timedelta(hours=offset) for offset in range(hours - 1, -1, -1)]
+
+
+def _five_hour_slot_keys(current: datetime) -> list[datetime]:
+    return _rolling_hour_slot_keys(current, 5)
 
 
 def _device_display_name(device: sqlite3.Row) -> str:
@@ -840,10 +844,11 @@ def _resolve_range_spec(
     allowed_devices: list[str] | None = None,
 ) -> dict[str, Any]:
     today = current.date()
-    if range_key == "5h":
-        slots = _five_hour_slot_keys(current)
+    if range_key in ("5h", "24h"):
+        hours = 5 if range_key == "5h" else 24
+        slots = _rolling_hour_slot_keys(current, hours)
         return {
-            "mode": "5h",
+            "mode": range_key,
             "slots": slots,
             "slot_keys": [dt.isoformat(timespec="seconds") for dt in slots],
             "from_label": slots[0].strftime("%m-%d %H:00"),
@@ -982,7 +987,7 @@ def _build_series(
 
     current_hour = now.replace(minute=0, second=0, microsecond=0)
 
-    if range_spec["mode"] == "5h":
+    if range_spec["mode"] in ("5h", "24h"):
         slots: list[datetime] = range_spec["slots"]
         slot_keys: list[str] = range_spec["slot_keys"]
         slot_ph = ",".join("?" for _ in slot_keys)
@@ -1347,7 +1352,7 @@ def _fetch_ledger_rows(
         acc_clause = f" AND account_id IN ({acc_ph})"
         acc_params = list(filter_account_ids)
 
-    if range_spec["mode"] == "5h":
+    if range_spec["mode"] in ("5h", "24h"):
         slot_keys: list[str] = range_spec["slot_keys"]
         slot_ph = ",".join("?" for _ in slot_keys)
         usage_rows = conn.execute(

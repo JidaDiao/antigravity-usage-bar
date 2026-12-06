@@ -1,5 +1,5 @@
 export type Role = 'viewer' | 'admin';
-export type RangeKey = '5h' | 'today' | 'week' | '7d' | '30d' | 'month' | 'all' | 'custom';
+export type RangeKey = '5h' | '24h' | 'today' | 'week' | '7d' | '30d' | 'month' | 'all' | 'custom';
 export type SourceFilter = 'all' | 'App' | 'CLI';
 export type CostCurrency = 'USD' | 'CNY';
 export type CostSplitMode = 'total_tokens' | 'weighted_usage';

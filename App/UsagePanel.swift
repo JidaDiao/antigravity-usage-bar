@@ -214,6 +214,7 @@ struct UsagePanel: View {
                 HeroCard(
                     overall: report.overall,
                     rangeLabel: Self.rangeLabel(state.range),
+                    showHourDate: state.range == .last24Hours,
                     chart: report.chart(range: state.range, now: .now),
                     scrubIndex: $scrubIndex,
                     compact: compactNumbers,
@@ -421,6 +422,7 @@ struct UsagePanel: View {
     static func rangeLabel(_ range: UsageRange) -> String {
         switch range {
         case .today: "今天"
+        case .last24Hours: "近 24 小时"
         case .week: "近 7 天"
         case .month: "近 30 天"
         case .all: "全部时间"
@@ -442,6 +444,7 @@ struct UsagePanel: View {
 private struct HeroCard: View {
     let overall: UsageSubtotal
     let rangeLabel: String
+    let showHourDate: Bool
     let chart: UsageChart
     @Binding var scrubIndex: Int?
     let compact: Bool
@@ -574,9 +577,9 @@ private struct HeroCard: View {
     }
 
     private func label(for bucket: UsageChartBucket) -> String {
-        let detail = ChartLabels.detail(bucket, unit: chart.unit)
+        let detail = ChartLabels.detail(bucket, unit: chart.unit, showDateForHour: showHourDate)
         switch chart.unit {
-        case .hour: return "今天 \(detail)"
+        case .hour: return showHourDate ? detail : "今天 \(detail)"
         case .day: return detail
         case .week: return "\(detail) 当周"
         }

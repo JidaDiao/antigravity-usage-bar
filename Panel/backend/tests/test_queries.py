@@ -1451,4 +1451,83 @@ def test_weekly_quota_decoupled_from_source_filter_and_handles_multidevice_bound
     assert next(p for p in det_wk["participants"] if p["user_id"] == u_b)["is_self"] is True
 
 
+def test_rolling_24h_range_across_endpoints(client: TestClient):
+    now = datetime.now(TZ).replace(minute=0, second=0, microsecond=0)
+    h_now = now.isoformat(timespec="seconds")
+    h_20h_ago = (now - timedelta(hours=20)).isoformat(timespec="seconds")
+    h_23h_ago = (now - timedelta(hours=23)).isoformat(timespec="seconds")
+    h_24h_ago = (now - timedelta(hours=24)).isoformat(timespec="seconds")
+    h_30h_ago = (now - timedelta(hours=30)).isoformat(timespec="seconds")
+
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    uid = client.post("/api/admin/users", json={"name": "二十四小时", "color": "indigo"}).json()["id"]
+    pid = client.post("/api/admin/pools", json={"name": "24h池", "plan_type": "ultra", "color": "indigo"}).json()["id"]
+    client.post("/api/admin/accounts", json={"email": "u24@gmail.com", "role": "primary", "pool_id": pid})
+
+    def mk_hourly(bucket_start: str, total: int) -> dict:
+        return {
+            "bucket_start": bucket_start,
+            "model": "gemini-2.5-pro",
+            "display_name": "Gemini 2.5 Pro",
+            "source": "App",
+            "input_tokens": total // 2,
+            "output_tokens": total // 4,
+            "cache_read_tokens": total - total // 2 - total // 4,
+            "total_tokens": total,
+            "cache_share": 0.33,
+            "responses": 1,
+            "tool_calls": 2,
+        }
+
+    payload = make_payload(
+        device_id="dev-24h-1",
+        email="u24@gmail.com",
+        daily_buckets=[],
+        hourly_buckets=[
+            mk_hourly(h_30h_ago, 999_000),  # outside 24h
+            mk_hourly(h_24h_ago, 500_000),  # exactly 24h ago -> outside 24-slot rolling window [now-23h, now]
+            mk_hourly(h_23h_ago, 100_000),  # oldest included slot
+            mk_hourly(h_20h_ago, 200_000),
+            mk_hourly(h_now, 300_000),      # current slot
+        ],
+        hourly_prompts=[
+            {"bucket_start": h_24h_ago, "source": "App", "user_prompts": 9},
+            {"bucket_start": h_23h_ago, "source": "App", "user_prompts": 2},
+            {"bucket_start": h_now, "source": "App", "user_prompts": 3},
+        ],
+    )
+    assert client.post("/api/v1/usage/push", json=payload, headers=AUTH_HEADER).status_code == 200
+    assert client.patch("/api/admin/devices/dev-24h-1", json={"user_id": uid}).status_code == 200
+
+    ov = client.get("/api/dashboard/overview?range=24h").json()
+    assert ov["range"]["key"] == "24h"
+    assert ov["overall"]["total_tokens"] == 600_000
+    assert ov["overall"]["user_prompts"] == 5
+    assert ov["series"]["unit"] == "hour"
+    assert len(ov["series"]["buckets"]) == 24
+    assert ov["series"]["buckets"][0]["key"] == h_23h_ago
+    assert ov["series"]["buckets"][0]["total_tokens"] == 100_000
+    assert ov["series"]["buckets"][-1]["key"] == h_now
+    assert ov["series"]["buckets"][-1]["is_current"] is True
+    assert ov["series"]["buckets"][-1]["total_tokens"] == 300_000
+    assert all(not b["is_future"] for b in ov["series"]["buckets"])
+
+    pool_det = client.get(f"/api/dashboard/pools/{pid}?range=24h").json()
+    assert pool_det["overall"]["total_tokens"] == 600_000
+    assert len(pool_det["series"]["buckets"]) == 24
+
+    user_det = client.get(f"/api/dashboard/users/{uid}?range=24h").json()
+    assert user_det["overall"]["total_tokens"] == 600_000
+    assert len(user_det["series"]["buckets"]) == 24
+
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.post("/api/auth/login", json={"password": "viewer-pass-123"}).status_code == 200
+    assert client.post("/api/auth/viewer-select", json={"user_id": uid}).status_code == 200
+    my_24h = client.get("/api/dashboard/my?range=24h").json()
+    assert my_24h["range"]["key"] == "24h"
+    assert my_24h["overall"]["total_tokens"] == 600_000
+    assert len(my_24h["series"]["buckets"]) == 24
+
+
+
 

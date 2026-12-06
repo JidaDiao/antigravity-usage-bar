@@ -62,8 +62,9 @@ SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 REPO_SLUG_RE = re.compile(r"^[0-9A-Za-z._-]+/[0-9A-Za-z._-]+$")
 
 TRANSCRIPT = "transcript_full.jsonl"
-RANGES = {"today": 0, "7d": 6, "30d": 29, "all": None}
-RANGE_LABELS = {"today": "今天", "7d": "7 天", "30d": "30 天", "all": "全部"}
+RANGES = {"today": 0, "24h": "24h", "7d": 6, "30d": 29, "all": None}
+RANGE_LABELS = {"today": "今天", "24h": "近 24h", "7d": "7 天", "30d": "30 天", "all": "全部"}
+REMOTE_SUMMARY_RANGES = (("today", 0), ("7d", 6), ("30d", 29), ("all", None))
 SOURCES = {"app": "App", "cli": "CLI"}
 BREAKDOWNS = ("models", "tasks", "sources")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens")
@@ -472,13 +473,22 @@ def _sort_steps(entries):
     return [step for _, _, step in ordered[:MAX_STORED_STEPS]], len(ordered)
 
 
-def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None):
+def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None, *, now=None):
     session_metadata = session_metadata or {}
-    start = today - timedelta(days=days_back) if days_back is not None else None
-    end = today + timedelta(days=1)
-    hourly = days_back == 0
-    trend_start = start if start is not None else today - timedelta(days=29)
-    buckets = 24 if hourly else (today - trend_start).days + 1
+    if days_back == "24h":
+        ref = now if now is not None else today
+        current_hour = ref.replace(minute=0, second=0, microsecond=0)
+        start = current_hour - timedelta(hours=23)
+        end = current_hour + timedelta(hours=1)
+        hourly = True
+        trend_start = start
+        buckets = 24
+    else:
+        start = today - timedelta(days=days_back) if days_back is not None else None
+        end = today + timedelta(days=1)
+        hourly = days_back == 0
+        trend_start = start if start is not None else today - timedelta(days=29)
+        buckets = 24 if hourly else (today - trend_start).days + 1
 
     def empty_trend():
         return {"values": [0] * buckets, "responses": [0] * buckets}
@@ -548,7 +558,10 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
 
             if trend_start <= response.time < end:
                 local_time = response.time.astimezone(today.tzinfo)
-                index = local_time.hour if hourly else (local_time.date() - trend_start.date()).days
+                if hourly:
+                    index = int((local_time.replace(minute=0, second=0, microsecond=0) - trend_start).total_seconds() // 3600)
+                else:
+                    index = (local_time.date() - trend_start.date()).days
                 step_total = sum(response.tokens)
                 for trend in (overall_trend, model_trends[response.model], source_trends[label], acc["trend"]):
                     trend["values"][index] += step_total
@@ -680,6 +693,7 @@ class Scanner:
         self.cache = {}
         self.metadata_reader = SessionMetadataReader(root)
         self.previous_day = None
+        self.previous_hour = None
         self.previous_failures = None
         self.reports = None
         self.last_changed = True
@@ -752,10 +766,18 @@ class Scanner:
         self.cache = next_cache
         self.last_failures = Counter(failures)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        rebuilt = changed or today != self.previous_day or failures != self.previous_failures or self.reports is None
+        current_hour = now.replace(minute=0, second=0, microsecond=0)
+        rebuilt = (
+            changed
+            or today != self.previous_day
+            or current_hour != self.previous_hour
+            or failures != self.previous_failures
+            or self.reports is None
+        )
         self.last_changed = rebuilt
         if rebuilt:
             self.previous_day = today
+            self.previous_hour = current_hour
             self.previous_failures = failures
             by_source = {
                 source: [
@@ -770,7 +792,7 @@ class Scanner:
             self.reports = {
                 source: {
                     name: make_report(
-                        entries, days, today, len(entries), failure_counts.get(source, 0), session_metadata
+                        entries, days, today, len(entries), failure_counts.get(source, 0), session_metadata, now=now
                     )
                     for name, days in RANGES.items()
                 }
@@ -840,9 +862,10 @@ def load_snapshot(root, now):
         if not isinstance(snapshot, dict):
             return None
         generated = datetime.fromisoformat(snapshot["generated_at"])
+        now_hour = now.replace(minute=0, second=0, microsecond=0)
         if (snapshot["version"] not in (1, 2, 3, SNAPSHOT_VERSION) or snapshot["gemini_root"] != str(root)
                 or not isinstance(snapshot.get("reports"), dict)
-                or generated.date() != now.date()):
+                or generated.replace(minute=0, second=0, microsecond=0) != now_hour):
             return None
         effective_generated = generated
         try:
@@ -851,7 +874,7 @@ def load_snapshot(root, now):
                     and heartbeat.get("version") == snapshot["version"]
                     and heartbeat.get("gemini_root") == str(root)):
                 hb_generated = datetime.fromisoformat(heartbeat["generated_at"])
-                if hb_generated.date() == now.date() and hb_generated > effective_generated:
+                if hb_generated.replace(minute=0, second=0, microsecond=0) == now_hour and hb_generated > effective_generated:
                     effective_generated = hb_generated
                     snapshot["generated_at"] = heartbeat["generated_at"]
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -2085,7 +2108,7 @@ def build_remote_usage(cache, read_failures, now, timezone):
 
     summary = {
         name: _build_remote_range_summary(cache, days, today)
-        for name, days in RANGES.items()
+        for name, days in REMOTE_SUMMARY_RANGES
     }
 
     hourly_map = defaultdict(Subtotal)
@@ -5061,7 +5084,7 @@ ASCII_FALLBACK = str.maketrans({
     "▪": ".", "╱": "/", "╲": "\\", "↳": ">", "⚙": "*",
 })
 HELP_LINES = (
-    ("1 2 3 4", "今天 / 7 天 / 30 天 / 全部"),
+    ("1 2 3 4 5", "今天 / 近 24h / 7 天 / 30 天 / 全部"),
     ("S", "全部来源 / App / CLI"),
     ("U", "切换 K/M/B/T 与精确个位"),
     ("Tab", "切换走势/调用过程 与 排行焦点"),
@@ -5597,7 +5620,7 @@ class Dashboard:
             self.compact_units = not self.compact_units
             self.hero_text = ""
             self.flash.clear()
-        elif ord("1") <= key <= ord("4"):
+        elif ord("1") <= key <= ord("0") + len(RANGES):
             selected = tuple(RANGES)[key - ord("1")]
             if selected != self.range:
                 self.range = selected
@@ -5749,7 +5772,7 @@ class Dashboard:
 
     def tabs(self, row, left, width, now):
         screen = self.screen
-        gap = 4 if width >= 60 else 2 if width >= 42 else 1
+        gap = 3 if width >= 68 else 2 if width >= 54 else 1
         source_gap = 2 if width >= 42 else 1
         col, active = left, (0, 0)
         for name, label in RANGE_LABELS.items():
@@ -5835,9 +5858,12 @@ class Dashboard:
                 peak_text = "—"
             elif self.range == "today":
                 peak_text = f"{peak}时 · {compact_tokens(values[peak])}"
+            elif self.range == "24h":
+                peak_dt = view["start"] + timedelta(hours=peak)
+                peak_text = f'{peak_dt.strftime("%m-%d %H")}时 · {compact_tokens(values[peak])}'
             else:
                 peak_text = f'{(view["start"] + timedelta(days=peak)).strftime("%m-%d")} · {compact_tokens(values[peak])}'
-            third_label = "峰值时段" if self.range == "today" else "峰值日"
+            third_label = "峰值时段" if self.range in ("today", "24h") else "峰值日"
             third_value = peak_text
 
         stats = (
@@ -6021,9 +6047,11 @@ class Dashboard:
 
     def trend(self, row, left, height, width, view, now):
         screen = self.screen
-        today = self.range == "today"
+        is_today = self.range == "today"
+        is_24h = self.range == "24h"
+        is_hourly = is_today or is_24h
         focused = self.effective_focus() == "chart"
-        interval = "每小时" if today else "近 30 天" if self.range == "all" else "按日"
+        interval = "每小时" if is_hourly else "近 30 天" if self.range == "all" else "按日"
         self.panel(row, left, height, width, "用量走势", focused, [(interval, "dim")])
         inner, inner_width = left + 2, width - 4
         top, plot_rows = row + 2, max(1, height - 5)
@@ -6046,7 +6074,7 @@ class Dashboard:
         snap_now = self.snapshot_now()
         # Anchor "future hours" to the snapshot timestamp so a stale pre-midnight snapshot
         # does not hide completed hours right after midnight.
-        hour = snap_now.hour if (today and snap_now.date() == start.date()) else count
+        hour = snap_now.hour if (is_today and snap_now.date() == start.date()) else count
         cursor = self.cursor_index(view)
         middle = top + plot_rows // 2
 
@@ -6071,7 +6099,7 @@ class Dashboard:
 
         for index in range(count):
             _, _, x, size = slot(index)
-            if today and index > hour:
+            if is_today and index > hour:
                 screen.put(baseline - 1, x + size // 2, "·", "faint")
                 continue
             units = min(plot_rows * 8, round(shown[index] / scale * plot_rows * 8)) if scale else 0
@@ -6085,7 +6113,7 @@ class Dashboard:
                     break
                 if selected:
                     color = "highlight"
-                elif today and index == hour and units - level_row * 8 <= 8:
+                elif ((is_today and index == hour) or (is_24h and index == count - 1)) and units - level_row * 8 <= 8:
                     color = stepped(now, PULSE_STEPS, 1.6)
                 else:
                     color = BAR_GRADIENT[min(len(BAR_GRADIENT) - 1, level_row * len(BAR_GRADIENT) // plot_rows)]
@@ -6096,8 +6124,10 @@ class Dashboard:
                     screen.put(guide, x + size // 2, "┊", "dim")
 
         def slot_label(index):
-            if today:
+            if is_today:
                 return f"{index}时"
+            if is_24h:
+                return f"{(start + timedelta(hours=index)).hour}时"
             if index == count - 1:
                 return "今天"
             day = start + timedelta(days=index)
@@ -6108,7 +6138,7 @@ class Dashboard:
             centered = plot + (begin + end) // 2 - cells(text) // 2
             return max(plot, min(plot + plot_width - cells(text), centered))
 
-        marks = (0, 6, 12, 18, 23) if today else range(count) if count <= 7 else (0, 7, 14, 21, count - 1)
+        marks = (0, 6, 12, 18, 23) if is_hourly else range(count) if count <= 7 else (0, 7, 14, 21, count - 1)
         last_end = -1
         for index in marks:
             if index >= count:
@@ -6120,8 +6150,12 @@ class Dashboard:
                 last_end = col + cells(text)
 
         def slot_title(index):
-            if today:
+            if is_today:
                 return f"{index:02d}:00–{index + 1:02d}:00"
+            if is_24h:
+                slot_dt = start + timedelta(hours=index)
+                next_dt = slot_dt + timedelta(hours=1)
+                return f'{slot_dt.strftime("%m-%d %H:00")}–{next_dt.strftime("%H:00")}'
             day = start + timedelta(days=index)
             return f'{day.strftime("%m-%d")} {"今天" if index == count - 1 else "周" + WEEKDAYS[day.weekday()]}'
 
@@ -6135,12 +6169,12 @@ class Dashboard:
             screen.put(labels_row, clear_start, " " * (clear_end - clear_start), "dim")
             screen.put(labels_row, col, text, "accent2", bold=True)
             parts = [(slot_title(cursor), "strong", True), ("   ", "dim")]
-            if today and cursor > hour:
+            if is_today and cursor > hour:
                 parts.append(("尚未到达", "dim"))
             else:
                 parts += [(self.fmt(values[cursor]), "accent2", True), (" tokens", "label"),
                           (f" · {responses[cursor]:,} 次", "dim")]
-                if today and cursor == hour:
+                if (is_today and cursor == hour) or (is_24h and cursor == count - 1):
                     parts.append(("  进行中", "green"))
                 screen.right(info_row, inner + inner_width, f"占 {percent(values[cursor], total)}", "dim")
             screen.parts(info_row, inner, parts, inner_width - 10)
@@ -6234,7 +6268,7 @@ class Dashboard:
             screen.right(row + height - 2, inner + inner_width, f"{self.offset + 1}–{end} / {len(rows)}", "faint")
 
     def footer(self, row, left, width):
-        items = [("1-4", "范围"), ("S", "来源"), ("U", "精确" if self.compact_units else "K/M")]
+        items = [(f"1-{len(RANGES)}", "范围"), ("S", "来源"), ("U", "精确" if self.compact_units else "K/M")]
         if self.chart_visible:
             items.append(("Tab", "面板"))
         if self.effective_focus() == "chart":

@@ -856,6 +856,50 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(short.chart(range: .all, now: now).unit, .day)
     }
 
+    func testLast24HoursRangeUsesRolling24HourWindowAndRefreshesAcrossHourBoundary() async throws {
+        // now = 2026-01-02T00:00:00Z == 2026-01-02 08:00+08:00 (Shanghai)
+        // Current hour: 08:00-09:00; 24-hour rolling window starts at 2026-01-01 09:00+08:00 (01:00Z)
+        let timestamps = [
+            "2026-01-01T00:59:59Z", // 2026-01-01 08:59:59+08:00 -> excluded
+            "2026-01-01T01:00:00Z", // 2026-01-01 09:00:00+08:00 -> oldest included bucket (index 0)
+            "2026-01-01T15:30:00Z", // 2026-01-01 23:30:00+08:00 -> yesterday late night
+            "2026-01-02T00:30:00Z", // 2026-01-02 08:30:00+08:00 -> current hour (index 23)
+            "2026-01-02T01:00:00Z", // 2026-01-02 09:00:00+08:00 -> future hour, excluded
+        ]
+        let data = timestamps.map { response($0, fields: #","input_tokens":10"#) }.joined(separator: "\n") + "\n"
+        let responses = TranscriptParser.parse(Data(data.utf8), source: .app)
+
+        let report = UsageReport(responses: responses, range: .last24Hours, now: now)
+        XCTAssertEqual(report.overall.responses, 3)
+        XCTAssertEqual(report.overall.tokens.total, 30)
+
+        let chart = report.chart(range: .last24Hours, now: now)
+        XCTAssertEqual(chart.unit, .hour)
+        XCTAssertEqual(chart.buckets.count, 24)
+        XCTAssertEqual(chart.buckets.first?.subtotal.tokens.total, 10)
+        XCTAssertEqual(chart.buckets.last?.subtotal.tokens.total, 10)
+        XCTAssertEqual(chart.buckets.map(\.subtotal.tokens.total).reduce(0, +), 30)
+        XCTAssertTrue(try XCTUnwrap(chart.buckets.last).isCurrent)
+        XCTAssertFalse(chart.buckets.contains(where: \.isFuture))
+
+        // Verify TranscriptScanner rebuilds snapshot when crossing an hour boundary even without file changes.
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let path = "antigravity-cli/logs/transcript_full.jsonl"
+        try write(response("2026-01-01T01:00:00Z", fields: #","input_tokens":10"#) + "\n", to: path, under: root)
+
+        let first = await scanner.refresh(now: now)
+        let snapAt08 = try XCTUnwrap(first)
+        XCTAssertEqual(snapAt08.reports[.last24Hours]?.overall.tokens.total, 10)
+        let sameHour = await scanner.refresh(now: now.addingTimeInterval(600))
+        XCTAssertNil(sameHour) // same hour
+
+        let nextHour = await scanner.refresh(now: now.addingTimeInterval(3600))
+        let snapAt09 = try XCTUnwrap(nextHour)
+        XCTAssertEqual(snapAt09.reports[.last24Hours]?.overall.tokens.total, 0)
+    }
+
     private func response(_ timestamp: String, fields: String) -> String {
         #"{"type":"PLANNER_RESPONSE","created_at":"\#(timestamp)","model":"\#(model)"\#(fields)}"#
     }

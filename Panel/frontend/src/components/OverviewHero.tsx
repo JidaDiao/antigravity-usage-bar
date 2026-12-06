@@ -20,6 +20,7 @@ interface OverviewHeroProps {
 
 const RANGE_TITLE: Record<string, string> = {
   '5h': '近 5 小时',
+  '24h': '近 24 小时',
   today: '今天',
   week: '本周',
   '7d': '近 7 天',

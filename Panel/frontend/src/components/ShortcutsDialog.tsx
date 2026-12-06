@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import { OverlayShell } from './ui/OverlayShell';
 
 const SHORTCUTS: { keys: string[]; label: string }[] = [
-  { keys: ['1', '–', '7'], label: '切换时间范围（近 5h → 全部）' },
+  { keys: ['1', '–', '8'], label: '切换时间范围（近 5h → 全部）' },
   { keys: ['R'], label: '立即刷新' },
   { keys: ['U'], label: '切换 K/M 简写与精确数值' },
   { keys: ['V'], label: '切换「按使用人 / 按订阅池」视角' },

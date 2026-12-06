@@ -177,6 +177,8 @@ struct PanelSegmented<Value: Hashable>: View {
                 } label: {
                     Text(item.title)
                         .font(.system(size: compact ? 12 : 12.5, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(selected ? palette.foreground : palette.muted)
                         .padding(.horizontal, compact ? 10 : 6)
                         .frame(maxWidth: compact ? nil : .infinity)
@@ -650,12 +652,13 @@ enum ChartLabels {
         }
     }
 
-    static func detail(_ bucket: UsageChartBucket, unit: UsageChartUnit) -> String {
+    static func detail(_ bucket: UsageChartBucket, unit: UsageChartUnit, showDateForHour: Bool = false) -> String {
         let parts = calendar.dateComponents([.month, .day, .hour, .weekday], from: bucket.start)
         switch unit {
         case .hour:
             let hour = parts.hour ?? 0
-            return String(format: "%02d:00–%02d:00", hour, (hour + 1) % 24)
+            let time = String(format: "%02d:00–%02d:00", hour, (hour + 1) % 24)
+            return showDateForHour ? "\(parts.month ?? 1)/\(parts.day ?? 1) \(time)" : time
         case .day:
             let weekday = weekdays[max(0, min(6, (parts.weekday ?? 1) - 1))]
             return "\(parts.month ?? 1)/\(parts.day ?? 1) \(weekday)"

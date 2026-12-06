@@ -27,6 +27,7 @@ actor TranscriptScanner {
     private var metadataReader: SessionMetadataReader
     private var cache: [Transcript: CachedTranscript] = [:]
     private var previousDay: Date?
+    private var previousHour: Date?
     private var previousFailures = 0
 
     init(geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini")) {
@@ -67,8 +68,10 @@ actor TranscriptScanner {
         changed = changed || cache.count != nextCache.count
         cache = nextCache
         let day = UsageCalendar.shanghai.startOfDay(for: now)
-        guard changed || day != previousDay || failures != previousFailures else { return nil }
+        let hour = UsageCalendar.shanghai.dateInterval(of: .hour, for: now)?.start
+        guard changed || day != previousDay || hour != previousHour || failures != previousFailures else { return nil }
         previousDay = day
+        previousHour = hour
         previousFailures = failures
 
         let responses = cache.values.flatMap(\.parsed.responses)

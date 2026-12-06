@@ -269,7 +269,7 @@ class UsageTests(unittest.TestCase):
         self.assertNotIn("▛".encode(), initial)
         if "当前账号不可用".encode() not in initial:
             read_until("当前账号不可用".encode())
-        os.write(master, b"4")
+        os.write(master, b"5")
         read_until(b"OLD-BUCKET")
         os.write(master, b"s\t\r")
         read_until("Esc 返回".encode())
@@ -1154,6 +1154,86 @@ class UsageTests(unittest.TestCase):
             board2.render(5.0)
             self.assertIn("Alice   ● Bob", narrow.lines()[1])
 
+    def test_rolling_24h_range_scanner_cache_invalidation_and_tui_switch(self):
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime(2026, 4, 10, 8, 25, 0, tzinfo=tz)
+        log = self.gemini / "antigravity" / "brain" / "sess-24h" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        self.write(log, "\n".join([
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-09T08:59:59+08:00",  # excluded (24h+ ago)
+                "model": "gemini-2.5-pro",
+                "input_tokens": 500, "output_tokens": 0, "cache_read_tokens": 0,
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-09T09:10:00+08:00",  # oldest included slot (index 0)
+                "model": "gemini-2.5-pro",
+                "input_tokens": 100, "output_tokens": 0, "cache_read_tokens": 0,
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-10T08:10:00+08:00",  # current hour (index 23)
+                "model": "gemini-2.5-pro",
+                "input_tokens": 250, "output_tokens": 0, "cache_read_tokens": 0,
+            }),
+        ]) + "\n")
+
+        scanner = usage.Scanner(self.gemini)
+        snap = scanner.scan(now)
+        report_24h = snap["reports"]["all"]["24h"]
+        self.assertEqual(report_24h["overall"]["total_tokens"], 350)
+        self.assertEqual(len(report_24h["trend"]["values"]), 24)
+        self.assertEqual(report_24h["trend"]["values"][0], 100)
+        self.assertEqual(report_24h["trend"]["values"][-1], 250)
+
+        # Crossing an hour boundary without file changes must rebuild scanner reports.
+        snap_same_hour = scanner.scan(now + timedelta(minutes=10))
+        self.assertFalse(scanner.last_changed)
+        self.assertEqual(snap_same_hour["reports"]["all"]["24h"]["overall"]["total_tokens"], 350)
+
+        snap_next_hour = scanner.scan(now + timedelta(hours=1))
+        self.assertTrue(scanner.last_changed)
+        self.assertEqual(snap_next_hour["reports"]["all"]["24h"]["overall"]["total_tokens"], 250)
+
+        # Snapshot cache expires on hour boundary.
+        runtime = self.root / "run-24h"
+        runtime.mkdir(mode=0o700)
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}):
+            directory = usage.runtime_directory(create=True)
+            t0 = now.replace(minute=59, second=55)
+            usage.write_snapshot(directory, scanner.scan(t0))
+            self.assertIsNotNone(usage.load_snapshot(self.gemini, t0 + timedelta(seconds=3)))
+            self.assertIsNone(usage.load_snapshot(self.gemini, t0 + timedelta(seconds=10)))
+
+        # TUI switches to 24h via '2' key and renders cleanly on wide and narrow windows.
+        with patch.object(usage.curses, "has_colors", lambda: False), \
+                patch.object(usage.curses, "doupdate", lambda: None), \
+                patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True):
+            win = FakeWindow(26, 108)
+            board = usage.Dashboard(win, self.gemini, tz, "today", "all")
+            board.screen.ascii = False
+            board.auto_update_started = True
+            board.snapshot = snap
+            board.accounts = [{"name": "Alice", "email": "alice@example.com"}]
+            board.retarget(0, "intro")
+            board.handle_key(ord("2"), 1.0)
+            self.assertEqual(board.range, "24h")
+            board.render(5.0)
+            rendered = "\n".join(win.lines())
+            self.assertIn("近 24h", rendered)
+            self.assertIn("每小时", rendered)
+
+            narrow = FakeWindow(20, 40)
+            board_narrow = usage.Dashboard(narrow, self.gemini, tz, "24h", "all")
+            board_narrow.screen.ascii = False
+            board_narrow.auto_update_started = True
+            board_narrow.snapshot = snap
+            board_narrow.retarget(0, "intro")
+            board_narrow.render(5.0)
+            self.assertIn("近 24h", narrow.lines()[4])
+            self.assertIn("CLI", narrow.lines()[4])
+
 
 class RemoteSyncTests(unittest.TestCase):
     def setUp(self):
@@ -1270,6 +1350,7 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertEqual(usage_data["summary"]["today"]["overall"]["tool_calls"], 2)
         self.assertEqual(usage_data["summary"]["7d"]["overall"]["total_tokens"], 785)
         self.assertEqual(usage_data["summary"]["all"]["overall"]["total_tokens"], 1785)
+        self.assertEqual(set(usage_data["summary"]), {"today", "7d", "30d", "all"})
         self.assertEqual(usage_data["buckets"]["hourly_window_hours"], 48)
         self.assertEqual(len(usage_data["buckets"]["hourly"]), 3)
         self.assertEqual(len(usage_data["buckets"]["hourly_prompts"]), 2)
@@ -2402,6 +2483,7 @@ class QuotaGuardTests(unittest.TestCase):
                 self.assertGreaterEqual(len(calls), 3)
                 stopped.set()
                 worker.join(timeout=2.0)
+
 
 
 

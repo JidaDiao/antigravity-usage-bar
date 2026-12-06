@@ -13,18 +13,28 @@ enum UsageCalendar {
 
 enum UsageRange: String, CaseIterable, Identifiable, Sendable {
     case today = "今天"
+    case last24Hours = "近 24h"
     case week = "7 天"
     case month = "30 天"
     case all = "全部"
 
     var id: Self { self }
-    var chartUnit: Calendar.Component { self == .today ? .hour : .day }
+    var isHourly: Bool { self == .today || self == .last24Hours }
+    var chartUnit: Calendar.Component { isHourly ? .hour : .day }
 
     func interval(containing now: Date, calendar: Calendar) -> Range<Date>? {
         let today = calendar.startOfDay(for: now)
         let daysBack: Int
         switch self {
         case .today: daysBack = 0
+        case .last24Hours:
+            guard let currentHour = calendar.dateInterval(of: .hour, for: now)?.start,
+                  let start = calendar.date(byAdding: .hour, value: -23, to: currentHour),
+                  let end = calendar.date(byAdding: .hour, value: 1, to: currentHour),
+                  start < end else {
+                return nil
+            }
+            return start..<end
         case .week: daysBack = 6
         case .month: daysBack = 29
         case .all: return nil
@@ -404,7 +414,7 @@ extension UsageReport {
     func chart(range: UsageRange, now: Date, calendar: Calendar = UsageCalendar.shanghai) -> UsageChart {
         guard let interval = chartInterval else { return .empty }
 
-        var unit: UsageChartUnit = range == .today ? .hour : .day
+        var unit: UsageChartUnit = range.isHourly ? .hour : .day
         var lowerBound = interval.lowerBound
         if unit == .day,
            let days = calendar.dateComponents([.day], from: interval.lowerBound, to: interval.upperBound).day,
