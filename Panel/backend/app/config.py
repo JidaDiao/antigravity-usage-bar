@@ -7,7 +7,7 @@ import secrets
 from zoneinfo import ZoneInfo
 
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 
