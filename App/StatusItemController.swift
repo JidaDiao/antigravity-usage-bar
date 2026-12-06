@@ -181,6 +181,7 @@ final class StatusItemController: NSObject {
         panel.makeKey()
         statusItem.button?.highlight(true)
         store.setPanelVisible(true)
+        remoteSync.reloadGuardStatus()
 
         state.openedAt = Date()
         state.openCount += 1

@@ -33,7 +33,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time as wall_time
 from unicodedata import category as unicode_category, combining, east_asian_width
 from urllib import error as urllib_error, request as urllib_request
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit, urlunsplit
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -43,7 +43,7 @@ except ImportError:
     curses = None
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
 UPDATE_CHECK_INTERVAL = 12 * 3600
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
@@ -1621,14 +1621,15 @@ def remote_sync_state_path(config_path=None):
 
 
 @contextmanager
-def _remote_sync_lock(config_path):
+def _remote_sync_lock(config_path, restrict_dir=True):
     path = remote_sync_config_path(config_path)
     directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(directory, 0o700)
-    except OSError:
-        pass
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700 if restrict_dir else 0o755)
+    if restrict_dir:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     lock_path = directory / f".{path.name}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -1645,13 +1646,14 @@ def _remote_sync_lock(config_path):
         os.close(fd)
 
 
-def _write_private_json_atomic(path, payload):
+def _write_private_json_atomic(path, payload, restrict_dir=True):
     directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(directory, 0o700)
-    except OSError:
-        pass
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700 if restrict_dir else 0o755)
+    if restrict_dir:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     temp_path = directory / f".{path.name}.{uuid.uuid4().hex}.tmp"
     fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -1659,6 +1661,11 @@ def _write_private_json_atomic(path, payload):
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
             try:
                 os.fchmod(stream.fileno(), 0o600)
             except OSError:
@@ -2309,7 +2316,25 @@ def push_remote_sync_payload(payload, endpoint_url, token="", opener=None):
         with opener.open(request, timeout=REMOTE_SYNC_TIMEOUT) as response:
             status = getattr(response, "status", None) or response.getcode()
             if 200 <= status <= 299:
-                return {"status_code": status, "event_id": payload["event_id"]}
+                body_bytes = response.read(524288)
+                stale = False
+                policy = None
+                if body_bytes:
+                    try:
+                        parsed_body = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                        if isinstance(parsed_body, dict):
+                            stale = bool(parsed_body.get("stale", False))
+                            maybe_policy = parsed_body.get("policy")
+                            if isinstance(maybe_policy, dict):
+                                policy = maybe_policy
+                    except (ValueError, TypeError):
+                        pass
+                return {
+                    "status_code": status,
+                    "event_id": payload["event_id"],
+                    "stale": stale,
+                    "policy": policy,
+                }
             detail = _extract_sync_error_detail(response.read(REMOTE_SYNC_MAX_ERROR_BYTES))
             if 300 <= status <= 399:
                 raise RemoteSyncError(f"服务器返回重定向（HTTP {status}），请填写最终接收地址", status_code=status)
@@ -2447,6 +2472,13 @@ class RemoteSyncWorker(Thread):
         tried_persist_missing = False
         has_sent_startup = False
         next_push_at = 0.0
+        suggested_sync_interval = None
+        last_push_done_mono = None
+        trigger_path = quota_guard_dir() / QUOTA_GUARD_TRIGGER_FILENAME
+        try:
+            last_trigger_mtime = trigger_path.stat().st_mtime_ns if trigger_path.exists() else None
+        except OSError:
+            last_trigger_mtime = None
 
         while not self.stopped.is_set():
             try:
@@ -2495,8 +2527,22 @@ class RemoteSyncWorker(Thread):
 
                 now_mono = monotonic()
                 if next_push_at > now_mono:
-                    self.stopped.wait(min(2.0, next_push_at - now_mono))
-                    continue
+                    triggered = False
+                    if consecutive_failures == 0:
+                        try:
+                            if trigger_path.exists():
+                                trig_mtime = trigger_path.stat().st_mtime_ns
+                                if (
+                                    (last_trigger_mtime is None or trig_mtime > last_trigger_mtime)
+                                    and (last_push_done_mono is None or (now_mono - last_push_done_mono) >= 10.0)
+                                ):
+                                    last_trigger_mtime = trig_mtime
+                                    triggered = True
+                        except OSError:
+                            pass
+                    if not triggered:
+                        self.stopped.wait(min(2.0, next_push_at - now_mono))
+                        continue
 
                 cache_copy, read_failures = self._snapshot_cache()
                 if cache_copy is None:
@@ -2542,6 +2588,26 @@ class RemoteSyncWorker(Thread):
                     )
                     has_sent_startup = True
                     consecutive_failures = 0
+                    last_push_done_mono = monotonic()
+                    try:
+                        if trigger_path.exists():
+                            last_trigger_mtime = trigger_path.stat().st_mtime_ns
+                    except OSError:
+                        pass
+                    policy = result.get("policy")
+                    if isinstance(policy, dict):
+                        try:
+                            save_quota_policy(policy)
+                        except OSError:
+                            pass
+                        raw_suggested = policy.get("suggested_sync_interval_seconds")
+                        suggested_sync_interval = (
+                            int(raw_suggested)
+                            if isinstance(raw_suggested, int) and not isinstance(raw_suggested, bool)
+                            else None
+                        )
+                    else:
+                        suggested_sync_interval = None
                     save_remote_sync_state({
                         "status": "ok",
                         "last_attempt_at": payload["sent_at"],
@@ -2554,6 +2620,7 @@ class RemoteSyncWorker(Thread):
                 except RemoteSyncError as error:
                     has_sent_startup = True
                     consecutive_failures += 1
+                    last_push_done_mono = monotonic()
                     previous = load_remote_sync_state(self.config_path)
                     save_remote_sync_state({
                         "status": "error",
@@ -2566,7 +2633,13 @@ class RemoteSyncWorker(Thread):
                     }, self.config_path)
                     print(f"agy-usage serve sync: {error.message}", file=sys.stderr)
 
-                delay = remote_sync_backoff_seconds(effective["interval_minutes"], consecutive_failures)
+                if consecutive_failures == 0 and suggested_sync_interval is not None:
+                    delay = min(
+                        remote_sync_backoff_seconds(effective["interval_minutes"], 0),
+                        max(15, suggested_sync_interval),
+                    )
+                else:
+                    delay = remote_sync_backoff_seconds(effective["interval_minutes"], consecutive_failures)
                 next_push_at = monotonic() + delay
             except Exception as error:
                 # Never let an unexpected error terminate the background sync thread.
@@ -3098,6 +3171,11 @@ def run_sync_command(argv):
             )
             try:
                 result = push_remote_sync_payload(payload, effective["endpoint_url"], effective["token"])
+                if isinstance(result.get("policy"), dict):
+                    try:
+                        save_quota_policy(result["policy"])
+                    except OSError:
+                        pass
                 save_remote_sync_state({
                     "status": "ok",
                     "last_attempt_at": payload["sent_at"],
@@ -3232,6 +3310,11 @@ def run_sync_command(argv):
 
         try:
             result = push_remote_sync_payload(payload, effective["endpoint_url"], effective["token"])
+            if isinstance(result.get("policy"), dict):
+                try:
+                    save_quota_policy(result["policy"])
+                except OSError:
+                    pass
             save_remote_sync_state({
                 "status": "ok",
                 "last_attempt_at": payload["sent_at"],
@@ -3275,6 +3358,996 @@ def run_sync_command(argv):
                 print(f"推送失败：{error.message}", file=sys.stderr)
             return 1
 
+    return 1
+
+
+# ---- Quota Guard (Local PreInvocation / Stop Hook) ------------------------------------------
+
+QUOTA_GUARD_NAMESPACE = "antigravity-usage-guard"
+QUOTA_GUARD_POLICY_FILENAME = "quota-policy.json"
+QUOTA_GUARD_CONFIG_FILENAME = "guard-config.json"
+QUOTA_GUARD_STATE_FILENAME = "guard-state.json"
+QUOTA_GUARD_SCRIPT_FILENAME = "agy-quota-guard.py"
+QUOTA_GUARD_TRIGGER_FILENAME = "sync-now.trigger"
+
+QUOTA_GUARD_SCRIPT_SOURCE = r'''#!/usr/bin/env python3
+"""Antigravity Usage Guard - Local PreInvocation/Stop Hook (Python stdlib only)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+
+POLICY_FILENAME = "quota-policy.json"
+CONFIG_FILENAME = "guard-config.json"
+STATE_FILENAME = "guard-state.json"
+RATE_FILENAME = "guard-rate.json"
+EVENTS_FILENAME = "guard-events.ndjson"
+TRIGGER_FILENAME = "sync-now.trigger"
+LOCK_FILENAME = "guard.lock"
+MAX_EVENT_LINES = 200
+MAX_JSON_BYTES = 1024 * 1024
+LOOP_WINDOW_SECONDS = 10.0
+LOOP_THRESHOLD = 5
+FAST_TRIGGER_RATIO = 0.85
+LOCK_WAIT_BUDGET_SECONDS = 0.1
+
+
+def _parse_cli_args(args: list[str]) -> tuple[str, str | None]:
+    mode: str | None = None
+    guard_dir_arg: str | None = None
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--guard-dir":
+            if idx + 1 < len(args):
+                guard_dir_arg = args[idx + 1]
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if arg.startswith("--guard-dir="):
+            guard_dir_arg = arg[len("--guard-dir="):]
+            idx += 1
+            continue
+        if not arg.startswith("-") and mode is None:
+            mode = arg
+        idx += 1
+    return mode or "PreInvocation", guard_dir_arg
+
+
+def _guard_dir(cli_guard_dir: str | None = None) -> Path:
+    if isinstance(cli_guard_dir, str) and cli_guard_dir.strip():
+        return Path(cli_guard_dir.strip()).expanduser()
+    override = os.environ.get("AGY_USAGE_GUARD_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        script_dir = Path(__file__).resolve().parent
+        if (script_dir / CONFIG_FILENAME).exists() or (script_dir / POLICY_FILENAME).exists():
+            return script_dir
+    except (NameError, OSError, RuntimeError):
+        pass
+    return Path.home() / ".gemini" / "antigravity-usage"
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _parse_iso(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.astimezone(timezone.utc)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
+def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "corrupt"
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON_BYTES:
+                return None, "corrupt"
+            parsed = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, "corrupt"
+    if not isinstance(parsed, dict):
+        return None, "invalid_type"
+    return parsed, None
+
+
+def _append_event(events_path: Path, event: dict) -> None:
+    try:
+        lines: list[str] = []
+        try:
+            fd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+        if len(lines) > MAX_EVENT_LINES:
+            lines = lines[-MAX_EVENT_LINES:]
+        _atomic_write_text(events_path, "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def _make_terminate_reply(message: str) -> dict:
+    return {
+        "injectSteps": [
+            {
+                "errorMessage": {
+                    "userMessage": message,
+                }
+            }
+        ],
+        "terminationBehavior": "terminate",
+    }
+
+
+def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datetime | None = None) -> tuple[dict, dict]:
+    now_dt = now_utc or _now_utc()
+    config, _ = _read_json_dict(guard_dir / CONFIG_FILENAME)
+    config = config or {}
+
+    if config.get("enabled") is False:
+        return {}, {
+            "decision": "allow",
+            "reason": "local_disabled",
+            "stale_warning": None,
+            "loop_warning": None,
+        }
+
+    policy, policy_err = _read_json_dict(guard_dir / POLICY_FILENAME)
+
+    cfg_fail = config.get("fail_mode")
+    pol_fail = policy.get("fail_mode") if isinstance(policy, dict) else None
+    fail_mode = cfg_fail if cfg_fail in ("open", "closed") else (pol_fail if pol_fail in ("open", "closed") else "open")
+
+    stale_reason: str | None = None
+    if policy_err is not None or policy is None:
+        stale_reason = f"policy_{policy_err or 'missing'}"
+    else:
+        exp_dt = _parse_iso(policy.get("expires_at"))
+        if exp_dt is None:
+            stale_reason = "policy_invalid_expiry"
+        elif now_dt > exp_dt:
+            stale_reason = "policy_expired"
+
+    if stale_reason is not None:
+        if fail_mode == "closed":
+            msg = (
+                "本地预算策略缺失或已过期，当前为保守拦截模式（Fail-Closed）。"
+                "请检查 Antigravity Usage Bar / agy-usage 同步状态并刷新策略。"
+            )
+            return _make_terminate_reply(msg), {
+                "decision": "block",
+                "reason": stale_reason,
+                "message": msg,
+                "stale_warning": stale_reason,
+            }
+        return {}, {
+            "decision": "allow",
+            "reason": stale_reason,
+            "stale_warning": f"预算策略状态异常（{stale_reason}），已按 Fail-Open 放行",
+        }
+
+    assert policy is not None
+    if policy.get("guard_enabled") is False:
+        return {}, {
+            "decision": "allow",
+            "reason": "panel_guard_disabled",
+            "stale_warning": None,
+        }
+
+    if policy.get("allowed") is False or policy.get("decision") == "block":
+        msg = str(
+            policy.get("user_message")
+            or "已达到拼车预算上限，已自动暂停本机普通会话调用。"
+        )
+        return _make_terminate_reply(msg), {
+            "decision": "block",
+            "reason": "quota_exceeded",
+            "message": msg,
+            "policy_id": policy.get("policy_id"),
+            "stale_warning": None,
+        }
+
+    return {}, {
+        "decision": "allow",
+        "reason": str(policy.get("decision") or "allow"),
+        "policy_id": policy.get("policy_id"),
+        "stale_warning": None,
+    }
+
+
+def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: dict) -> None:
+    conv_id = str(hook_payload.get("conversationId") or "").strip()
+    now_mono = time.time()
+    now_iso = _now_iso()
+    decision = meta.get("decision", "allow")
+    reason = meta.get("reason", "")
+
+    lock_path = guard_dir / LOCK_FILENAME
+    try:
+        guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(guard_dir, 0o700)
+        except OSError:
+            pass
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "r+", encoding="utf-8") as lock_fh:
+            deadline = time.monotonic() + LOCK_WAIT_BUDGET_SECONDS
+            locked = False
+            while True:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return
+                    time.sleep(0.005)
+                except OSError:
+                    return
+            try:
+                prev_state, _ = _read_json_dict(guard_dir / STATE_FILENAME)
+                loop_warning = prev_state.get("loop_warning") if isinstance(prev_state, dict) else None
+                should_log_event = decision == "block" or bool(meta.get("stale_warning"))
+                denial_count_10s = 0
+
+                if decision == "block" and conv_id:
+                    rate_data, _ = _read_json_dict(guard_dir / RATE_FILENAME)
+                    rate_data = rate_data if isinstance(rate_data, dict) else {}
+                    cutoff = now_mono - LOOP_WINDOW_SECONDS
+                    cleaned_rates: dict[str, list[float]] = {}
+                    for k, ts_list in rate_data.items():
+                        if isinstance(ts_list, list):
+                            kept = [float(t) for t in ts_list if isinstance(t, (int, float)) and float(t) >= cutoff]
+                            if kept:
+                                cleaned_rates[str(k)] = kept[-200:]
+                    conv_list = cleaned_rates.get(conv_id, [])
+                    conv_list.append(now_mono)
+                    cleaned_rates[conv_id] = conv_list
+                    denial_count_10s = len(conv_list)
+                    _atomic_write_json(guard_dir / RATE_FILENAME, cleaned_rates)
+
+                    if denial_count_10s >= LOOP_THRESHOLD:
+                        loop_warning = {
+                            "detected_at": now_iso,
+                            "conversation_id": conv_id,
+                            "count_10s": denial_count_10s,
+                            "message": "检测到疑似子代理在超额后连续重复触发拦截，请在 Antigravity 中手动停止子代理。",
+                        }
+                        # Throttle NDJSON logging during subagent retry storms.
+                        if denial_count_10s > LOOP_THRESHOLD and denial_count_10s % 20 != 0:
+                            should_log_event = False
+                elif decision == "allow":
+                    loop_warning = None
+
+                state_payload = {
+                    "updated_at": now_iso,
+                    "last_decision": decision,
+                    "last_reason": reason,
+                    "last_conversation_id": conv_id or None,
+                    "last_block_at": now_iso if decision == "block" else (prev_state.get("last_block_at") if isinstance(prev_state, dict) else None),
+                    "last_block_message": meta.get("message") if decision == "block" else (prev_state.get("last_block_message") if isinstance(prev_state, dict) else None),
+                    "stale_warning": meta.get("stale_warning"),
+                    "loop_warning": loop_warning,
+                }
+                _atomic_write_json(guard_dir / STATE_FILENAME, state_payload)
+
+                if should_log_event:
+                    event_row = {
+                        "at": now_iso,
+                        "event": "PreInvocation",
+                        "decision": decision,
+                        "reason": reason,
+                        "conversation_id": conv_id or None,
+                    }
+                    if denial_count_10s >= LOOP_THRESHOLD:
+                        event_row["loop_count_10s"] = denial_count_10s
+                    _append_event(guard_dir / EVENTS_FILENAME, event_row)
+            finally:
+                if locked:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _handle_stop(guard_dir: Path) -> dict:
+    config, _ = _read_json_dict(guard_dir / CONFIG_FILENAME)
+    if isinstance(config, dict) and config.get("enabled") is False:
+        return {}
+
+    policy, err = _read_json_dict(guard_dir / POLICY_FILENAME)
+    if err is None and policy is not None and policy.get("guard_enabled") is True:
+        exp_dt = _parse_iso(policy.get("expires_at"))
+        is_expired = exp_dt is None or _now_utc() > exp_dt
+        should_trigger = policy.get("decision") == "block" or is_expired
+        if not should_trigger:
+            if "suggested_sync_interval_seconds" in policy:
+                should_trigger = policy.get("suggested_sync_interval_seconds") is not None
+            else:
+                try:
+                    ratio = float(policy.get("highest_ratio") or 0.0)
+                except (TypeError, ValueError):
+                    ratio = 0.0
+                should_trigger = ratio >= FAST_TRIGGER_RATIO
+        if should_trigger:
+            try:
+                guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.chmod(guard_dir, 0o700)
+                except OSError:
+                    pass
+                trigger_path = guard_dir / TRIGGER_FILENAME
+                fd = os.open(
+                    trigger_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                    0o600,
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f"{time.time():.3f}\n")
+            except OSError:
+                pass
+    return {}
+
+
+def _read_stdin_json() -> dict:
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return {}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    mode, cli_guard_dir = _parse_cli_args(args)
+
+    if mode == "verify":
+        try:
+            guard_dir = _guard_dir(cli_guard_dir)
+            t0 = time.perf_counter()
+            reply, meta = _evaluate_pre_invocation(guard_dir, {})
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            print(json.dumps({"ok": True, "elapsed_ms": elapsed_ms, "reply": reply, "meta": meta}, ensure_ascii=False))
+        except BaseException as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+    try:
+        guard_dir = _guard_dir(cli_guard_dir)
+        payload = _read_stdin_json()
+        if mode == "Stop":
+            reply = _handle_stop(guard_dir)
+            print(json.dumps(reply, ensure_ascii=False))
+            return 0
+
+        reply, meta = _evaluate_pre_invocation(guard_dir, payload)
+        try:
+            _record_pre_invocation_outcome(guard_dir, payload, meta)
+        except Exception:
+            pass
+        print(json.dumps(reply, ensure_ascii=False))
+        return 0
+    except BaseException:
+        # Never fail-open silently with invalid stdout; always emit valid JSON.
+        print("{}")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def quota_guard_dir(override=None):
+    if override is not None:
+        return Path(override).expanduser().absolute()
+    env_dir = os.environ.get("AGY_USAGE_GUARD_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().absolute()
+    return Path.home() / ".gemini" / "antigravity-usage"
+
+
+def hooks_config_path(override=None):
+    if override is not None:
+        return Path(override).expanduser().absolute()
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def _write_private_bytes_atomic(path, raw_bytes, mode=0o600, restrict_dir=True):
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700 if restrict_dir else 0o755)
+    if restrict_dir:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    temp_path = directory / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw_bytes)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(temp_path, mode)
+        except OSError:
+            pass
+        os.replace(temp_path, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def save_quota_policy(policy, guard_dir=None):
+    target = quota_guard_dir(guard_dir) / QUOTA_GUARD_POLICY_FILENAME
+    _write_private_json_atomic(target, policy)
+    return target
+
+
+def load_quota_policy(guard_dir=None):
+    target = quota_guard_dir(guard_dir) / QUOTA_GUARD_POLICY_FILENAME
+    try:
+        parsed = _read_private_json(target)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _read_hooks_json_dict(hpath):
+    if hpath.is_symlink():
+        raise RemoteSyncError(f"hooks.json 是符号链接，已拒绝读取或修改：{hpath}")
+    fd = os.open(hpath, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            raise RemoteSyncError(f"hooks.json 不是有效常规文件：{hpath}")
+        raw_bytes = stream.read()
+    loaded = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(loaded, dict):
+        raise RemoteSyncError("现有 hooks.json 顶层不是 JSON 对象")
+    return loaded, raw_bytes
+
+
+def _prune_hooks_backups(hooks_path, keep=5):
+    backups = []
+    for candidate in hooks_path.parent.glob("hooks.json.bak.*"):
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            backups.append((candidate.stat().st_mtime_ns, candidate.name, candidate))
+        except OSError:
+            continue
+    backups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, old in backups[keep:]:
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _backup_hooks_file(hooks_path, raw_bytes=None):
+    if hooks_path.is_symlink():
+        raise RemoteSyncError(f"hooks.json 是符号链接，已拒绝备份：{hooks_path}")
+    if not hooks_path.exists():
+        return None
+    if raw_bytes is None:
+        fd = os.open(hooks_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            raw_bytes = stream.read()
+    now_utc = datetime.now(dt_timezone.utc)
+    stamp = f"{now_utc.strftime('%Y%m%dT%H%M%S')}{now_utc.microsecond // 1000:03d}Z-{uuid.uuid4().hex[:4]}"
+    backup_path = hooks_path.with_name(f"hooks.json.bak.{stamp}")
+    _write_private_bytes_atomic(backup_path, raw_bytes, mode=0o600, restrict_dir=False)
+    _prune_hooks_backups(hooks_path, keep=5)
+    return backup_path
+
+
+def _resolve_guard_python(explicit=None):
+    if explicit:
+        return str(explicit)
+    return sys.executable or shutil.which("python3") or "/usr/bin/python3"
+
+
+def install_quota_guard(fail_mode="open", guard_dir=None, hooks_path=None, python_path=None):
+    if fail_mode not in ("open", "closed"):
+        raise RemoteSyncError("fail_mode 仅支持 open 或 closed")
+    gdir = quota_guard_dir(guard_dir)
+    hpath = hooks_config_path(hooks_path)
+    if hpath.is_symlink():
+        raise RemoteSyncError(f"hooks.json 是符号链接，已拒绝覆写：{hpath}")
+
+    script_path = gdir / QUOTA_GUARD_SCRIPT_FILENAME
+    py = _resolve_guard_python(python_path)
+    q_py = shlex.quote(py)
+    q_script = shlex.quote(str(script_path))
+    q_gdir = shlex.quote(str(gdir))
+
+    with _remote_sync_lock(hpath, restrict_dir=False):
+        hooks_data = {}
+        raw_existing = None
+        if hpath.exists() or hpath.is_symlink():
+            try:
+                hooks_data, raw_existing = _read_hooks_json_dict(hpath)
+            except RemoteSyncError:
+                raise
+            except (OSError, ValueError, TypeError) as error:
+                raise RemoteSyncError(f"现有 hooks.json 格式无效，已中止以防覆盖：{error}") from error
+            _backup_hooks_file(hpath, raw_bytes=raw_existing)
+
+        _write_private_bytes_atomic(script_path, QUOTA_GUARD_SCRIPT_SOURCE.encode("utf-8"), mode=0o700)
+        _write_private_json_atomic(gdir / QUOTA_GUARD_CONFIG_FILENAME, {"enabled": True, "fail_mode": fail_mode})
+
+        hooks_data[QUOTA_GUARD_NAMESPACE] = {
+            "PreInvocation": [
+                {"type": "command", "command": f"{q_py} {q_script} PreInvocation --guard-dir {q_gdir}", "timeout": 2}
+            ],
+            "Stop": [
+                {"type": "command", "command": f"{q_py} {q_script} Stop --guard-dir {q_gdir}", "timeout": 2}
+            ],
+        }
+        _write_private_json_atomic(hpath, hooks_data, restrict_dir=False)
+    return get_quota_guard_status(guard_dir=gdir, hooks_path=hpath)
+
+
+def uninstall_quota_guard(guard_dir=None, hooks_path=None):
+    gdir = quota_guard_dir(guard_dir)
+    hpath = hooks_config_path(hooks_path)
+    if hpath.is_symlink():
+        raise RemoteSyncError(f"hooks.json 是符号链接，已拒绝修改：{hpath}")
+
+    with _remote_sync_lock(hpath, restrict_dir=False):
+        if hpath.exists() or hpath.is_symlink():
+            try:
+                loaded, raw_existing = _read_hooks_json_dict(hpath)
+            except RemoteSyncError:
+                raise
+            except (OSError, ValueError, TypeError) as error:
+                raise RemoteSyncError(f"现有 hooks.json 格式无效，已中止卸载：{error}") from error
+            if QUOTA_GUARD_NAMESPACE in loaded:
+                _backup_hooks_file(hpath, raw_bytes=raw_existing)
+                loaded.pop(QUOTA_GUARD_NAMESPACE, None)
+                _write_private_json_atomic(hpath, loaded, restrict_dir=False)
+
+    cfg_path = gdir / QUOTA_GUARD_CONFIG_FILENAME
+    if cfg_path.exists():
+        try:
+            cfg = _read_private_json(cfg_path)
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except (OSError, ValueError, TypeError):
+            cfg = {}
+        cfg["enabled"] = False
+        cfg.setdefault("fail_mode", "open")
+        _write_private_json_atomic(cfg_path, cfg)
+
+    state_path = gdir / QUOTA_GUARD_STATE_FILENAME
+    if state_path.exists():
+        try:
+            st = _read_private_json(state_path)
+            if isinstance(st, dict) and (st.get("loop_warning") is not None or st.get("stale_warning") is not None):
+                st["loop_warning"] = None
+                st["stale_warning"] = None
+                _write_private_json_atomic(state_path, st)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    try:
+        (gdir / QUOTA_GUARD_TRIGGER_FILENAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    return get_quota_guard_status(guard_dir=gdir, hooks_path=hpath)
+
+
+def get_quota_guard_status(guard_dir=None, hooks_path=None):
+    gdir = quota_guard_dir(guard_dir)
+    hpath = hooks_config_path(hooks_path)
+    script_path = gdir / QUOTA_GUARD_SCRIPT_FILENAME
+    script_installed = script_path.exists() and not script_path.is_symlink()
+
+    hook_installed = False
+    hooks_error = None
+    if hpath.exists() or hpath.is_symlink():
+        try:
+            loaded, _ = _read_hooks_json_dict(hpath)
+            ns_entry = loaded.get(QUOTA_GUARD_NAMESPACE)
+            if isinstance(ns_entry, dict):
+                pre = ns_entry.get("PreInvocation")
+                stop = ns_entry.get("Stop")
+                hook_installed = (isinstance(pre, list) and len(pre) > 0) or (isinstance(stop, list) and len(stop) > 0)
+        except RemoteSyncError as error:
+            hooks_error = error.message
+        except (OSError, ValueError, TypeError):
+            hooks_error = "hooks.json 格式无效"
+
+    cfg_path = gdir / QUOTA_GUARD_CONFIG_FILENAME
+    local_enabled = True
+    fail_mode = "open"
+    if cfg_path.exists():
+        try:
+            cfg = _read_private_json(cfg_path)
+            if isinstance(cfg, dict):
+                local_enabled = bool(cfg.get("enabled", True))
+                if cfg.get("fail_mode") in ("open", "closed"):
+                    fail_mode = cfg["fail_mode"]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    policy = load_quota_policy(gdir)
+    runtime_state = None
+    state_path = gdir / QUOTA_GUARD_STATE_FILENAME
+    if state_path.exists():
+        try:
+            st = _read_private_json(state_path)
+            if isinstance(st, dict):
+                runtime_state = st
+        except (OSError, ValueError, TypeError):
+            pass
+
+    return {
+        "guard_dir": str(gdir),
+        "hooks_path": str(hpath),
+        "hook_installed": hook_installed,
+        "script_installed": script_installed,
+        "local_enabled": local_enabled,
+        "active": bool(hook_installed and script_installed and local_enabled),
+        "fail_mode": fail_mode,
+        "hooks_error": hooks_error,
+        "policy": policy,
+        "runtime_state": runtime_state,
+    }
+
+
+def quota_check_url_from_push(endpoint_url, device_id):
+    valid_url, url_error = validate_sync_url(endpoint_url)
+    if url_error is not None:
+        raise RemoteSyncError(url_error)
+    clean_device_id = (device_id or "").strip() if isinstance(device_id, str) else ""
+    if not _is_valid_device_id(clean_device_id):
+        raise RemoteSyncError("设备 ID 格式无效")
+    parts = urlsplit(valid_url)
+    path = (parts.path or "").rstrip("/")
+    if path.endswith("/api/v1/usage/push"):
+        next_path = path[: -len("/api/v1/usage/push")] + "/api/v1/quota/check"
+    elif path.endswith("/usage/push"):
+        next_path = path[: -len("/usage/push")] + "/quota/check"
+    elif path.endswith("/push"):
+        next_path = path[: -len("/push")] + "/quota/check"
+    elif "/api/v1/" in path:
+        next_path = path[: path.index("/api/v1/")] + "/api/v1/quota/check"
+    elif path.endswith("/api/v1"):
+        next_path = path + "/quota/check"
+    else:
+        next_path = "/api/v1/quota/check"
+    qs = parse_qs(parts.query, keep_blank_values=True)
+    qs["device_id"] = [clean_device_id]
+    flat_items = [(k, v) for k, vals in qs.items() for v in vals]
+    return urlunsplit((parts.scheme, parts.netloc, next_path, urlencode(flat_items), ""))
+
+
+def fetch_quota_policy(endpoint_url, device_id, token="", opener=None):
+    check_url = quota_check_url_from_push(endpoint_url, device_id)
+    valid_token, token_error = validate_sync_token(token)
+    if token_error is not None:
+        raise RemoteSyncError(token_error)
+
+    headers = {
+        "Accept": "application/json",
+        "X-Device-Id": device_id,
+    }
+    if valid_token:
+        headers["Authorization"] = f"Bearer {valid_token}"
+
+    request = urllib_request.Request(check_url, headers=headers, method="GET")
+    if opener is None:
+        opener = urllib_request.build_opener(
+            _SyncNoRedirectHandler(),
+            urllib_request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+
+    try:
+        with opener.open(request, timeout=REMOTE_SYNC_TIMEOUT) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            body_bytes = response.read(524288)
+            if 200 <= status <= 299:
+                parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("policy"), dict):
+                    return parsed["policy"]
+                raise RemoteSyncError("服务端未返回有效策略", status_code=status)
+            detail = _extract_sync_error_detail(body_bytes[:REMOTE_SYNC_MAX_ERROR_BYTES])
+            if 300 <= status <= 399:
+                raise RemoteSyncError(f"服务器返回重定向（HTTP {status}）", status_code=status)
+            if status in (401, 403):
+                raise RemoteSyncError(f"鉴权失败（HTTP {status}）{('：' + detail) if detail else ''}", status_code=status, is_auth_error=True)
+            raise RemoteSyncError(f"服务端返回异常（HTTP {status}）{('：' + detail) if detail else ''}", status_code=status)
+    except urllib_error.HTTPError as error:
+        status = error.code
+        try:
+            err_bytes = error.read(REMOTE_SYNC_MAX_ERROR_BYTES)
+        except (OSError, http.client.HTTPException):
+            err_bytes = b""
+        detail = _extract_sync_error_detail(err_bytes)
+        if status in (401, 403):
+            raise RemoteSyncError(f"鉴权失败（HTTP {status}）{('：' + detail) if detail else ''}", status_code=status, is_auth_error=True) from None
+        raise RemoteSyncError(f"服务端拒绝（HTTP {status}）{('：' + detail) if detail else ''}", status_code=status) from None
+    except (urllib_error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ValueError, OSError) as error:
+        raise RemoteSyncError(f"获取策略失败：{error}") from None
+
+
+_TUI_BADGE_CACHE: dict[str, object] = {
+    "dir": None,
+    "checked_at": -1e9,
+    "mtimes": None,
+    "badge": None,
+}
+
+
+def _file_mtime_ns(path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _tui_guard_badge():
+    gdir = quota_guard_dir()
+    cfg_path = gdir / QUOTA_GUARD_CONFIG_FILENAME
+    pol_path = gdir / QUOTA_GUARD_POLICY_FILENAME
+    state_path = gdir / QUOTA_GUARD_STATE_FILENAME
+    now_mono = monotonic()
+    mtimes = (_file_mtime_ns(cfg_path), _file_mtime_ns(pol_path), _file_mtime_ns(state_path))
+    if (
+        _TUI_BADGE_CACHE["dir"] == str(gdir)
+        and _TUI_BADGE_CACHE["mtimes"] == mtimes
+        and (now_mono - float(_TUI_BADGE_CACHE["checked_at"])) < 2.0
+    ):
+        return _TUI_BADGE_CACHE["badge"]
+
+    badge = None
+    local_disabled = False
+    try:
+        if cfg_path.exists():
+            cfg = _read_private_json(cfg_path)
+            if isinstance(cfg, dict) and cfg.get("enabled") is False:
+                local_disabled = True
+    except (OSError, ValueError, TypeError):
+        pass
+
+    if not local_disabled:
+        loop_warning = False
+        try:
+            if state_path.exists():
+                st = _read_private_json(state_path)
+                if isinstance(st, dict) and st.get("loop_warning"):
+                    loop_warning = True
+        except (OSError, ValueError, TypeError):
+            pass
+
+        if loop_warning:
+            badge = ("  ·  子代理循环拦截", "amber")
+        else:
+            policy = load_quota_policy(gdir)
+            if isinstance(policy, dict) and policy.get("guard_enabled"):
+                exp_raw = policy.get("expires_at")
+                exp_dt = _parse_timestamp(exp_raw) if isinstance(exp_raw, str) else None
+                if exp_dt is not None and datetime.now(dt_timezone.utc) <= exp_dt.astimezone(dt_timezone.utc):
+                    dec = policy.get("decision")
+                    if dec == "block":
+                        badge = ("  ·  预算已拦截", "amber")
+                    elif dec == "warn":
+                        badge = ("  ·  预算预警", "amber")
+
+    _TUI_BADGE_CACHE["dir"] = str(gdir)
+    _TUI_BADGE_CACHE["checked_at"] = now_mono
+    _TUI_BADGE_CACHE["mtimes"] = mtimes
+    _TUI_BADGE_CACHE["badge"] = badge
+    return badge
+
+
+def run_guard_command(argv):
+    parser = argparse.ArgumentParser(
+        prog="agy-usage guard",
+        description="管理 Antigravity 本机预算拦截全局 Hook（仅覆盖普通会话）",
+    )
+    subparsers = parser.add_subparsers(dest="action")
+
+    def add_guard_common(sub):
+        sub.add_argument("--guard-dir", type=Path, default=None, help="覆盖 Guard 状态目录，默认 ~/.gemini/antigravity-usage")
+        sub.add_argument("--hooks-path", type=Path, default=None, help="覆盖 hooks.json 路径，默认 ~/.gemini/config/hooks.json")
+        sub.add_argument("--json", action="store_true", help="输出 JSON")
+
+    install_p = subparsers.add_parser("install", help="安装并启用全局 Hook 熔断器")
+    add_guard_common(install_p)
+    install_p.add_argument("--fail-mode", choices=("open", "closed"), default="open", help="策略缺失或过期时的兜底行为，默认 open")
+
+    uninstall_p = subparsers.add_parser("uninstall", help="卸载全局 Hook 熔断器（保留其他 Hook）")
+    add_guard_common(uninstall_p)
+
+    status_p = subparsers.add_parser("status", help="查看 Hook 安装状态与当前本地策略")
+    add_guard_common(status_p)
+
+    check_p = subparsers.add_parser("check", help="从面板拉取并刷新本地策略缓存")
+    add_guard_common(check_p)
+    check_p.add_argument("--config", type=Path, default=None, help="远程推送配置文件路径")
+
+    verify_p = subparsers.add_parser("verify", help="干跑本地 Guard 脚本，校验输出合法性与响应耗时")
+    add_guard_common(verify_p)
+
+    args = parser.parse_args(argv)
+    if not args.action:
+        parser.print_help()
+        return 1
+
+    try:
+        if args.action == "install":
+            st = install_quota_guard(fail_mode=args.fail_mode, guard_dir=args.guard_dir, hooks_path=args.hooks_path)
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            else:
+                print(f"已安装全局 Hook：{st['hooks_path']}（兜底模式：{st['fail_mode']}，仅覆盖普通会话）")
+            return 0
+
+        if args.action == "uninstall":
+            st = uninstall_quota_guard(guard_dir=args.guard_dir, hooks_path=args.hooks_path)
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            else:
+                print(f"已卸载本工具 Hook：{st['hooks_path']}（其他 Hook 已保留）")
+            return 0
+
+        if args.action == "status":
+            st = get_quota_guard_status(guard_dir=args.guard_dir, hooks_path=args.hooks_path)
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            else:
+                print(f"启用状态：{'已启用' if st['active'] else ('已安装但未启用' if st['hook_installed'] else '未安装')}")
+                print(f"兜底模式：{st['fail_mode']} · 目录：{st['guard_dir']}")
+                pol = st.get("policy")
+                if isinstance(pol, dict):
+                    print(f"面板策略：{pol.get('decision')} · 最高水位 {round(float(pol.get('highest_ratio') or 0) * 100, 1)}% · 过期时间 {pol.get('expires_at')}")
+                else:
+                    print("面板策略：尚未缓存")
+                rs = st.get("runtime_state") or {}
+                if rs.get("loop_warning"):
+                    print(f"⚠ 子代理告警：{rs['loop_warning'].get('message')}")
+            return 0
+
+        if args.action == "check":
+            config_path = remote_sync_config_path(args.config)
+            stored, load_error = load_remote_sync_config_checked(config_path, create_if_missing=True)
+            if load_error is not None:
+                if args.json:
+                    print(json.dumps({"ok": False, "error": load_error}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"agy-usage guard: {load_error}", file=sys.stderr)
+                return 1
+            effective = resolve_effective_sync_config(stored)
+            policy = fetch_quota_policy(effective["endpoint_url"], effective["device_id"], effective["token"])
+            save_quota_policy(policy, guard_dir=args.guard_dir)
+            if args.json:
+                print(json.dumps({"ok": True, "policy": policy}, ensure_ascii=False, indent=2))
+            else:
+                print(f"已刷新策略：decision={policy.get('decision')} · highest_ratio={policy.get('highest_ratio')}")
+            return 0
+
+        if args.action == "verify":
+            gdir = quota_guard_dir(args.guard_dir)
+            script_path = gdir / QUOTA_GUARD_SCRIPT_FILENAME
+            env = dict(os.environ)
+            env["AGY_USAGE_GUARD_DIR"] = str(gdir)
+            if script_path.exists():
+                proc = subprocess.run(
+                    [_resolve_guard_python(), str(script_path), "verify", "--guard-dir", str(gdir)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                )
+                out = proc.stdout.strip() or "{}"
+                print(out)
+                return proc.returncode
+            # Fallback to dry-running in-memory script source via python -c
+            proc = subprocess.run(
+                [_resolve_guard_python(), "-c", QUOTA_GUARD_SCRIPT_SOURCE, "verify", "--guard-dir", str(gdir)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            print(proc.stdout.strip() or "{}")
+            return proc.returncode
+    except RemoteSyncError as error:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": error.message}, ensure_ascii=False, indent=2))
+        else:
+            print(f"agy-usage guard: {error.message}", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.TimeoutExpired) as error:
+        msg = f"执行失败：{error}"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+        else:
+            print(f"agy-usage guard: {msg}", file=sys.stderr)
+        return 1
     return 1
 
 
@@ -4619,6 +5692,9 @@ class Dashboard:
             parts = [("●", dot), (" 实时", "label")]
             if report is not None and report["read_failures"]:
                 parts.append((f'  ·  部分日志读取失败 {report["read_failures"]}', "amber"))
+            guard_badge = _tui_guard_badge()
+            if guard_badge is not None:
+                parts.append(guard_badge)
             timestamp = datetime.fromisoformat(self.snapshot["generated_at"]).strftime("%H:%M:%S")
             parts.append((f"  ·  上海 {timestamp}" if width >= 70 else f"  {timestamp}", "dim"))
         # Drop the least important status details first so the title never gets overwritten.
@@ -5312,10 +6388,12 @@ def show_dashboard(root, timezone, usage_range, source):
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "sync":
         return run_sync_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "guard":
+        return run_guard_command(sys.argv[2:])
 
     parser = argparse.ArgumentParser(prog="agy-usage", description="查看本机 Antigravity 用量")
-    parser.add_argument("command", nargs="?", choices=("account", "serve", "sync", "update"),
-                        help="account 查看当前账号，serve 启动后台采集与推送进程，sync 管理远程推送，update 检查或安装新版本")
+    parser.add_argument("command", nargs="?", choices=("account", "serve", "sync", "guard", "update"),
+                        help="account 查看当前账号，serve 启动后台采集与推送进程，sync 管理远程推送，guard 管理本机预算拦截 Hook，update 检查或安装新版本")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {APP_VERSION}")
     parser.add_argument("--range", choices=RANGES, default="today", help="用量时间范围，默认 today")
     parser.add_argument("--source", choices=("all", *SOURCES), default="all", help="用量来源，默认 all")
@@ -5331,6 +6409,8 @@ def main():
     args = parser.parse_args()
     if args.command == "sync":
         parser.error("sync 子命令需放在参数首位，例如：agy-usage sync status / config / push")
+    if args.command == "guard":
+        parser.error("guard 子命令需放在参数首位，例如：agy-usage guard install / status / check")
     if args.command == "update":
         return run_update_command(args)
 

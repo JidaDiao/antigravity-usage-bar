@@ -305,6 +305,14 @@ struct RemoteSyncSettingsSection: View {
                     .padding(.top, 6)
                     .padding(.leading, 4)
             }
+
+            if isSettingsVisible {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    quotaGuardSection(now: context.date)
+                }
+            } else {
+                quotaGuardSection(now: .now)
+            }
         }
         .onChange(of: focusedField) { previous, current in
             if previous != nil, previous != current {
@@ -317,6 +325,7 @@ struct RemoteSyncSettingsSection: View {
         .onChange(of: isSettingsVisible) { _, visible in
             if visible {
                 syncDraftsFromConfig()
+                remoteSync.reloadGuardStatus()
             } else {
                 revealToken = false
                 showImportBox = false
@@ -692,6 +701,213 @@ struct RemoteSyncSettingsSection: View {
             guard !Task.isCancelled else { return }
             copiedDeviceID = false
         }
+    }
+
+    private func quotaGuardSection(now: Date) -> some View {
+        let status = remoteSync.guardStatus
+        let policy = remoteSync.latestPolicy
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("本机超额拦截（普通会话）")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+                Spacer()
+                Text(status.isActive ? "已启用" : (status.hookInstalled ? "已安装" : "未安装"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(status.isActive ? palette.green : palette.muted)
+            }
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+            .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(guardStatusDotColor(now: now))
+                            .frame(width: 7, height: 7)
+                        Text(guardHeadline(now: now))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.foreground)
+                        Spacer()
+                        if status.isActive {
+                            Button("卸载本机拦截") {
+                                remoteSync.uninstallQuotaGuard()
+                            }
+                            .buttonStyle(PanelTextButtonStyle())
+                        } else {
+                            if status.hookInstalled {
+                                Button("卸载本机拦截") {
+                                    remoteSync.uninstallQuotaGuard()
+                                }
+                                .buttonStyle(PanelTextButtonStyle())
+                            }
+                            Button("开启本机拦截") {
+                                commitDrafts()
+                                remoteSync.installQuotaGuard()
+                            }
+                            .buttonStyle(PanelAccentButtonStyle())
+                        }
+                    }
+
+                    Text("通过全局 Hook 在 App / CLI 普通会话请求前执行（不含子代理），仅作本机自律护栏，与 Google 原生配额独立。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let policy {
+                        let ratioPct = Int((policy.highestRatio * 100).rounded())
+                        let decisionLabel: String = {
+                            if !policy.guardEnabled || policy.decision == "disabled" {
+                                return "全局开关未开"
+                            }
+                            switch policy.decision {
+                            case "block": return "已达上限"
+                            case "warn": return "接近上限"
+                            default: return "正常放行"
+                            }
+                        }()
+                        let isExpired = policy.isExpired(at: now)
+                        Text(
+                            "面板策略：\(decisionLabel)"
+                            + " · 最高水位 \(ratioPct)%"
+                            + (isExpired ? " · 缓存已过期" : "")
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(
+                            (policy.guardEnabled && policy.decision == "block")
+                                ? palette.red
+                                : ((policy.guardEnabled && policy.decision == "warn") || isExpired ? palette.amber : palette.secondary)
+                        )
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("尚未收到面板策略缓存，点击「立即刷新策略」或推送一次即可同步。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.faint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let loopWarn = status.runtimeState?.loopWarning {
+                        Text("⚠ \(loopWarn.message)（10s 内拦截 \(loopWarn.count10s) 次）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let staleWarn = status.runtimeState?.staleWarning {
+                        Text("提示：\(staleWarn)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let hooksErr = status.hooksError {
+                        Text(hooksErr)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let cfgErr = status.configError {
+                        Text(cfgErr)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                PanelSeparator()
+
+                row {
+                    Text(status.hookInstalled ? "断网/过期兜底" : "兜底预设（未安装）")
+                        .font(.system(size: 12))
+                    Spacer()
+                    PanelSegmented(
+                        items: QuotaGuardFailMode.allCases.map { (value: $0, title: $0.title) },
+                        selection: Binding(
+                            get: { remoteSync.guardStatus.failMode },
+                            set: { remoteSync.updateGuardFailMode($0) }
+                        ),
+                        compact: true
+                    )
+                    .fixedSize()
+                }
+
+                PanelSeparator()
+
+                HStack(spacing: 10) {
+                    Button(remoteSync.isRefreshingPolicy ? "刷新中…" : "立即刷新策略") {
+                        commitDrafts()
+                        remoteSync.refreshQuotaPolicyNow()
+                    }
+                    .buttonStyle(PanelLinkButtonStyle())
+                    .disabled(!draftCanPush || remoteSync.isRefreshingPolicy)
+                    .opacity(!draftCanPush || remoteSync.isRefreshingPolicy ? 0.45 : 1)
+
+                    Spacer()
+
+                    if let lastBlockAt = status.runtimeState?.lastBlockAt {
+                        let blockLabel = RemoteSyncDateFormatting.parseISO8601(lastBlockAt)
+                            .map { relativeTime($0, now: now) } ?? lastBlockAt
+                        Text("最近拦截：\(blockLabel)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.faint)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+            }
+            .panelCard(palette)
+
+            if let msg = remoteSync.guardActionMessage {
+                Text(msg)
+                    .font(.system(size: 11))
+                    .foregroundStyle(remoteSync.guardActionIsError ? palette.red : palette.green)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+                    .padding(.leading, 4)
+            }
+        }
+    }
+
+    private func guardStatusDotColor(now: Date) -> Color {
+        let status = remoteSync.guardStatus
+        let policy = remoteSync.latestPolicy
+        if !status.isActive {
+            return palette.faint
+        }
+        if status.runtimeState?.loopWarning != nil
+            || (status.failMode == .closed && (policy == nil || policy?.isExpired(at: now) == true))
+            || (policy?.guardEnabled == true && policy?.decision == "block") {
+            return palette.red
+        }
+        if (policy?.guardEnabled == true && policy?.decision == "warn")
+            || status.runtimeState?.staleWarning != nil
+            || policy?.isExpired(at: now) == true {
+            return palette.amber
+        }
+        return palette.green
+    }
+
+    private func guardHeadline(now: Date) -> String {
+        let status = remoteSync.guardStatus
+        let policy = remoteSync.latestPolicy
+        if !status.isActive {
+            return status.hookInstalled ? "Hook 已注册（本地暂未启用）" : "本机拦截未安装"
+        }
+        if status.failMode == .closed && (policy == nil || policy?.isExpired(at: now) == true) {
+            return "Fail-Closed：策略缺失或过期拦截中"
+        }
+        if let policy, policy.guardEnabled {
+            switch policy.decision {
+            case "block": return "已触发本机熔断"
+            case "warn": return "接近自定义预算上限"
+            case "disabled": return "本机 Hook 已就绪（全局开关未开）"
+            default: return "本机拦截守护中"
+            }
+        }
+        return "本机 Hook 已就绪（等待面板规则）"
     }
 
     private func relativeTime(_ date: Date, now: Date) -> String {

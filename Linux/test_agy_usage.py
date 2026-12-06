@@ -1956,3 +1956,452 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertEqual(acc_id_only["tier_id"], "g1-pro-tier")
         self.assertEqual(acc_id_only["tier_name"], "Google AI Pro")
 
+
+class QuotaGuardTests(unittest.TestCase):
+    def test_guard_script_byte_for_byte_parity_across_targets(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        canonical = (repo_root / "scripts" / "agy_quota_guard.py").read_text(encoding="utf-8")
+        self.assertEqual(usage.QUOTA_GUARD_SCRIPT_SOURCE, canonical)
+        swift_src = (repo_root / "Usage" / "RemoteSyncCore.swift").read_text(encoding="utf-8")
+        marker_start = 'static let scriptSource: String = #"""\n'
+        marker_end = '\n"""# + "\\n"'
+        start_idx = swift_src.index(marker_start) + len(marker_start)
+        end_idx = swift_src.index(marker_end, start_idx)
+        self.assertEqual(swift_src[start_idx:end_idx] + "\n", canonical)
+
+    def test_guard_script_allow_warn_block_fail_modes_and_subagent_loop_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard_dir = root / "guard"
+            guard_dir.mkdir()
+            script = Path(__file__).resolve().parent.parent / "scripts" / "agy_quota_guard.py"
+            env = dict(os.environ, AGY_USAGE_GUARD_DIR=str(guard_dir))
+
+            def invoke(mode="PreInvocation", payload=None):
+                proc = subprocess.run(
+                    [sys.executable, str(script), mode],
+                    input=json.dumps(payload or {}),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout.strip())
+
+            # 1. Missing policy: open allows {}, closed blocks.
+            self.assertEqual(invoke("PreInvocation"), {})
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "closed"}))
+            closed_reply = invoke("PreInvocation")
+            self.assertEqual(closed_reply.get("terminationBehavior"), "terminate")
+            self.assertIn("userMessage", closed_reply["injectSteps"][0]["errorMessage"])
+
+            # 2. Corrupt policy with fail_mode=open falls back safely with valid JSON.
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "open"}))
+            (guard_dir / "quota-policy.json").write_text("{bad-json")
+            self.assertEqual(invoke("PreInvocation"), {})
+
+            # 3. Warn policy MUST allow {} and MUST NOT inject systemMessage.
+            future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+            (guard_dir / "quota-policy.json").write_text(json.dumps({
+                "guard_enabled": True,
+                "allowed": True,
+                "decision": "warn",
+                "highest_ratio": 0.9,
+                "expires_at": future,
+                "user_message": "warning text",
+            }))
+            warn_reply = invoke("PreInvocation", {"conversationId": "c-warn"})
+            self.assertEqual(warn_reply, {})
+            self.assertNotIn("systemMessage", warn_reply)
+
+            # Stop hook at high ratio (>= 0.85) creates sync-now.trigger.
+            self.assertEqual(invoke("Stop", {"conversationId": "c-warn"}), {})
+            self.assertTrue((guard_dir / "sync-now.trigger").exists())
+
+            # 4. Block policy terminates and triggers loop_warning + event log throttling on >= 5 rapid denials.
+            (guard_dir / "quota-policy.json").write_text(json.dumps({
+                "guard_enabled": True,
+                "allowed": False,
+                "decision": "block",
+                "highest_ratio": 1.05,
+                "expires_at": future,
+                "user_message": "额度已用完",
+            }))
+            for _ in range(12):
+                blk = invoke("PreInvocation", {"conversationId": "c-loop"})
+                self.assertEqual(blk.get("terminationBehavior"), "terminate")
+                self.assertEqual(blk["injectSteps"][0]["errorMessage"]["userMessage"], "额度已用完")
+
+            state = json.loads((guard_dir / "guard-state.json").read_text())
+            self.assertEqual(state["last_decision"], "block")
+            self.assertIsNotNone(state.get("loop_warning"))
+            self.assertEqual(state["loop_warning"]["count_10s"], 12)
+            # Only first 5 events logged for c-loop (6..12 throttled since 12 % 20 != 0).
+            event_lines = [
+                json.loads(line)
+                for line in (guard_dir / "guard-events.ndjson").read_text().strip().splitlines()
+            ]
+            loop_events = [e for e in event_lines if e.get("conversation_id") == "c-loop"]
+            self.assertEqual(len(loop_events), 5)
+
+            # 5. Expired policy respects fail_mode=open vs closed.
+            past = (datetime.now(usage.dt_timezone.utc) - timedelta(minutes=1)).isoformat()
+            (guard_dir / "quota-policy.json").write_text(json.dumps({
+                "guard_enabled": True,
+                "allowed": False,
+                "decision": "block",
+                "expires_at": past,
+            }))
+            self.assertEqual(invoke("PreInvocation"), {})
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "closed"}))
+            self.assertEqual(invoke("PreInvocation").get("terminationBehavior"), "terminate")
+
+    def test_guard_install_uninstall_preserves_other_hooks_and_cli_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard_dir = root / "guard"
+            hooks_path = root / "config" / "hooks.json"
+            hooks_path.parent.mkdir(parents=True)
+            hooks_path.write_text(json.dumps({"custom-linter": {"PostToolUse": [{"type": "command", "command": "echo ok"}]}}))
+
+            st = usage.install_quota_guard(fail_mode="closed", guard_dir=guard_dir, hooks_path=hooks_path)
+            self.assertTrue(st["active"])
+            self.assertEqual(st["fail_mode"], "closed")
+            self.assertTrue((guard_dir / "agy-quota-guard.py").exists())
+            hooks_data = json.loads(hooks_path.read_text())
+            self.assertIn("custom-linter", hooks_data)
+            self.assertIn("antigravity-usage-guard", hooks_data)
+            backups = list(hooks_path.parent.glob("hooks.json.bak.*"))
+            self.assertGreaterEqual(len(backups), 1)
+
+            # Uninstall preserves custom-linter and removes only our namespace.
+            st_off = usage.uninstall_quota_guard(guard_dir=guard_dir, hooks_path=hooks_path)
+            self.assertFalse(st_off["hook_installed"])
+            self.assertFalse(st_off["active"])
+            hooks_after = json.loads(hooks_path.read_text())
+            self.assertIn("custom-linter", hooks_after)
+            self.assertNotIn("antigravity-usage-guard", hooks_after)
+
+            # Corrupt hooks.json must be rejected safely without overwriting.
+            hooks_path.write_text("{corrupt")
+            with self.assertRaises(usage.RemoteSyncError):
+                usage.install_quota_guard(guard_dir=guard_dir, hooks_path=hooks_path)
+            self.assertEqual(hooks_path.read_text(), "{corrupt")
+
+    def test_push_parses_policy_and_quota_check_url_derivation(self):
+        self.assertEqual(
+            usage.quota_check_url_from_push("https://panel.example.com/api/v1/usage/push", "dev-1"),
+            "https://panel.example.com/api/v1/quota/check?device_id=dev-1",
+        )
+        # Mock opener returning policy in 200 response
+        class _FakeResp:
+            status = 200
+            def __init__(self, raw):
+                self._raw = raw
+            def read(self, _n=-1):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=10):
+                return _FakeResp(json.dumps({
+                    "ok": True,
+                    "stale": False,
+                    "policy": {"policy_id": "p1", "decision": "warn", "allowed": True},
+                }).encode("utf-8"))
+
+        payload = {
+            "schema_version": 1,
+            "event_id": "evt-1",
+            "trigger": "manual",
+            "sent_at": "2026-12-06T08:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "device": {"device_id": "dev-1", "client_version": "1.3.0", "platform": "linux"},
+            "member": {},
+            "usage": {},
+        }
+        res = usage.push_remote_sync_payload(payload, "https://panel.example.com/api/v1/usage/push", "tok", opener=_FakeOpener())
+        self.assertEqual(res["status_code"], 200)
+        self.assertFalse(res["stale"])
+        self.assertEqual(res["policy"]["policy_id"], "p1")
+
+    def test_guard_script_spaces_in_path_cli_guard_dir_and_readonly_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dir with 'quote' and spaces"
+            guard_dir = root / "guard sub dir"
+            hooks_path = root / "config dir" / "hooks.json"
+            hooks_path.parent.mkdir(parents=True, mode=0o755)
+            hooks_path.write_text("{}", encoding="utf-8")
+
+            st = usage.install_quota_guard(
+                fail_mode="closed",
+                guard_dir=guard_dir,
+                hooks_path=hooks_path,
+                python_path=sys.executable,
+            )
+            self.assertTrue(st["active"])
+            self.assertEqual(stat_mode := (hooks_path.parent.stat().st_mode & 0o777), 0o755, oct(stat_mode))
+            self.assertEqual(guard_dir.stat().st_mode & 0o777, 0o700)
+
+            hooks_obj = json.loads(hooks_path.read_text(encoding="utf-8"))
+            pre_cmd = hooks_obj["antigravity-usage-guard"]["PreInvocation"][0]["command"]
+            self.assertIn("--guard-dir", pre_cmd)
+
+            # Execute hook command through /bin/sh WITHOUT AGY_USAGE_GUARD_DIR in env!
+            clean_env = {k: v for k, v in os.environ.items() if k != "AGY_USAGE_GUARD_DIR"}
+            proc_block = subprocess.run(
+                ["/bin/sh", "-c", pre_cmd],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5,
+            )
+            self.assertEqual(proc_block.returncode, 0, proc_block.stderr)
+            self.assertEqual(json.loads(proc_block.stdout).get("terminationBehavior"), "terminate")
+
+            # Also verify --guard-dir=<path> equals syntax works without env var.
+            installed_script = guard_dir / usage.QUOTA_GUARD_SCRIPT_FILENAME
+            future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+            (guard_dir / "quota-policy.json").write_text(
+                json.dumps({"guard_enabled": True, "allowed": True, "decision": "allow", "expires_at": future}),
+                encoding="utf-8",
+            )
+            proc_eq = subprocess.run(
+                [sys.executable, str(installed_script), "PreInvocation", f"--guard-dir={guard_dir}"],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5,
+            )
+            self.assertEqual(proc_eq.returncode, 0, proc_eq.stderr)
+            self.assertEqual(json.loads(proc_eq.stdout), {})
+
+            # Read-only guard_dir telemetry write failure must NEVER override decided block reply.
+            (guard_dir / "quota-policy.json").write_text(
+                json.dumps({
+                    "guard_enabled": True,
+                    "allowed": False,
+                    "decision": "block",
+                    "expires_at": future,
+                    "user_message": "blocked-ro",
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(guard_dir, 0o500)
+            try:
+                proc_ro = subprocess.run(
+                    [sys.executable, str(installed_script), "PreInvocation", "--guard-dir", str(guard_dir)],
+                    input=json.dumps({"conversationId": "c-ro"}),
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    timeout=5,
+                )
+                self.assertEqual(proc_ro.returncode, 0, proc_ro.stderr)
+                ro_reply = json.loads(proc_ro.stdout)
+                self.assertEqual(ro_reply.get("terminationBehavior"), "terminate")
+                self.assertEqual(ro_reply["injectSteps"][0]["errorMessage"]["userMessage"], "blocked-ro")
+            finally:
+                os.chmod(guard_dir, 0o700)
+
+    def test_stop_hook_respects_local_disabled_and_suggested_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard_dir = Path(tmp) / "guard"
+            guard_dir.mkdir(mode=0o700)
+            script = Path(__file__).resolve().parent.parent / "scripts" / "agy_quota_guard.py"
+            future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+            (guard_dir / "quota-policy.json").write_text(
+                json.dumps({
+                    "guard_enabled": True,
+                    "allowed": False,
+                    "decision": "block",
+                    "highest_ratio": 1.1,
+                    "suggested_sync_interval_seconds": 60,
+                    "expires_at": future,
+                }),
+                encoding="utf-8",
+            )
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": False, "fail_mode": "open"}), encoding="utf-8")
+            env = dict(os.environ, AGY_USAGE_GUARD_DIR=str(guard_dir))
+            p_disabled = subprocess.run([sys.executable, str(script), "Stop"], input="{}", capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(p_disabled.returncode, 0)
+            self.assertFalse((guard_dir / "sync-now.trigger").exists())
+
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "open"}), encoding="utf-8")
+            (guard_dir / "quota-policy.json").write_text(
+                json.dumps({
+                    "guard_enabled": True,
+                    "allowed": True,
+                    "decision": "allow",
+                    "highest_ratio": 0.7,
+                    "suggested_sync_interval_seconds": 60,
+                    "expires_at": future,
+                }),
+                encoding="utf-8",
+            )
+            p_trig = subprocess.run([sys.executable, str(script), "Stop"], input="{}", capture_output=True, text=True, env=env, timeout=5)
+            self.assertEqual(p_trig.returncode, 0)
+            trig = guard_dir / "sync-now.trigger"
+            self.assertTrue(trig.exists())
+            self.assertEqual(trig.stat().st_mode & 0o777, 0o600)
+
+    def test_quota_check_url_symlink_refusal_backup_cap_and_tui_badge_expiration(self):
+        self.assertEqual(
+            usage.quota_check_url_from_push("https://panel.example.com/proxy/api/v1/usage/push/", "dev-1"),
+            "https://panel.example.com/proxy/api/v1/quota/check?device_id=dev-1",
+        )
+        with self.assertRaises(usage.RemoteSyncError):
+            usage.quota_check_url_from_push("https://panel.example.com/api/v1/usage/push", "  ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard_dir = root / "guard"
+            hooks_path = root / "config" / "hooks.json"
+            hooks_path.parent.mkdir(parents=True)
+            hooks_path.write_text("{}", encoding="utf-8")
+
+            for _ in range(7):
+                usage.install_quota_guard(fail_mode="open", guard_dir=guard_dir, hooks_path=hooks_path, python_path=sys.executable)
+            backups = list(hooks_path.parent.glob("hooks.json.bak.*"))
+            self.assertLessEqual(len(backups), 5)
+
+            # Symlink hooks.json must be rejected.
+            target = root / "real.json"
+            target.write_text("{}", encoding="utf-8")
+            hooks_path.unlink()
+            hooks_path.symlink_to(target)
+            with self.assertRaises(usage.RemoteSyncError):
+                usage.install_quota_guard(fail_mode="open", guard_dir=guard_dir, hooks_path=hooks_path)
+
+            # TUI badge respects guard-config disabled and expires_at expiration.
+            with patch.dict(os.environ, {"AGY_USAGE_GUARD_DIR": str(guard_dir)}, clear=False):
+                usage._TUI_BADGE_CACHE.update({"dir": None, "mtimes": None, "checked_at": 0.0, "badge": None})
+                future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+                (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "open"}), encoding="utf-8")
+                (guard_dir / "quota-policy.json").write_text(
+                    json.dumps({"guard_enabled": True, "decision": "warn", "highest_ratio": 0.85, "expires_at": future}),
+                    encoding="utf-8",
+                )
+                badge = usage._tui_guard_badge()
+                self.assertIsNotNone(badge)
+                self.assertIn("预警", badge[0])
+
+                past = (datetime.now(usage.dt_timezone.utc) - timedelta(minutes=1)).isoformat()
+                (guard_dir / "quota-policy.json").write_text(
+                    json.dumps({"guard_enabled": True, "decision": "block", "highest_ratio": 1.0, "expires_at": past}),
+                    encoding="utf-8",
+                )
+                self.assertIsNone(usage._tui_guard_badge())
+
+                (guard_dir / "quota-policy.json").write_text(
+                    json.dumps({"guard_enabled": True, "decision": "block", "highest_ratio": 1.0, "expires_at": future}),
+                    encoding="utf-8",
+                )
+                (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": False, "fail_mode": "open"}), encoding="utf-8")
+                self.assertIsNone(usage._tui_guard_badge())
+
+    def test_worker_trigger_ignored_during_backoff_and_resets_fast_sync_without_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gemini = root / "gemini"
+            gemini.mkdir()
+            guard_dir = root / "guard"
+            guard_dir.mkdir(mode=0o700)
+            cfg_path = root / "remote-sync.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "endpoint_url": "https://panel.example.com/api/v1/usage/push",
+                    "token": "tok-test",
+                    "interval_minutes": 15,
+                    "device_id": "dev-w-1",
+                }),
+                encoding="utf-8",
+            )
+            trigger_file = guard_dir / "sync-now.trigger"
+            calls = []
+
+            class _Resp:
+                def __init__(self, body):
+                    self.status = 200
+                    self._body = body
+                def getcode(self):
+                    return 200
+                def read(self, _n=-1):
+                    return self._body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            class _Opener:
+                def __init__(self):
+                    self.mode = "ok_policy"
+                def open(self, req, timeout=10):
+                    calls.append(self.mode)
+                    if self.mode == "fail":
+                        raise usage.urllib_error.URLError("boom")
+                    if self.mode == "ok_policy":
+                        future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+                        return _Resp(json.dumps({
+                            "ok": True,
+                            "policy": {
+                                "policy_schema_version": 1,
+                                "policy_id": "p-fast",
+                                "device_id": "dev-w-1",
+                                "guard_enabled": True,
+                                "allowed": True,
+                                "decision": "warn",
+                                "fail_mode": "open",
+                                "highest_ratio": 0.9,
+                                "suggested_sync_interval_seconds": 30,
+                                "issued_at": "2026-12-06T10:00:00+08:00",
+                                "expires_at": future,
+                                "ttl_seconds": 600,
+                            },
+                        }).encode("utf-8"))
+                    return _Resp(b'{"ok":true}')
+
+            opener = _Opener()
+            stopped = usage.Event()
+            with patch.dict(os.environ, {"AGY_USAGE_GUARD_DIR": str(guard_dir)}, clear=False), \
+                 patch.object(usage, "current_accounts", return_value=[]), \
+                 patch.object(usage, "remote_sync_backoff_seconds", return_value=0.4):
+                worker = usage.RemoteSyncWorker(gemini, ZoneInfo("Asia/Shanghai"), stopped, config_path=cfg_path, opener=opener)
+                worker.start()
+                worker.update_cache({}, 0)
+                deadline = time.monotonic() + 3.0
+                while len(calls) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(calls), 1)
+
+                # Trigger fails -> enters backoff; writing trigger while in backoff must NOT cause immediate retry.
+                opener.mode = "fail"
+                trigger_file.write_text("1", encoding="utf-8")
+                os.utime(trigger_file, None)
+                deadline = time.monotonic() + 3.0
+                while len(calls) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(calls), 2)
+                time.sleep(0.05)
+                trigger_file.write_text("2", encoding="utf-8")
+                time.sleep(0.15)
+                self.assertEqual(len(calls), 2)
+
+                # Once backoff elapses, a 200 response without `policy` succeeds and resets fast-sync interval.
+                opener.mode = "ok_no_policy"
+                deadline = time.monotonic() + 3.0
+                while len(calls) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(len(calls), 3)
+                stopped.set()
+                worker.join(timeout=2.0)
+
+
+

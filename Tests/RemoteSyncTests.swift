@@ -775,6 +775,276 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertTrue(manager.config.enabled)
     }
 
+    // MARK: - Quota Guard Policy, Persistence & Hook Installer
+
+    func testQuotaCheckURLDerivationAndPushPolicyParsing() async throws {
+        let pushURL = try XCTUnwrap(URL(string: "https://panel.example.com/api/v1/usage/push"))
+        let checkURL = try XCTUnwrap(RemoteSyncProtocol.quotaCheckURL(from: pushURL, deviceID: "dev-swift-1"))
+        XCTAssertEqual(checkURL.absoluteString, "https://panel.example.com/api/v1/quota/check?device_id=dev-swift-1")
+
+        let client = RemoteSyncClient(session: makeMockSession())
+        let config = RemoteSyncConfig.defaultConfig(deviceID: "dev-swift-1")
+        let device = RemoteDeviceInfo(
+            hostname: "TestMac",
+            platform: "macos",
+            osVersion: "macOS 15.4",
+            arch: "arm64",
+            clientKind: "macos-app",
+            clientVersion: "1.4.0"
+        )
+        let payload = RemoteSyncPayload.make(
+            config: config,
+            deviceInfo: device,
+            liveAccounts: nil,
+            liveObservedAt: nil,
+            usage: RemoteUsageData.empty(),
+            trigger: .manual
+        )
+
+        // 1. 200 OK with policy payload
+        MockRemoteSyncURLProtocol.handlerLock.withLock { handler in
+            handler = { request, _ in
+                if request.httpMethod == "GET" {
+                    XCTAssertEqual(request.url?.path, "/api/v1/quota/check")
+                    let json = """
+                    {"ok":true,"policy":{"policy_schema_version":1,"policy_id":"pol-get","device_id":"dev-swift-1","guard_enabled":true,"allowed":false,"decision":"block","fail_mode":"closed","highest_ratio":1.05,"suggested_sync_interval_seconds":60,"issued_at":"2026-12-06T10:00:00+08:00","expires_at":"2026-12-06T10:10:00+08:00","ttl_seconds":600,"user_message":"已达上限"}}
+                    """.data(using: .utf8)!
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, json)
+                }
+                let json = """
+                {"ok":true,"stale":true,"policy":{"policy_schema_version":1,"policy_id":"pol-push","device_id":"dev-swift-1","guard_enabled":true,"allowed":true,"decision":"warn","fail_mode":"open","highest_ratio":0.88,"suggested_sync_interval_seconds":60,"issued_at":"2026-12-06T10:00:00+08:00","expires_at":"2026-12-06T10:10:00+08:00","ttl_seconds":600}}
+                """.data(using: .utf8)!
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, json)
+            }
+        }
+
+        let pushRes = try await client.push(payload: payload, to: pushURL.absoluteString, token: "tok-1")
+        XCTAssertTrue(pushRes.stale)
+        XCTAssertEqual(pushRes.policy?.policyID, "pol-push")
+        XCTAssertEqual(pushRes.policy?.decision, "warn")
+        XCTAssertEqual(pushRes.policy?.suggestedSyncIntervalSeconds, 60)
+
+        let checkedPolicy = try await client.fetchQuotaPolicy(from: pushURL.absoluteString, deviceID: "dev-swift-1", token: "tok-1")
+        XCTAssertEqual(checkedPolicy.policyID, "pol-get")
+        XCTAssertFalse(checkedPolicy.allowed)
+        XCTAssertEqual(checkedPolicy.failMode, "closed")
+
+        // 2. Legacy 200 OK with empty body still succeeds gracefully
+        MockRemoteSyncURLProtocol.handlerLock.withLock { handler in
+            handler = { request, _ in
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+        }
+        let legacyRes = try await client.push(payload: payload, to: pushURL.absoluteString, token: "tok-1")
+        XCTAssertFalse(legacyRes.stale)
+        XCTAssertNil(legacyRes.policy)
+    }
+
+    func testQuotaPolicyStoreAndGuardInstallerPreserveThirdPartyHooks() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-guard-swift-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let guardDir = dir.appending(path: "antigravity-usage", directoryHint: .isDirectory)
+        let hooksURL = dir.appending(path: "config/hooks.json")
+        let paths = QuotaGuardPaths(guardDir: guardDir, hooksFileURL: hooksURL)
+
+        // Policy store atomic write & 0600 permissions
+        let store = QuotaPolicyStore(paths: paths)
+        let sample = RemoteQuotaPolicy(
+            policySchemaVersion: 1,
+            policyID: "p123",
+            deviceID: "dev-1",
+            guardEnabled: true,
+            allowed: false,
+            decision: "block",
+            failMode: "open",
+            scopeNote: nil,
+            highestRatio: 1.0,
+            suggestedSyncIntervalSeconds: 60,
+            issuedAt: "2026-12-06T10:00:00+08:00",
+            expiresAt: "2099-12-06T10:10:00+08:00",
+            ttlSeconds: 600,
+            userMessage: "Blocked",
+            matchedRule: nil,
+            evaluations: nil
+        )
+        try store.save(sample)
+        var policyStat = stat()
+        XCTAssertEqual(stat(paths.policyFileURL.path, &policyStat), 0)
+        XCTAssertEqual(policyStat.st_mode & 0o777, 0o600)
+        XCTAssertEqual(store.load()?.policyID, "p123")
+
+        // Seed existing third-party hook
+        try FileManager.default.createDirectory(at: hooksURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"other-hook":{"PreInvocation":[{"type":"command","command":"echo hi"}]}}"#.utf8).write(to: hooksURL)
+
+        let installer = QuotaGuardInstaller(paths: paths)
+        let installed = try installer.install(failMode: .closed, pythonPath: "/usr/bin/python3")
+        XCTAssertTrue(installed.isActive)
+        XCTAssertEqual(installed.failMode, .closed)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: paths.scriptFileURL.path))
+
+        let hooksAfterInstall = try JSONSerialization.jsonObject(with: Data(contentsOf: hooksURL)) as? [String: Any]
+        XCTAssertNotNil(hooksAfterInstall?["other-hook"])
+        XCTAssertNotNil(hooksAfterInstall?[QuotaGuardInstaller.hookNamespace])
+
+        let uninstalled = try installer.uninstall()
+        XCTAssertFalse(uninstalled.hookInstalled)
+        XCTAssertFalse(uninstalled.isActive)
+        let hooksAfterUninstall = try JSONSerialization.jsonObject(with: Data(contentsOf: hooksURL)) as? [String: Any]
+        XCTAssertNotNil(hooksAfterUninstall?["other-hook"])
+        XCTAssertNil(hooksAfterUninstall?[QuotaGuardInstaller.hookNamespace])
+    }
+
+    func testQuotaCheckURLPrefixAndValidationAndInstallerSafety() async throws {
+        // 1. quotaCheckURL handles trailing slash, /proxy/api/v1 prefix, and empty deviceID
+        let slashURL = try XCTUnwrap(URL(string: "https://panel.example.com/api/v1/usage/push/"))
+        XCTAssertEqual(
+            RemoteSyncProtocol.quotaCheckURL(from: slashURL, deviceID: "dev 1")?.absoluteString,
+            "https://panel.example.com/api/v1/quota/check?device_id=dev%201"
+        )
+        let proxyURL = try XCTUnwrap(URL(string: "https://panel.example.com/proxy/api/v1/usage/push/"))
+        XCTAssertEqual(
+            RemoteSyncProtocol.quotaCheckURL(from: proxyURL, deviceID: "dev-2")?.absoluteString,
+            "https://panel.example.com/proxy/api/v1/quota/check?device_id=dev-2"
+        )
+        XCTAssertNil(RemoteSyncProtocol.quotaCheckURL(from: proxyURL, deviceID: "   "))
+
+        // 2. resolvePython3Path prioritizes Homebrew when present
+        XCTAssertEqual(
+            QuotaGuardInstaller.resolvePython3Path(
+                candidates: ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"],
+                isExecutable: { $0 == "/opt/homebrew/bin/python3" || $0 == "/usr/bin/python3" }
+            ),
+            "/opt/homebrew/bin/python3"
+        )
+
+        // 3. Installer escapes paths containing spaces and single quotes, sets directory perms properly, caps backups at 5, refuses symlinks, and cleans state on uninstall
+        let root = FileManager.default.temporaryDirectory.appending(path: "agy guard 'swift'-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let guardDir = root.appending(path: "guard dir", directoryHint: .isDirectory)
+        let configDir = root.appending(path: "config dir", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let hooksURL = configDir.appending(path: "hooks.json")
+        try Data("{}".utf8).write(to: hooksURL)
+        let paths = QuotaGuardPaths(guardDir: guardDir, hooksFileURL: hooksURL)
+        let installer = QuotaGuardInstaller(paths: paths)
+
+        // Corrupt hooks.json must fail BEFORE writing script or config
+        try Data("{not-json".utf8).write(to: hooksURL)
+        XCTAssertThrowsError(try installer.install(failMode: .open, pythonPath: "/usr/bin/python3"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.scriptFileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.configFileURL.path))
+
+        // Valid install with spaces + single quote in guardDir
+        try Data("{}".utf8).write(to: hooksURL)
+        for _ in 0..<7 {
+            _ = try installer.install(failMode: .closed, pythonPath: "/usr/bin/python3")
+        }
+        var cfgDirStat = stat()
+        XCTAssertEqual(stat(configDir.path, &cfgDirStat), 0)
+        XCTAssertNotEqual(cfgDirStat.st_mode & 0o777, 0o700)
+        var gDirStat = stat()
+        XCTAssertEqual(stat(guardDir.path, &gDirStat), 0)
+        XCTAssertEqual(gDirStat.st_mode & 0o777, 0o700)
+
+        let backupFiles = try FileManager.default.contentsOfDirectory(at: configDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("hooks.json.bak.") }
+        XCTAssertLessThanOrEqual(backupFiles.count, 5)
+
+        // Execute the exact PreInvocation hook command via /bin/sh -c without AGY_USAGE_GUARD_DIR
+        let hooksObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: hooksURL)) as? [String: Any])
+        let nsObj = try XCTUnwrap(hooksObj[QuotaGuardInstaller.hookNamespace] as? [String: Any])
+        let preList = try XCTUnwrap(nsObj["PreInvocation"] as? [[String: Any]])
+        let command = try XCTUnwrap(preList.first?["command"] as? String)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", command]
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardInput = inPipe
+        try proc.run()
+        inPipe.fileHandleForWriting.write(Data("{}".utf8))
+        try inPipe.fileHandleForWriting.close()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+        let hookOut = try XCTUnwrap(try JSONSerialization.jsonObject(with: outPipe.fileHandleForReading.readDataToEndOfFile()) as? [String: Any])
+        XCTAssertEqual(hookOut["terminationBehavior"] as? String, "terminate")
+
+        // Seed state + trigger, then uninstall and verify cleanup
+        try Data(#"{"last_decision":"block","loop_warning":{"count_10s":8},"stale_warning":{"reason":"stale"}}"#.utf8).write(to: paths.stateFileURL)
+        try Data("trigger".utf8).write(to: paths.triggerFileURL)
+        _ = try installer.uninstall()
+        let stateAfter = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: paths.stateFileURL)) as? [String: Any])
+        XCTAssertTrue(stateAfter["loop_warning"] is NSNull)
+        XCTAssertTrue(stateAfter["stale_warning"] is NSNull)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.triggerFileURL.path))
+
+        // Symlink hooks.json must be refused
+        try FileManager.default.removeItem(at: hooksURL)
+        try FileManager.default.createSymbolicLink(atPath: hooksURL.path, withDestinationPath: paths.configFileURL.path)
+        XCTAssertThrowsError(try installer.install(failMode: .open, pythonPath: "/usr/bin/python3"))
+
+        // 4. Policy raw JSON extra fields preservation + malformed policy warning + reloadGuardStatus clearing
+        let pushURL = try XCTUnwrap(URL(string: "https://panel.example.com/api/v1/usage/push"))
+        let client = RemoteSyncClient(session: makeMockSession())
+        let payload = RemoteSyncPayload.make(
+            config: RemoteSyncConfig.defaultConfig(deviceID: "dev-swift-2"),
+            deviceInfo: RemoteDeviceInfo(hostname: "Mac", platform: "macos", osVersion: "15", arch: "arm64", clientKind: "macos-app", clientVersion: "1.4.0"),
+            liveAccounts: nil,
+            liveObservedAt: nil,
+            usage: RemoteUsageData.empty(),
+            trigger: .manual
+        )
+        MockRemoteSyncURLProtocol.handlerLock.withLock { handler in
+            handler = { request, _ in
+                let json = #"{"ok":true,"stale":true,"policy":{"policy_schema_version":1,"policy_id":"pol-raw","device_id":"dev-swift-2","guard_enabled":true,"allowed":true,"decision":"allow","fail_mode":"open","highest_ratio":0.1,"issued_at":"2026-12-06T10:00:00+08:00","expires_at":"2099-12-06T10:10:00+08:00","ttl_seconds":600,"future_extra_flag":"keep-me"}}"#.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            }
+        }
+        let extraRes = try await client.push(payload: payload, to: pushURL.absoluteString, token: "tok-1")
+        let savedPolicy = try XCTUnwrap(extraRes.policy)
+        let store = QuotaPolicyStore(paths: paths)
+        try store.save(savedPolicy)
+        let rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: paths.policyFileURL)) as? [String: Any])
+        XCTAssertEqual(rawObj["future_extra_flag"] as? String, "keep-me")
+
+        // Verify RemoteSyncManager.reloadGuardStatus clears latestPolicy if quota-policy.json is deleted
+        let cfgURL = root.appending(path: "remote-sync.json")
+        let manager = await MainActor.run {
+            RemoteSyncManager(
+                configStore: RemoteSyncConfigStore(fileURL: cfgURL),
+                client: client,
+                policyStore: store,
+                guardInstaller: installer
+            )
+        }
+        await MainActor.run {
+            XCTAssertEqual(manager.latestPolicy?.policyID, "pol-raw")
+        }
+        try FileManager.default.removeItem(at: paths.policyFileURL)
+        await MainActor.run {
+            manager.reloadGuardStatus()
+            XCTAssertNil(manager.latestPolicy)
+        }
+
+        // Malformed policy inside 200 OK sets policyDecodeWarning while keeping stale flag
+        MockRemoteSyncURLProtocol.handlerLock.withLock { handler in
+            handler = { request, _ in
+                let json = #"{"ok":true,"stale":true,"policy":{"broken":true}}"#.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            }
+        }
+        let warnRes = try await client.push(payload: payload, to: pushURL.absoluteString, token: "tok-1")
+        XCTAssertTrue(warnRes.stale)
+        XCTAssertNil(warnRes.policy)
+        XCTAssertNotNil(warnRes.policyDecodeWarning)
+    }
+
     private func makeMockSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockRemoteSyncURLProtocol.self]

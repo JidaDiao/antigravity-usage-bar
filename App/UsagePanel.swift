@@ -192,6 +192,19 @@ struct UsagePanel: View {
                     .padding(.bottom, 10)
             }
 
+            let policy = remoteSync.latestPolicy
+            let hasLoopWarning = remoteSync.guardStatus.runtimeState?.loopWarning != nil
+            let hasFailClosedAlert = remoteSync.guardStatus.isActive
+                && remoteSync.guardStatus.failMode == .closed
+                && (policy == nil || policy?.isExpired(at: .now) == true)
+            let hasPolicyAlert = policy?.guardEnabled == true
+                && (policy?.decision == "block" || policy?.decision == "warn")
+
+            if hasLoopWarning || hasFailClosedAlert || hasPolicyAlert {
+                QuotaGuardBanner(remoteSync: remoteSync, policy: policy)
+                    .padding(.bottom, 10)
+            }
+
             PanelSegmented(
                 items: UsageRange.allCases.map { (value: $0, title: $0.rawValue) },
                 selection: Binding(get: { state.range }, set: { state.range = $0 })
@@ -567,5 +580,69 @@ private struct HeroCard: View {
         case .day: return detail
         case .week: return "\(detail) 当周"
         }
+    }
+}
+
+private struct QuotaGuardBanner: View {
+    let remoteSync: RemoteSyncManager
+    let policy: RemoteQuotaPolicy?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let guardStatus = remoteSync.guardStatus
+        let loopWarning = guardStatus.runtimeState?.loopWarning
+        let isFailClosedStale = guardStatus.isActive
+            && guardStatus.failMode == .closed
+            && (policy == nil || policy?.isExpired(at: .now) == true)
+        let isPanelBlock = policy?.guardEnabled == true && policy?.decision == "block"
+
+        let isRed = loopWarning != nil || isFailClosedStale || isPanelBlock
+        let accent = isRed ? palette.red : palette.amber
+
+        let title: String
+        let detailMessage: String?
+        if let loopWarning {
+            title = "检测到子代理高频触发拦截，请停止子代理"
+            detailMessage = loopWarning.message
+        } else if isFailClosedStale {
+            title = "Fail-Closed：策略缺失或已过期，普通会话已拦截"
+            detailMessage = "当前本地策略缓存缺失或已过期，请点击右侧「刷新策略」或检查远程推送状态。"
+        } else if isPanelBlock {
+            title = guardStatus.isActive
+                ? "本机预算已达上限（普通会话已暂停）"
+                : "已达面板预算上限（本机尚未开启拦截）"
+            detailMessage = policy?.userMessage
+        } else {
+            title = "接近面板预算上限"
+            detailMessage = policy?.userMessage
+        }
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle().fill(accent).frame(width: 7, height: 7)
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(accent)
+                Spacer()
+                Button(remoteSync.isRefreshingPolicy ? "刷新中…" : "刷新策略") {
+                    remoteSync.refreshQuotaPolicyNow()
+                }
+                .buttonStyle(PanelLinkButtonStyle())
+                .disabled(remoteSync.isRefreshingPolicy || !remoteSync.canPush)
+            }
+            if let detailMessage, !detailMessage.isEmpty {
+                Text(detailMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .panelCard(palette)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(accent.opacity(0.45), lineWidth: 1)
+        )
     }
 }

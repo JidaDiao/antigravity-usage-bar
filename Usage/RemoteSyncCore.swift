@@ -11,8 +11,42 @@ enum RemoteSyncProtocol {
     static let dailyWindowDays = 90
     static let requestTimeoutSeconds: TimeInterval = 10
     static let maxErrorBodyBytes = 16_384
+    static let maxSuccessBodyBytes = 524_288
     static let maxErrorDetailLength = 200
     static let maxBackoffMinutes = 60
+
+    static func quotaCheckURL(from pushURL: URL, deviceID: String) -> URL? {
+        let trimmedDeviceID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDeviceID.isEmpty,
+              var components = URLComponents(url: pushURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var path = components.path
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path == "/" {
+            path = ""
+        }
+        if path.hasSuffix("/api/v1/usage/push") {
+            components.path = String(path.dropLast("/api/v1/usage/push".count)) + "/api/v1/quota/check"
+        } else if path.hasSuffix("/usage/push") {
+            components.path = String(path.dropLast("/usage/push".count)) + "/quota/check"
+        } else if path.hasSuffix("/push") {
+            components.path = String(path.dropLast("/push".count)) + "/quota/check"
+        } else if let range = path.range(of: "/api/v1/") {
+            components.path = String(path[..<range.lowerBound]) + "/api/v1/quota/check"
+        } else if path.hasSuffix("/api/v1") {
+            components.path = path + "/quota/check"
+        } else {
+            components.path = "/api/v1/quota/check"
+        }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "device_id" }
+        items.append(URLQueryItem(name: "device_id", value: trimmedDeviceID))
+        components.queryItems = items
+        return components.url
+    }
 }
 
 enum RemoteSyncInterval: Int, CaseIterable, Identifiable, Sendable {
@@ -812,70 +846,11 @@ struct RemoteSyncConfigStore: Sendable {
     }
 
     func save(_ config: RemoteSyncConfig) throws {
-        let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        _ = directory.withUnsafeFileSystemRepresentation { path in
-            path.map { chmod($0, 0o700) }
-        }
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(config)
         data.append(0x0A)
-
-        let tempURL = directory.appending(path: ".remote-sync.\(UUID().uuidString).tmp")
-        var openErrno: Int32 = 0
-        let fd = tempURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else {
-                openErrno = EINVAL
-                return -1
-            }
-            let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            if descriptor < 0 {
-                openErrno = errno
-            }
-            return descriptor
-        }
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO)
-        }
-
-        var replaced = false
-        defer {
-            if !replaced {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        do {
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: data)
-            _ = fchmod(fd, 0o600)
-            try handle.close()
-
-            var renameErrno: Int32 = 0
-            let renameStatus = tempURL.withUnsafeFileSystemRepresentation { src in
-                fileURL.withUnsafeFileSystemRepresentation { dst -> Int32 in
-                    guard let src, let dst else {
-                        renameErrno = EINVAL
-                        return -1
-                    }
-                    let status = rename(src, dst)
-                    if status != 0 {
-                        renameErrno = errno
-                    }
-                    return status
-                }
-            }
-            guard renameStatus == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: renameErrno) ?? .EIO)
-            }
-            replaced = true
-        }
+        try PrivateAtomicFileWriter.write(data: data, to: fileURL, fileMode: 0o600)
     }
 }
 
@@ -1735,6 +1710,1199 @@ struct RemoteSyncPushResult: Equatable, Sendable {
     let statusCode: Int
     let sentAt: Date
     let eventID: String
+    let stale: Bool
+    let policy: RemoteQuotaPolicy?
+    let policyDecodeWarning: String?
+
+    init(
+        statusCode: Int,
+        sentAt: Date,
+        eventID: String,
+        stale: Bool = false,
+        policy: RemoteQuotaPolicy? = nil,
+        policyDecodeWarning: String? = nil
+    ) {
+        self.statusCode = statusCode
+        self.sentAt = sentAt
+        self.eventID = eventID
+        self.stale = stale
+        self.policy = policy
+        self.policyDecodeWarning = policyDecodeWarning
+    }
+}
+
+struct RemoteQuotaMatchedRule: Codable, Equatable, Sendable {
+    let id: Int
+    let name: String
+    let scopeType: String
+    let deviceID: String?
+    let userID: Int?
+    let accountID: Int?
+    let poolID: Int?
+    let windowKind: String
+    let windowLabel: String?
+    let metric: String
+    let metricLabel: String?
+    let action: String
+    let warnRatio: Double?
+    let used: Int64
+    let limit: Int64
+    let ratio: Double
+    let status: String
+    let resetAt: String?
+
+    init(
+        id: Int,
+        name: String,
+        scopeType: String,
+        deviceID: String? = nil,
+        userID: Int? = nil,
+        accountID: Int? = nil,
+        poolID: Int? = nil,
+        windowKind: String,
+        windowLabel: String? = nil,
+        metric: String,
+        metricLabel: String? = nil,
+        action: String,
+        warnRatio: Double? = nil,
+        used: Int64,
+        limit: Int64,
+        ratio: Double,
+        status: String,
+        resetAt: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.scopeType = scopeType
+        self.deviceID = deviceID
+        self.userID = userID
+        self.accountID = accountID
+        self.poolID = poolID
+        self.windowKind = windowKind
+        self.windowLabel = windowLabel
+        self.metric = metric
+        self.metricLabel = metricLabel
+        self.action = action
+        self.warnRatio = warnRatio
+        self.used = used
+        self.limit = limit
+        self.ratio = ratio
+        self.status = status
+        self.resetAt = resetAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case scopeType = "scope_type"
+        case deviceID = "device_id"
+        case userID = "user_id"
+        case accountID = "account_id"
+        case poolID = "pool_id"
+        case windowKind = "window_kind"
+        case windowLabel = "window_label"
+        case metric
+        case metricLabel = "metric_label"
+        case action
+        case warnRatio = "warn_ratio"
+        case used
+        case limit
+        case ratio
+        case status
+        case resetAt = "reset_at"
+    }
+}
+
+struct RemoteQuotaPolicy: Codable, Equatable, Sendable {
+    let policySchemaVersion: Int
+    let policyID: String
+    let deviceID: String
+    let guardEnabled: Bool
+    let allowed: Bool
+    let decision: String
+    let failMode: String
+    let scopeNote: String?
+    let highestRatio: Double
+    let suggestedSyncIntervalSeconds: Int?
+    let issuedAt: String
+    let expiresAt: String
+    let ttlSeconds: Int
+    let userMessage: String?
+    let matchedRule: RemoteQuotaMatchedRule?
+    let evaluations: [RemoteQuotaMatchedRule]?
+    var rawJSONData: Data? = nil
+
+    init(
+        policySchemaVersion: Int,
+        policyID: String,
+        deviceID: String,
+        guardEnabled: Bool,
+        allowed: Bool,
+        decision: String,
+        failMode: String,
+        scopeNote: String?,
+        highestRatio: Double,
+        suggestedSyncIntervalSeconds: Int?,
+        issuedAt: String,
+        expiresAt: String,
+        ttlSeconds: Int,
+        userMessage: String?,
+        matchedRule: RemoteQuotaMatchedRule?,
+        evaluations: [RemoteQuotaMatchedRule]?,
+        rawJSONData: Data? = nil
+    ) {
+        self.policySchemaVersion = policySchemaVersion
+        self.policyID = policyID
+        self.deviceID = deviceID
+        self.guardEnabled = guardEnabled
+        self.allowed = allowed
+        self.decision = decision
+        self.failMode = failMode
+        self.scopeNote = scopeNote
+        self.highestRatio = highestRatio
+        self.suggestedSyncIntervalSeconds = suggestedSyncIntervalSeconds
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.ttlSeconds = ttlSeconds
+        self.userMessage = userMessage
+        self.matchedRule = matchedRule
+        self.evaluations = evaluations
+        self.rawJSONData = rawJSONData
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case policySchemaVersion = "policy_schema_version"
+        case policyID = "policy_id"
+        case deviceID = "device_id"
+        case guardEnabled = "guard_enabled"
+        case allowed
+        case decision
+        case failMode = "fail_mode"
+        case scopeNote = "scope_note"
+        case highestRatio = "highest_ratio"
+        case suggestedSyncIntervalSeconds = "suggested_sync_interval_seconds"
+        case issuedAt = "issued_at"
+        case expiresAt = "expires_at"
+        case ttlSeconds = "ttl_seconds"
+        case userMessage = "user_message"
+        case matchedRule = "matched_rule"
+        case evaluations
+    }
+
+    static func == (lhs: RemoteQuotaPolicy, rhs: RemoteQuotaPolicy) -> Bool {
+        lhs.policySchemaVersion == rhs.policySchemaVersion
+            && lhs.policyID == rhs.policyID
+            && lhs.deviceID == rhs.deviceID
+            && lhs.guardEnabled == rhs.guardEnabled
+            && lhs.allowed == rhs.allowed
+            && lhs.decision == rhs.decision
+            && lhs.failMode == rhs.failMode
+            && lhs.scopeNote == rhs.scopeNote
+            && lhs.highestRatio == rhs.highestRatio
+            && lhs.suggestedSyncIntervalSeconds == rhs.suggestedSyncIntervalSeconds
+            && lhs.issuedAt == rhs.issuedAt
+            && lhs.expiresAt == rhs.expiresAt
+            && lhs.ttlSeconds == rhs.ttlSeconds
+            && lhs.userMessage == rhs.userMessage
+            && lhs.matchedRule == rhs.matchedRule
+            && lhs.evaluations == rhs.evaluations
+    }
+
+    func isExpired(at date: Date) -> Bool {
+        guard let exp = RemoteSyncDateFormatting.parseISO8601(expiresAt) else { return true }
+        return date > exp
+    }
+
+    var isExpiredNow: Bool {
+        isExpired(at: Date())
+    }
+}
+
+enum QuotaGuardFailMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case open
+    case closed
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .open: "放行并提醒"
+        case .closed: "过期保守拦截"
+        }
+    }
+}
+
+struct QuotaGuardConfig: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var failMode: QuotaGuardFailMode
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case failMode = "fail_mode"
+    }
+}
+
+struct QuotaGuardLoopWarning: Codable, Equatable, Sendable {
+    let detectedAt: String
+    let conversationID: String
+    let count10s: Int
+    let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case detectedAt = "detected_at"
+        case conversationID = "conversation_id"
+        case count10s = "count_10s"
+        case message
+    }
+}
+
+struct QuotaGuardRuntimeState: Codable, Equatable, Sendable {
+    let updatedAt: String?
+    let lastDecision: String?
+    let lastReason: String?
+    let lastBlockAt: String?
+    let lastBlockMessage: String?
+    let staleWarning: String?
+    let loopWarning: QuotaGuardLoopWarning?
+
+    enum CodingKeys: String, CodingKey {
+        case updatedAt = "updated_at"
+        case lastDecision = "last_decision"
+        case lastReason = "last_reason"
+        case lastBlockAt = "last_block_at"
+        case lastBlockMessage = "last_block_message"
+        case staleWarning = "stale_warning"
+        case loopWarning = "loop_warning"
+    }
+}
+
+struct QuotaGuardStatus: Equatable, Sendable {
+    let hookInstalled: Bool
+    let scriptInstalled: Bool
+    let localEnabled: Bool
+    let failMode: QuotaGuardFailMode
+    let runtimeState: QuotaGuardRuntimeState?
+    let hooksError: String?
+    let configError: String?
+
+    init(
+        hookInstalled: Bool,
+        scriptInstalled: Bool,
+        localEnabled: Bool,
+        failMode: QuotaGuardFailMode,
+        runtimeState: QuotaGuardRuntimeState?,
+        hooksError: String?,
+        configError: String? = nil
+    ) {
+        self.hookInstalled = hookInstalled
+        self.scriptInstalled = scriptInstalled
+        self.localEnabled = localEnabled
+        self.failMode = failMode
+        self.runtimeState = runtimeState
+        self.hooksError = hooksError
+        self.configError = configError
+    }
+
+    static let empty = QuotaGuardStatus(
+        hookInstalled: false,
+        scriptInstalled: false,
+        localEnabled: false,
+        failMode: .open,
+        runtimeState: nil,
+        hooksError: nil,
+        configError: nil
+    )
+
+    var isActive: Bool {
+        hookInstalled && scriptInstalled && localEnabled
+    }
+}
+
+struct QuotaGuardPaths: Sendable {
+    let guardDir: URL
+    let hooksFileURL: URL
+
+    init(guardDir: URL? = nil, hooksFileURL: URL? = nil) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let gemini = home.appending(path: ".gemini", directoryHint: .isDirectory)
+        self.guardDir = guardDir ?? gemini.appending(path: "antigravity-usage", directoryHint: .isDirectory)
+        self.hooksFileURL = hooksFileURL ?? gemini
+            .appending(path: "config", directoryHint: .isDirectory)
+            .appending(path: "hooks.json")
+    }
+
+    var policyFileURL: URL { guardDir.appending(path: "quota-policy.json") }
+    var configFileURL: URL { guardDir.appending(path: "guard-config.json") }
+    var stateFileURL: URL { guardDir.appending(path: "guard-state.json") }
+    var scriptFileURL: URL { guardDir.appending(path: "agy-quota-guard.py") }
+    var triggerFileURL: URL { guardDir.appending(path: "sync-now.trigger") }
+}
+
+enum PrivateAtomicFileWriter {
+    static func write(
+        data: Data,
+        to fileURL: URL,
+        fileMode: mode_t = 0o600,
+        restrictDirectoryPermissions: Bool = true
+    ) throws {
+        let directory = fileURL.deletingLastPathComponent()
+        if restrictDirectoryPermissions {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = directory.withUnsafeFileSystemRepresentation { path in
+                path.map { chmod($0, 0o700) }
+            }
+        } else {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: nil
+            )
+        }
+
+        let tempURL = directory.appending(path: ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+        var openErrno: Int32 = 0
+        let fd = tempURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                openErrno = EINVAL
+                return -1
+            }
+            let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, fileMode)
+            if descriptor < 0 {
+                openErrno = errno
+            }
+            return descriptor
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO)
+        }
+
+        var replaced = false
+        defer {
+            if !replaced {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            if fchmod(fd, fileMode) != 0 {
+                let err = errno
+                try? handle.close()
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            if fsync(fd) != 0 {
+                let err = errno
+                try? handle.close()
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            try handle.close()
+
+            var renameErrno: Int32 = 0
+            let renameStatus = tempURL.withUnsafeFileSystemRepresentation { src in
+                fileURL.withUnsafeFileSystemRepresentation { dst -> Int32 in
+                    guard let src, let dst else {
+                        renameErrno = EINVAL
+                        return -1
+                    }
+                    let status = rename(src, dst)
+                    if status != 0 {
+                        renameErrno = errno
+                    }
+                    return status
+                }
+            }
+            guard renameStatus == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: renameErrno) ?? .EIO)
+            }
+            replaced = true
+        }
+    }
+
+    static func readRegularFile(at fileURL: URL, maxBytes: Int64 = 1_048_576) throws -> Data {
+        var openErrno: Int32 = 0
+        let fd = fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                openErrno = EINVAL
+                return -1
+            }
+            let descriptor = open(path, O_RDONLY | O_NOFOLLOW)
+            if descriptor < 0 {
+                openErrno = errno
+            }
+            return descriptor
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size <= maxBytes else {
+            throw POSIXError(.EINVAL)
+        }
+        return (try handle.readToEnd()) ?? Data()
+    }
+}
+
+struct QuotaPolicyStore: Sendable {
+    let paths: QuotaGuardPaths
+
+    init(paths: QuotaGuardPaths = QuotaGuardPaths()) {
+        self.paths = paths
+    }
+
+    func load() -> RemoteQuotaPolicy? {
+        guard let data = try? PrivateAtomicFileWriter.readRegularFile(at: paths.policyFileURL),
+              !data.isEmpty,
+              var decoded = try? JSONDecoder().decode(RemoteQuotaPolicy.self, from: data) else {
+            return nil
+        }
+        decoded.rawJSONData = data
+        return decoded
+    }
+
+    func save(_ policy: RemoteQuotaPolicy) throws {
+        var data: Data
+        if let raw = policy.rawJSONData,
+           (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] != nil,
+           (try? JSONDecoder().decode(RemoteQuotaPolicy.self, from: raw)) != nil {
+            data = raw
+            if data.last != 0x0A {
+                data.append(0x0A)
+            }
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            data = try encoder.encode(policy)
+            data.append(0x0A)
+        }
+        try PrivateAtomicFileWriter.write(
+            data: data,
+            to: paths.policyFileURL,
+            fileMode: 0o600,
+            restrictDirectoryPermissions: true
+        )
+    }
+}
+
+struct QuotaGuardInstaller: Sendable {
+    static let hookNamespace = "antigravity-usage-guard"
+
+    static let scriptSource: String = #"""
+#!/usr/bin/env python3
+"""Antigravity Usage Guard - Local PreInvocation/Stop Hook (Python stdlib only)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+
+POLICY_FILENAME = "quota-policy.json"
+CONFIG_FILENAME = "guard-config.json"
+STATE_FILENAME = "guard-state.json"
+RATE_FILENAME = "guard-rate.json"
+EVENTS_FILENAME = "guard-events.ndjson"
+TRIGGER_FILENAME = "sync-now.trigger"
+LOCK_FILENAME = "guard.lock"
+MAX_EVENT_LINES = 200
+MAX_JSON_BYTES = 1024 * 1024
+LOOP_WINDOW_SECONDS = 10.0
+LOOP_THRESHOLD = 5
+FAST_TRIGGER_RATIO = 0.85
+LOCK_WAIT_BUDGET_SECONDS = 0.1
+
+
+def _parse_cli_args(args: list[str]) -> tuple[str, str | None]:
+    mode: str | None = None
+    guard_dir_arg: str | None = None
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--guard-dir":
+            if idx + 1 < len(args):
+                guard_dir_arg = args[idx + 1]
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if arg.startswith("--guard-dir="):
+            guard_dir_arg = arg[len("--guard-dir="):]
+            idx += 1
+            continue
+        if not arg.startswith("-") and mode is None:
+            mode = arg
+        idx += 1
+    return mode or "PreInvocation", guard_dir_arg
+
+
+def _guard_dir(cli_guard_dir: str | None = None) -> Path:
+    if isinstance(cli_guard_dir, str) and cli_guard_dir.strip():
+        return Path(cli_guard_dir.strip()).expanduser()
+    override = os.environ.get("AGY_USAGE_GUARD_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        script_dir = Path(__file__).resolve().parent
+        if (script_dir / CONFIG_FILENAME).exists() or (script_dir / POLICY_FILENAME).exists():
+            return script_dir
+    except (NameError, OSError, RuntimeError):
+        pass
+    return Path.home() / ".gemini" / "antigravity-usage"
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _parse_iso(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.astimezone(timezone.utc)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
+def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "corrupt"
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON_BYTES:
+                return None, "corrupt"
+            parsed = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, "corrupt"
+    if not isinstance(parsed, dict):
+        return None, "invalid_type"
+    return parsed, None
+
+
+def _append_event(events_path: Path, event: dict) -> None:
+    try:
+        lines: list[str] = []
+        try:
+            fd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+        if len(lines) > MAX_EVENT_LINES:
+            lines = lines[-MAX_EVENT_LINES:]
+        _atomic_write_text(events_path, "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def _make_terminate_reply(message: str) -> dict:
+    return {
+        "injectSteps": [
+            {
+                "errorMessage": {
+                    "userMessage": message,
+                }
+            }
+        ],
+        "terminationBehavior": "terminate",
+    }
+
+
+def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datetime | None = None) -> tuple[dict, dict]:
+    now_dt = now_utc or _now_utc()
+    config, _ = _read_json_dict(guard_dir / CONFIG_FILENAME)
+    config = config or {}
+
+    if config.get("enabled") is False:
+        return {}, {
+            "decision": "allow",
+            "reason": "local_disabled",
+            "stale_warning": None,
+            "loop_warning": None,
+        }
+
+    policy, policy_err = _read_json_dict(guard_dir / POLICY_FILENAME)
+
+    cfg_fail = config.get("fail_mode")
+    pol_fail = policy.get("fail_mode") if isinstance(policy, dict) else None
+    fail_mode = cfg_fail if cfg_fail in ("open", "closed") else (pol_fail if pol_fail in ("open", "closed") else "open")
+
+    stale_reason: str | None = None
+    if policy_err is not None or policy is None:
+        stale_reason = f"policy_{policy_err or 'missing'}"
+    else:
+        exp_dt = _parse_iso(policy.get("expires_at"))
+        if exp_dt is None:
+            stale_reason = "policy_invalid_expiry"
+        elif now_dt > exp_dt:
+            stale_reason = "policy_expired"
+
+    if stale_reason is not None:
+        if fail_mode == "closed":
+            msg = (
+                "本地预算策略缺失或已过期，当前为保守拦截模式（Fail-Closed）。"
+                "请检查 Antigravity Usage Bar / agy-usage 同步状态并刷新策略。"
+            )
+            return _make_terminate_reply(msg), {
+                "decision": "block",
+                "reason": stale_reason,
+                "message": msg,
+                "stale_warning": stale_reason,
+            }
+        return {}, {
+            "decision": "allow",
+            "reason": stale_reason,
+            "stale_warning": f"预算策略状态异常（{stale_reason}），已按 Fail-Open 放行",
+        }
+
+    assert policy is not None
+    if policy.get("guard_enabled") is False:
+        return {}, {
+            "decision": "allow",
+            "reason": "panel_guard_disabled",
+            "stale_warning": None,
+        }
+
+    if policy.get("allowed") is False or policy.get("decision") == "block":
+        msg = str(
+            policy.get("user_message")
+            or "已达到拼车预算上限，已自动暂停本机普通会话调用。"
+        )
+        return _make_terminate_reply(msg), {
+            "decision": "block",
+            "reason": "quota_exceeded",
+            "message": msg,
+            "policy_id": policy.get("policy_id"),
+            "stale_warning": None,
+        }
+
+    return {}, {
+        "decision": "allow",
+        "reason": str(policy.get("decision") or "allow"),
+        "policy_id": policy.get("policy_id"),
+        "stale_warning": None,
+    }
+
+
+def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: dict) -> None:
+    conv_id = str(hook_payload.get("conversationId") or "").strip()
+    now_mono = time.time()
+    now_iso = _now_iso()
+    decision = meta.get("decision", "allow")
+    reason = meta.get("reason", "")
+
+    lock_path = guard_dir / LOCK_FILENAME
+    try:
+        guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(guard_dir, 0o700)
+        except OSError:
+            pass
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "r+", encoding="utf-8") as lock_fh:
+            deadline = time.monotonic() + LOCK_WAIT_BUDGET_SECONDS
+            locked = False
+            while True:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return
+                    time.sleep(0.005)
+                except OSError:
+                    return
+            try:
+                prev_state, _ = _read_json_dict(guard_dir / STATE_FILENAME)
+                loop_warning = prev_state.get("loop_warning") if isinstance(prev_state, dict) else None
+                should_log_event = decision == "block" or bool(meta.get("stale_warning"))
+                denial_count_10s = 0
+
+                if decision == "block" and conv_id:
+                    rate_data, _ = _read_json_dict(guard_dir / RATE_FILENAME)
+                    rate_data = rate_data if isinstance(rate_data, dict) else {}
+                    cutoff = now_mono - LOOP_WINDOW_SECONDS
+                    cleaned_rates: dict[str, list[float]] = {}
+                    for k, ts_list in rate_data.items():
+                        if isinstance(ts_list, list):
+                            kept = [float(t) for t in ts_list if isinstance(t, (int, float)) and float(t) >= cutoff]
+                            if kept:
+                                cleaned_rates[str(k)] = kept[-200:]
+                    conv_list = cleaned_rates.get(conv_id, [])
+                    conv_list.append(now_mono)
+                    cleaned_rates[conv_id] = conv_list
+                    denial_count_10s = len(conv_list)
+                    _atomic_write_json(guard_dir / RATE_FILENAME, cleaned_rates)
+
+                    if denial_count_10s >= LOOP_THRESHOLD:
+                        loop_warning = {
+                            "detected_at": now_iso,
+                            "conversation_id": conv_id,
+                            "count_10s": denial_count_10s,
+                            "message": "检测到疑似子代理在超额后连续重复触发拦截，请在 Antigravity 中手动停止子代理。",
+                        }
+                        # Throttle NDJSON logging during subagent retry storms.
+                        if denial_count_10s > LOOP_THRESHOLD and denial_count_10s % 20 != 0:
+                            should_log_event = False
+                elif decision == "allow":
+                    loop_warning = None
+
+                state_payload = {
+                    "updated_at": now_iso,
+                    "last_decision": decision,
+                    "last_reason": reason,
+                    "last_conversation_id": conv_id or None,
+                    "last_block_at": now_iso if decision == "block" else (prev_state.get("last_block_at") if isinstance(prev_state, dict) else None),
+                    "last_block_message": meta.get("message") if decision == "block" else (prev_state.get("last_block_message") if isinstance(prev_state, dict) else None),
+                    "stale_warning": meta.get("stale_warning"),
+                    "loop_warning": loop_warning,
+                }
+                _atomic_write_json(guard_dir / STATE_FILENAME, state_payload)
+
+                if should_log_event:
+                    event_row = {
+                        "at": now_iso,
+                        "event": "PreInvocation",
+                        "decision": decision,
+                        "reason": reason,
+                        "conversation_id": conv_id or None,
+                    }
+                    if denial_count_10s >= LOOP_THRESHOLD:
+                        event_row["loop_count_10s"] = denial_count_10s
+                    _append_event(guard_dir / EVENTS_FILENAME, event_row)
+            finally:
+                if locked:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _handle_stop(guard_dir: Path) -> dict:
+    config, _ = _read_json_dict(guard_dir / CONFIG_FILENAME)
+    if isinstance(config, dict) and config.get("enabled") is False:
+        return {}
+
+    policy, err = _read_json_dict(guard_dir / POLICY_FILENAME)
+    if err is None and policy is not None and policy.get("guard_enabled") is True:
+        exp_dt = _parse_iso(policy.get("expires_at"))
+        is_expired = exp_dt is None or _now_utc() > exp_dt
+        should_trigger = policy.get("decision") == "block" or is_expired
+        if not should_trigger:
+            if "suggested_sync_interval_seconds" in policy:
+                should_trigger = policy.get("suggested_sync_interval_seconds") is not None
+            else:
+                try:
+                    ratio = float(policy.get("highest_ratio") or 0.0)
+                except (TypeError, ValueError):
+                    ratio = 0.0
+                should_trigger = ratio >= FAST_TRIGGER_RATIO
+        if should_trigger:
+            try:
+                guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.chmod(guard_dir, 0o700)
+                except OSError:
+                    pass
+                trigger_path = guard_dir / TRIGGER_FILENAME
+                fd = os.open(
+                    trigger_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                    0o600,
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f"{time.time():.3f}\n")
+            except OSError:
+                pass
+    return {}
+
+
+def _read_stdin_json() -> dict:
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return {}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    mode, cli_guard_dir = _parse_cli_args(args)
+
+    if mode == "verify":
+        try:
+            guard_dir = _guard_dir(cli_guard_dir)
+            t0 = time.perf_counter()
+            reply, meta = _evaluate_pre_invocation(guard_dir, {})
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            print(json.dumps({"ok": True, "elapsed_ms": elapsed_ms, "reply": reply, "meta": meta}, ensure_ascii=False))
+        except BaseException as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+    try:
+        guard_dir = _guard_dir(cli_guard_dir)
+        payload = _read_stdin_json()
+        if mode == "Stop":
+            reply = _handle_stop(guard_dir)
+            print(json.dumps(reply, ensure_ascii=False))
+            return 0
+
+        reply, meta = _evaluate_pre_invocation(guard_dir, payload)
+        try:
+            _record_pre_invocation_outcome(guard_dir, payload, meta)
+        except Exception:
+            pass
+        print(json.dumps(reply, ensure_ascii=False))
+        return 0
+    except BaseException:
+        # Never fail-open silently with invalid stdout; always emit valid JSON.
+        print("{}")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""# + "\n"
+
+    let paths: QuotaGuardPaths
+
+    init(paths: QuotaGuardPaths = QuotaGuardPaths()) {
+        self.paths = paths
+    }
+
+    static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func resolvePython3Path(
+        candidates: [String] = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"],
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String {
+        for candidate in candidates {
+            if isExecutable(candidate) {
+                return candidate
+            }
+        }
+        return "/usr/bin/python3"
+    }
+
+    private static func isSymlink(at url: URL) -> Bool {
+        var info = stat()
+        return url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+        }
+    }
+
+    private static func pathExistsIncludingSymlink(at url: URL) -> Bool {
+        var info = stat()
+        return url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return lstat(path, &info) == 0
+        }
+    }
+
+    func loadStatus() -> QuotaGuardStatus {
+        let scriptExists = !Self.isSymlink(at: paths.scriptFileURL)
+            && (FileManager.default.isExecutableFile(atPath: paths.scriptFileURL.path)
+                || FileManager.default.fileExists(atPath: paths.scriptFileURL.path))
+
+        var hookInstalled = false
+        var hooksError: String?
+        if Self.isSymlink(at: paths.hooksFileURL) {
+            hooksError = "hooks.json 是符号链接，无法自动修改"
+        } else if Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) {
+            if let data = try? PrivateAtomicFileWriter.readRegularFile(at: paths.hooksFileURL),
+               !data.isEmpty,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let ns = obj[Self.hookNamespace] as? [String: Any] {
+                    let pre = ns["PreInvocation"] as? [[String: Any]]
+                    let stop = ns["Stop"] as? [[String: Any]]
+                    hookInstalled = (pre?.isEmpty == false) || (stop?.isEmpty == false)
+                }
+            } else {
+                hooksError = "hooks.json 格式无效，无法自动修改"
+            }
+        }
+
+        var configError: String?
+        let config: QuotaGuardConfig
+        if Self.pathExistsIncludingSymlink(at: paths.configFileURL) {
+            if let data = try? PrivateAtomicFileWriter.readRegularFile(at: paths.configFileURL),
+               let decoded = try? JSONDecoder().decode(QuotaGuardConfig.self, from: data) {
+                config = decoded
+            } else {
+                config = QuotaGuardConfig(enabled: true, failMode: .open)
+                configError = "guard-config.json 格式无效或损坏"
+            }
+        } else {
+            config = QuotaGuardConfig(enabled: true, failMode: .open)
+        }
+
+        let runtimeState: QuotaGuardRuntimeState?
+        if let data = try? PrivateAtomicFileWriter.readRegularFile(at: paths.stateFileURL),
+           let decoded = try? JSONDecoder().decode(QuotaGuardRuntimeState.self, from: data) {
+            runtimeState = decoded
+        } else {
+            runtimeState = nil
+        }
+
+        return QuotaGuardStatus(
+            hookInstalled: hookInstalled,
+            scriptInstalled: scriptExists,
+            localEnabled: config.enabled,
+            failMode: config.failMode,
+            runtimeState: runtimeState,
+            hooksError: hooksError,
+            configError: configError
+        )
+    }
+
+    func install(failMode: QuotaGuardFailMode = .open, pythonPath: String? = nil) throws -> QuotaGuardStatus {
+        guard !Self.isSymlink(at: paths.hooksFileURL) else {
+            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝覆写")
+        }
+        var hooksObject = try loadHooksDictionary()
+        guard let scriptData = Self.scriptSource.data(using: .utf8) else {
+            throw RemoteSyncError.encoding("无法编码 Guard 脚本")
+        }
+
+        try backupHooksIfNeeded()
+        try PrivateAtomicFileWriter.write(
+            data: scriptData,
+            to: paths.scriptFileURL,
+            fileMode: 0o700,
+            restrictDirectoryPermissions: true
+        )
+        try saveConfig(QuotaGuardConfig(enabled: true, failMode: failMode))
+
+        let resolvedPython = pythonPath ?? Self.resolvePython3Path()
+        let qPython = Self.shellQuote(resolvedPython)
+        let qScript = Self.shellQuote(paths.scriptFileURL.path)
+        let qGuardDir = Self.shellQuote(paths.guardDir.path)
+        hooksObject[Self.hookNamespace] = [
+            "PreInvocation": [
+                [
+                    "type": "command",
+                    "command": "\(qPython) \(qScript) PreInvocation --guard-dir \(qGuardDir)",
+                    "timeout": 2,
+                ]
+            ],
+            "Stop": [
+                [
+                    "type": "command",
+                    "command": "\(qPython) \(qScript) Stop --guard-dir \(qGuardDir)",
+                    "timeout": 2,
+                ]
+            ],
+        ]
+        try writeHooksDictionary(hooksObject)
+        return loadStatus()
+    }
+
+    func updateFailMode(_ failMode: QuotaGuardFailMode) throws -> QuotaGuardStatus {
+        let current = loadStatus()
+        try saveConfig(QuotaGuardConfig(enabled: current.localEnabled, failMode: failMode))
+        return loadStatus()
+    }
+
+    func uninstall() throws -> QuotaGuardStatus {
+        guard !Self.isSymlink(at: paths.hooksFileURL) else {
+            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝修改")
+        }
+        if Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) {
+            var hooksObject = try loadHooksDictionary()
+            if hooksObject[Self.hookNamespace] != nil {
+                try backupHooksIfNeeded()
+                hooksObject.removeValue(forKey: Self.hookNamespace)
+                try writeHooksDictionary(hooksObject)
+            }
+        }
+
+        let current = loadStatus()
+        if Self.pathExistsIncludingSymlink(at: paths.configFileURL) {
+            try saveConfig(QuotaGuardConfig(enabled: false, failMode: current.failMode))
+        }
+
+        if Self.pathExistsIncludingSymlink(at: paths.stateFileURL),
+           let stateData = try? PrivateAtomicFileWriter.readRegularFile(at: paths.stateFileURL),
+           var stateObj = (try? JSONSerialization.jsonObject(with: stateData)) as? [String: Any] {
+            if stateObj["loop_warning"] != nil || stateObj["stale_warning"] != nil {
+                stateObj["loop_warning"] = NSNull()
+                stateObj["stale_warning"] = NSNull()
+                if var cleaned = try? JSONSerialization.data(withJSONObject: stateObj, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                    cleaned.append(0x0A)
+                    try? PrivateAtomicFileWriter.write(
+                        data: cleaned,
+                        to: paths.stateFileURL,
+                        fileMode: 0o600,
+                        restrictDirectoryPermissions: true
+                    )
+                }
+            }
+        }
+        try? FileManager.default.removeItem(at: paths.triggerFileURL)
+        return loadStatus()
+    }
+
+    private func saveConfig(_ config: QuotaGuardConfig) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(config)
+        data.append(0x0A)
+        try PrivateAtomicFileWriter.write(
+            data: data,
+            to: paths.configFileURL,
+            fileMode: 0o600,
+            restrictDirectoryPermissions: true
+        )
+    }
+
+    private func loadHooksDictionary() throws -> [String: Any] {
+        guard !Self.isSymlink(at: paths.hooksFileURL) else {
+            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝修改")
+        }
+        guard Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) else {
+            return [:]
+        }
+        let data = try PrivateAtomicFileWriter.readRegularFile(at: paths.hooksFileURL)
+        guard !data.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RemoteSyncError.network("现有 hooks.json 不是有效的 JSON 对象，已中止以防覆盖")
+        }
+        return obj
+    }
+
+    private func backupHooksIfNeeded() throws {
+        guard !Self.isSymlink(at: paths.hooksFileURL) else {
+            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝备份")
+        }
+        guard Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) else { return }
+        let data = try PrivateAtomicFileWriter.readRegularFile(at: paths.hooksFileURL)
+        let now = Date()
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS'Z'"
+        let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+        let stamp = "\(formatter.string(from: now))-\(suffix)"
+        let backupURL = paths.hooksFileURL.deletingLastPathComponent()
+            .appending(path: "hooks.json.bak.\(stamp)")
+        try PrivateAtomicFileWriter.write(
+            data: data,
+            to: backupURL,
+            fileMode: 0o600,
+            restrictDirectoryPermissions: false
+        )
+        pruneHooksBackups(keep: 5)
+    }
+
+    private func pruneHooksBackups(keep: Int) {
+        let dir = paths.hooksFileURL.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+        let backups = entries.filter { url in
+            url.lastPathComponent.hasPrefix("hooks.json.bak.") && !Self.isSymlink(at: url)
+        }
+        let sorted = backups.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if lDate != rDate {
+                return lDate > rDate
+            }
+            return lhs.lastPathComponent > rhs.lastPathComponent
+        }
+        for old in sorted.dropFirst(keep) {
+            try? FileManager.default.removeItem(at: old)
+        }
+    }
+
+    private func writeHooksDictionary(_ dict: [String: Any]) throws {
+        var data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        data.append(0x0A)
+        try PrivateAtomicFileWriter.write(
+            data: data,
+            to: paths.hooksFileURL,
+            fileMode: 0o600,
+            restrictDirectoryPermissions: false
+        )
+    }
 }
 
 enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
@@ -1885,8 +3053,16 @@ final class RemoteSyncClient: Sendable {
 
         switch http.statusCode {
         case 200...299:
-            bytes.task.cancel()
-            return RemoteSyncPushResult(statusCode: http.statusCode, sentAt: now, eventID: payload.eventID)
+            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxSuccessBodyBytes)
+            let parsed = Self.parsePushResponseBody(responseData)
+            return RemoteSyncPushResult(
+                statusCode: http.statusCode,
+                sentAt: now,
+                eventID: payload.eventID,
+                stale: parsed.stale,
+                policy: parsed.policy,
+                policyDecodeWarning: parsed.policyDecodeWarning
+            )
         case 300...399:
             bytes.task.cancel()
             throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
@@ -1896,6 +3072,103 @@ final class RemoteSyncClient: Sendable {
         default:
             let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
             throw RemoteSyncError.httpError(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
+        }
+    }
+
+    func fetchQuotaPolicy(
+        from pushEndpointURL: String,
+        deviceID: String,
+        token: String
+    ) async throws -> RemoteQuotaPolicy {
+        let validPushURL: URL
+        switch RemoteSyncURLValidator.validate(pushEndpointURL) {
+        case .empty:
+            throw RemoteSyncError.invalidEndpoint("请先填写服务器地址")
+        case .invalid(let reason):
+            throw RemoteSyncError.invalidEndpoint(reason)
+        case .valid(let url):
+            validPushURL = url
+        }
+        guard let checkURL = RemoteSyncProtocol.quotaCheckURL(from: validPushURL, deviceID: deviceID) else {
+            throw RemoteSyncError.invalidEndpoint("无法解析策略检查地址")
+        }
+        if let tokenError = RemoteSyncTokenValidator.validate(token) {
+            throw RemoteSyncError.invalidToken(tokenError)
+        }
+
+        var request = URLRequest(url: checkURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = RemoteSyncProtocol.requestTimeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(deviceID, forHTTPHeaderField: "X-Device-Id")
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedToken.isEmpty {
+            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        }
+
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request, delegate: redirectDelegate)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            throw RemoteSyncError.network(Self.describe(urlError))
+        } catch {
+            throw RemoteSyncError.network("网络请求失败：\(error.localizedDescription)")
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
+            throw RemoteSyncError.network("未收到有效的 HTTP 响应")
+        }
+
+        switch http.statusCode {
+        case 200...299:
+            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxSuccessBodyBytes)
+            let parsed = Self.parsePushResponseBody(responseData)
+            guard let policy = parsed.policy else {
+                throw RemoteSyncError.network(parsed.policyDecodeWarning ?? "服务端未返回有效策略")
+            }
+            return policy
+        case 300...399:
+            bytes.task.cancel()
+            throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
+        case 401, 403:
+            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
+            throw RemoteSyncError.unauthorized(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
+        default:
+            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
+            throw RemoteSyncError.httpError(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
+        }
+    }
+
+    static func parsePushResponseBody(
+        _ data: Data
+    ) -> (stale: Bool, policy: RemoteQuotaPolicy?, policyDecodeWarning: String?) {
+        guard !data.isEmpty,
+              let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, nil, nil)
+        }
+        let stale = (top["stale"] as? Bool) ?? false
+        guard let rawPolicyValue = top["policy"], !(rawPolicyValue is NSNull) else {
+            return (stale, nil, nil)
+        }
+        guard let policyDict = rawPolicyValue as? [String: Any],
+              let policyData = try? JSONSerialization.data(
+                withJSONObject: policyDict,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+              ) else {
+            return (stale, nil, "服务端返回的策略格式无效，已保留本地旧策略")
+        }
+        do {
+            var decoded = try JSONDecoder().decode(RemoteQuotaPolicy.self, from: policyData)
+            decoded.rawJSONData = policyData
+            return (stale, decoded, nil)
+        } catch {
+            return (stale, nil, "服务端策略解码失败：\(error.localizedDescription)")
         }
     }
 
