@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -174,24 +174,45 @@ def extract_bearer_token(authorization: str | None) -> str | None:
 class RateLimiter:
     """Lightweight in-memory sliding-window rate limiter keyed by client IP or device."""
 
-    def __init__(self, *, max_requests: int, window_seconds: int) -> None:
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        window_seconds: int,
+        max_keys: int = 10_000,
+    ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
-        self._buckets: dict[str, deque[float]] = {}
+        self.max_keys = max(1, int(max_keys))
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = Lock()
         self._last_gc = time.monotonic()
+
+    def _prune_expired(self, cutoff: float) -> None:
+        stale = [k for k, q in self._buckets.items() if not q or q[-1] <= cutoff]
+        for k in stale:
+            del self._buckets[k]
 
     def allow(self, key: str) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
             if now - self._last_gc > max(60, self.window_seconds):
-                stale = [k for k, q in self._buckets.items() if not q or q[-1] <= cutoff]
-                for k in stale:
-                    del self._buckets[k]
+                self._prune_expired(cutoff)
                 self._last_gc = now
 
-            bucket = self._buckets.setdefault(key, deque())
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= self.max_keys:
+                    self._prune_expired(cutoff)
+                    self._last_gc = now
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                bucket = deque()
+                self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
+
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= self.max_requests:

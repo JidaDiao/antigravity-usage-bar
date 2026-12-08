@@ -209,6 +209,7 @@ def update_admin_settings(
         updated = get_app_settings(conn)
 
     if password_changed:
+        runtime.set_auth_version(new_auth_version)
         cookie_value = create_session_cookie(
             role="admin",
             auth_version=new_auth_version,
@@ -245,7 +246,7 @@ def list_admin_users(
         settings_row = get_app_settings(conn)
         online_cutoff = now - timedelta(minutes=int(settings_row["online_threshold_minutes"] or 15))
         users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
-        devices = conn.execute("SELECT * FROM devices ORDER BY last_received_at DESC").fetchall()
+        devices = conn.execute("SELECT user_id, last_received_at FROM devices ORDER BY last_received_at DESC").fetchall()
 
         dev_by_user: dict[int, list[sqlite3.Row]] = {}
         for d in devices:
@@ -446,7 +447,9 @@ def list_admin_pools(
     runtime = get_runtime(request)
     with runtime.db.read_connection() as conn:
         pools = conn.execute("SELECT * FROM subscription_pools ORDER BY id ASC").fetchall()
-        accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        accounts = conn.execute(
+            "SELECT id, email, pool_id, detected_tier_id, detected_tier_name FROM accounts ORDER BY id ASC"
+        ).fetchall()
         acc_by_id = {int(a["id"]): a for a in accounts}
         acc_by_pool: dict[int, list[sqlite3.Row]] = {}
         for a in accounts:
@@ -672,7 +675,7 @@ def list_admin_accounts(
         accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
         pools = {int(p["id"]): p for p in conn.execute("SELECT * FROM subscription_pools").fetchall()}
         users = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
-        devices = conn.execute("SELECT * FROM devices").fetchall()
+        devices = conn.execute("SELECT observed_account_id, manual_account_id FROM devices").fetchall()
 
         dev_count_by_acc: dict[int, int] = {}
         for d in devices:
@@ -954,10 +957,27 @@ def list_admin_devices(
     with runtime.db.read_connection() as conn:
         settings_row = get_app_settings(conn)
         online_cutoff = now - timedelta(minutes=int(settings_row["online_threshold_minutes"] or 15))
-        users = {int(u["id"]): u for u in conn.execute("SELECT * FROM users").fetchall()}
-        accounts = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
-        pools = {int(p["id"]): p for p in conn.execute("SELECT * FROM subscription_pools").fetchall()}
-        devices = conn.execute("SELECT * FROM devices ORDER BY (user_id IS NOT NULL) ASC, last_received_at DESC").fetchall()
+        users = {int(u["id"]): u for u in conn.execute("SELECT id, name, color FROM users").fetchall()}
+        accounts = {
+            int(a["id"]): a
+            for a in conn.execute(
+                "SELECT id, email, role, pool_id, detected_tier_id, detected_tier_name FROM accounts"
+            ).fetchall()
+        }
+        pools = {
+            int(p["id"]): p
+            for p in conn.execute("SELECT id, name, plan_type FROM subscription_pools").fetchall()
+        }
+        devices = conn.execute(
+            """
+            SELECT device_id, user_id, observed_account_id, manual_account_id, custom_label,
+                   label, hostname, platform, os_version, arch, client_kind, client_version,
+                   member_display_name, account_source, last_received_at, last_trigger,
+                   last_policy_json, last_policy_issued_at
+            FROM devices
+            ORDER BY (user_id IS NOT NULL) ASC, last_received_at DESC
+            """
+        ).fetchall()
 
         unassigned_ledger_by_dev = {
             str(r["device_id"]): int(r["tot"] or 0)

@@ -5,6 +5,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from typing import Iterator
 
 from app.config import Settings
@@ -297,8 +298,10 @@ CREATE INDEX IF NOT EXISTS idx_prompts_daily_date_device ON prompts_daily(date, 
 CREATE INDEX IF NOT EXISTS idx_prompts_hourly_date_device ON prompts_hourly(date_key, device_id);
 CREATE INDEX IF NOT EXISTS idx_prompts_hourly_bucket_device ON prompts_hourly(bucket_start, device_id);
 CREATE INDEX IF NOT EXISTS idx_account_usage_daily_date_account ON account_usage_daily(date, account_id, device_id);
+CREATE INDEX IF NOT EXISTS idx_account_usage_daily_device_date ON account_usage_daily(device_id, date);
 CREATE INDEX IF NOT EXISTS idx_account_usage_hourly_date_account ON account_usage_hourly(date_key, account_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_account_usage_hourly_bucket_account ON account_usage_hourly(bucket_start, account_id, device_id);
+CREATE INDEX IF NOT EXISTS idx_account_usage_hourly_device_bucket ON account_usage_hourly(device_id, bucket_start);
 CREATE INDEX IF NOT EXISTS idx_account_prompts_daily_date_account ON account_prompts_daily(date, account_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_account_prompts_hourly_date_account ON account_prompts_hourly(date_key, account_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_account_prompts_hourly_bucket_account ON account_prompts_hourly(bucket_start, account_id, device_id);
@@ -822,6 +825,8 @@ class Database:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.db_path: Path = settings.db_path
+        self._write_commits = 0
+        self._commit_lock = Lock()
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -833,6 +838,7 @@ class Database:
         now_iso = datetime.now(self.settings.timezone).isoformat(timespec="seconds")
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             has_legacy_members = _table_exists(conn, "members")
             has_users = _table_exists(conn, "users")
@@ -883,10 +889,11 @@ class Database:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-8000;")
         return conn
 
     @contextmanager
@@ -900,11 +907,25 @@ class Database:
     @contextmanager
     def write_connection(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
+        committed = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
             if conn.in_transaction:
                 conn.execute("COMMIT")
+                committed = True
+            if committed:
+                should_checkpoint = False
+                with self._commit_lock:
+                    self._write_commits += 1
+                    if self._write_commits >= 50:
+                        self._write_commits = 0
+                        should_checkpoint = True
+                if should_checkpoint:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                    except sqlite3.OperationalError:
+                        pass
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")

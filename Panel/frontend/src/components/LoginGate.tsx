@@ -50,11 +50,11 @@ export function LoginGate({ groupName, version, theme, onToggleTheme, onSuccess 
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!password.trim() || loading) return;
+    if (!password || loading) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await api.login(password.trim(), false);
+      const res = await api.login(password, false);
       onSuccess(res.role, res.group_name, res.viewer_user ?? null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '登录失败，请检查网络后重试');
@@ -138,7 +138,7 @@ export function LoginGate({ groupName, version, theme, onToggleTheme, onSuccess 
 
           <button
             type="submit"
-            disabled={loading || !password.trim()}
+            disabled={loading || !password}
             className="press group w-full h-11 rounded-[12px] bg-[var(--fg)] text-[var(--bg)] text-[14px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed disabled:bg-[var(--segment-track)] disabled:text-[var(--muted)]"
           >
             {loading ? '验证中…' : '进入看板'}

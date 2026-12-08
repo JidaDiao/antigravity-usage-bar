@@ -648,6 +648,8 @@ def test_future_generated_at_clamped_and_backfill_stale_preserves_account_and_le
             "source": "App", "input_tokens": 200, "output_tokens": 50, "cache_read_tokens": 0,
             "total_tokens": 250, "responses": 1, "tool_calls": 0,
         }],
+        daily_prompts=[{"date": today_str, "source": "App", "user_prompts": 5}],
+        hourly_prompts=[{"bucket_start": hour_iso, "source": "App", "user_prompts": 5}],
     )
     r1 = client.post("/api/v1/usage/push", json=p_future, headers=AUTH_HEADER)
     assert r1.status_code == 200

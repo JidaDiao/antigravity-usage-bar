@@ -50,6 +50,14 @@ export interface UpdateQuotaRulePayload {
   note?: string | null;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -58,28 +66,69 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
+type ApiRequestInit = RequestInit & { timeoutMs?: number };
+
+async function request<T>(path: string, init?: ApiRequestInit): Promise<T> {
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: externalSignal, ...fetchInit } = init ?? {};
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: 'same-origin',
+      ...fetchInit,
+      headers: {
+        Accept: 'application/json',
+        ...(fetchInit.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(fetchInit.headers ?? {}),
+      },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, '请求超时，请稍后重试');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
 
   let data: unknown = null;
+  let hasValidJson = false;
   const contentType = res.headers.get('content-type') ?? '';
   if (contentType.includes('application/json')) {
     try {
       data = await res.json();
+      hasValidJson = true;
     } catch {
       data = null;
     }
   }
 
   if (!res.ok) {
+    if (res.status === 401 && path.split('?')[0] !== '/api/auth/login') {
+      unauthorizedHandler?.();
+    }
     const errObj = data as { error?: string; detail?: unknown } | null;
     const detailText =
       typeof errObj?.detail === 'string'
@@ -100,6 +149,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       `请求失败 (${res.status})`;
     throw new ApiError(res.status, msg);
   }
+
+  if (!hasValidJson) {
+    throw new ApiError(res.status || 502, '服务端返回了非 JSON 响应');
+  }
+
   return data as T;
 }
 
@@ -156,11 +210,15 @@ export const api = {
 
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  getOverview: (params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }) =>
-    request<OverviewResponse>(`/api/dashboard/overview?${buildRangeQuery(params)}`),
+  getOverview: (
+    params: { range: RangeKey; source: SourceFilter; from?: string; to?: string },
+    options?: { signal?: AbortSignal }
+  ) => request<OverviewResponse>(`/api/dashboard/overview?${buildRangeQuery(params)}`, options),
 
-  getMyDashboard: (params: { range: RangeKey; source: SourceFilter; from?: string; to?: string }) =>
-    request<ViewerPersonalDashboardResponse>(`/api/dashboard/my?${buildRangeQuery(params)}`),
+  getMyDashboard: (
+    params: { range: RangeKey; source: SourceFilter; from?: string; to?: string },
+    options?: { signal?: AbortSignal }
+  ) => request<ViewerPersonalDashboardResponse>(`/api/dashboard/my?${buildRangeQuery(params)}`, options),
 
   getUserDetail: (
     userId: number,

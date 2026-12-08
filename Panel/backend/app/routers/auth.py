@@ -111,6 +111,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict[str,
             detail="管理员密码错误" if body.require_admin else "访问密码错误",
         )
 
+    runtime.set_auth_version(auth_version)
     _set_session_cookie(
         response,
         request=request,
@@ -159,8 +160,7 @@ def select_or_create_viewer_user(
     created = False
 
     with runtime.db.write_connection() as conn:
-        settings_row = get_app_settings(conn)
-        auth_version = int(settings_row["auth_version"])
+        auth_version = runtime.get_auth_version()
 
         target_row = None
         if body.user_id is not None:
@@ -255,9 +255,7 @@ def clear_viewer_user(
     claims: SessionClaims = Depends(require_viewer),
 ) -> dict[str, object]:
     runtime = get_runtime(request)
-    with runtime.db.read_connection() as conn:
-        settings_row = get_app_settings(conn)
-        auth_version = int(settings_row["auth_version"])
+    auth_version = runtime.get_auth_version()
     remaining_ttl = max(1, claims.exp - int(time.time()))
     _set_session_cookie(
         response,

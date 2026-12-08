@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, Eye, EyeOff, Laptop, Sparkles, Terminal, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
@@ -20,11 +20,22 @@ function CopyButton({
   title?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
     if (await copyToClipboard(text)) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1800);
     }
   };
 

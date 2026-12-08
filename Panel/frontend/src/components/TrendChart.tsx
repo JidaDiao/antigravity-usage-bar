@@ -57,6 +57,34 @@ export function TrendChart({
   }, [entities]);
 
   const entityOrder = useMemo(() => entities.map((e) => e.key), [entities]);
+  const entityOrderSet = useMemo(() => new Set(entityOrder), [entityOrder]);
+
+  const barSegments = useMemo(() => {
+    return series.buckets.map((bucket) => {
+      if (bucket.total_tokens <= 0) return [];
+      if (effectiveMode === 'entity') {
+        const mapObj = bucket[entityField] ?? {};
+        const orderedKeys = [...entityOrder];
+        for (const key of Object.keys(mapObj)) {
+          if (!entityOrderSet.has(key)) orderedKeys.push(key);
+        }
+        return orderedKeys
+          .map((key) => ({
+            key,
+            value: mapObj[key] ?? 0,
+            color: memberColorVar(
+              entityMap.get(key)?.color ?? (key === 'unassigned' ? 'amber' : 'indigo')
+            ),
+          }))
+          .filter((s) => s.value > 0);
+      }
+      return [
+        { key: 'cache', value: bucket.cache_read_tokens, color: 'var(--tok-cache)' },
+        { key: 'input', value: bucket.input_tokens, color: 'var(--tok-input)' },
+        { key: 'output', value: bucket.output_tokens, color: 'var(--tok-output)' },
+      ].filter((s) => s.value > 0);
+    });
+  }, [series.buckets, effectiveMode, entityField, entityOrder, entityOrderSet, entityMap]);
 
   const maxTotal = useMemo(() => {
     let peak = 0;
@@ -208,32 +236,7 @@ export function TrendChart({
               const isHovered = hoveredIdx === idx;
               const dimmed = hoveredIdx !== null && !isHovered;
               const pct = maxTotal > 0 ? (bucket.total_tokens / maxTotal) * 100 : 0;
-
-              let segments: { key: string; value: number; color: string }[] = [];
-              if (bucket.total_tokens > 0) {
-                if (effectiveMode === 'entity') {
-                  const mapObj = bucket[entityField] ?? {};
-                  const orderedKeys = [...entityOrder];
-                  for (const key of Object.keys(mapObj)) {
-                    if (!orderedKeys.includes(key)) orderedKeys.push(key);
-                  }
-                  segments = orderedKeys
-                    .map((key) => ({
-                      key,
-                      value: mapObj[key] ?? 0,
-                      color: memberColorVar(
-                        entityMap.get(key)?.color ?? (key === 'unassigned' ? 'amber' : 'indigo')
-                      ),
-                    }))
-                    .filter((s) => s.value > 0);
-                } else {
-                  segments = [
-                    { key: 'cache', value: bucket.cache_read_tokens, color: 'var(--tok-cache)' },
-                    { key: 'input', value: bucket.input_tokens, color: 'var(--tok-input)' },
-                    { key: 'output', value: bucket.output_tokens, color: 'var(--tok-output)' },
-                  ].filter((s) => s.value > 0);
-                }
-              }
+              const segments = barSegments[idx] ?? [];
 
               return (
                 <button

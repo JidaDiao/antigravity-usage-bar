@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import sqlite3
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -22,7 +22,8 @@ def _authenticate_ingest_token(
     *,
     bearer: str | None,
     now_iso: str,
-) -> tuple[str, int | None]:
+    update_last_used: bool = True,
+) -> tuple[str, int | None, int | None, str | None]:
     if not bearer:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -32,24 +33,27 @@ def _authenticate_ingest_token(
     settings_row = get_app_settings(conn)
     group_token = str(settings_row["group_ingest_token"])
     if constant_time_equals(bearer, group_token):
-        return "group", None
+        return "group", None, None, None
 
     digest = hash_token(bearer)
     token_row = conn.execute(
         """
-        SELECT id, name, token_hash, bound_user_id
+        SELECT id, name, token_hash, bound_user_id, last_used_at
         FROM push_tokens
         WHERE token_hash = ? AND revoked_at IS NULL
         """,
         (digest,),
     ).fetchone()
     if token_row is not None and constant_time_equals(digest, str(token_row["token_hash"])):
+        token_id = int(token_row["id"])
         bound_user_id = int(token_row["bound_user_id"]) if token_row["bound_user_id"] is not None else None
-        conn.execute(
-            "UPDATE push_tokens SET last_used_at = ? WHERE id = ?",
-            (now_iso, int(token_row["id"])),
-        )
-        return f"token:{token_row['name']}", bound_user_id
+        prev_last_used = str(token_row["last_used_at"]) if token_row["last_used_at"] is not None else None
+        if update_last_used:
+            conn.execute(
+                "UPDATE push_tokens SET last_used_at = ? WHERE id = ?",
+                (now_iso, token_id),
+            )
+        return f"token:{token_row['name']}", bound_user_id, token_id, prev_last_used
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -94,8 +98,8 @@ def push_usage(payload: RemoteUsagePushPayload, request: Request) -> dict[str, o
     now_iso = now.isoformat(timespec="seconds")
 
     with runtime.db.write_connection() as conn:
-        token_label, bound_user_id = _authenticate_ingest_token(
-            conn, bearer=bearer, now_iso=now_iso
+        token_label, bound_user_id, _, _ = _authenticate_ingest_token(
+            conn, bearer=bearer, now_iso=now_iso, update_last_used=True
         )
         try:
             result = ingest_usage_payload(
@@ -168,12 +172,12 @@ def check_quota_policy(
     now = datetime.now(tz)
     now_iso = now.isoformat(timespec="seconds")
 
-    with runtime.db.write_connection() as conn:
-        _, bound_user_id = _authenticate_ingest_token(
-            conn, bearer=bearer, now_iso=now_iso
+    with runtime.db.read_connection() as conn:
+        _, bound_user_id, token_id, prev_last_used = _authenticate_ingest_token(
+            conn, bearer=bearer, now_iso=now_iso, update_last_used=False
         )
         dev_row = conn.execute(
-            "SELECT device_id, user_id FROM devices WHERE device_id = ?",
+            "SELECT device_id, user_id, last_policy_json FROM devices WHERE device_id = ?",
             (target_device_id,),
         ).fetchone()
         if bound_user_id is not None:
@@ -200,15 +204,51 @@ def check_quota_policy(
             tz=tz,
             now=now,
         )
-        if dev_row is not None:
-            conn.execute(
-                """
-                UPDATE devices
-                SET last_policy_json = ?, last_policy_issued_at = ?
-                WHERE device_id = ?
-                """,
-                (json.dumps(policy, ensure_ascii=False, separators=(",", ":")), now_iso, target_device_id),
-            )
+
+        policy_changed = True
+        raw_prev_policy = dev_row["last_policy_json"]
+        if raw_prev_policy:
+            try:
+                prev_policy = json.loads(raw_prev_policy)
+                if (
+                    isinstance(prev_policy, dict)
+                    and prev_policy.get("policy_id") == policy.get("policy_id")
+                    and prev_policy.get("decision") == policy.get("decision")
+                ):
+                    policy_changed = False
+            except (ValueError, TypeError):
+                policy_changed = True
+
+        token_last_used_stale = False
+        if token_id is not None:
+            if not prev_last_used:
+                token_last_used_stale = True
+            else:
+                try:
+                    prev_dt = datetime.fromisoformat(prev_last_used.replace("Z", "+00:00"))
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=tz)
+                    if (now - prev_dt.astimezone(tz)) > timedelta(minutes=5):
+                        token_last_used_stale = True
+                except ValueError:
+                    token_last_used_stale = True
+
+    if policy_changed or token_last_used_stale:
+        with runtime.db.write_connection() as conn:
+            if policy_changed:
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET last_policy_json = ?, last_policy_issued_at = ?
+                    WHERE device_id = ?
+                    """,
+                    (json.dumps(policy, ensure_ascii=False, separators=(",", ":")), now_iso, target_device_id),
+                )
+            if token_last_used_stale and token_id is not None:
+                conn.execute(
+                    "UPDATE push_tokens SET last_used_at = ? WHERE id = ?",
+                    (now_iso, token_id),
+                )
 
     return {
         "ok": True,

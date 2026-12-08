@@ -1,15 +1,49 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import math
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+_MIN_VALID_DATE = date(2020, 1, 1)
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_MAX_SAFE_INT = 10**15
+NonNegBoundedInt = Annotated[int, Field(ge=0, le=_MAX_SAFE_INT)]
+
+
+def _max_valid_date() -> date:
+    return datetime.now(_SHANGHAI_TZ).date() + timedelta(days=2)
+
+
+def _validate_date_str(value: str) -> str:
+    cleaned = value.strip()
+    if not _DATE_RE.match(cleaned):
+        raise ValueError(f"invalid YYYY-MM-DD date: {value}")
+    parsed = date.fromisoformat(cleaned)
+    max_date = _max_valid_date()
+    if parsed < _MIN_VALID_DATE or parsed > max_date:
+        raise ValueError(f"date out of allowed range [{_MIN_VALID_DATE}, {max_date}]: {cleaned}")
+    return cleaned
+
+
+def _validate_bucket_start_iso(value: str) -> str:
+    cleaned = _validate_iso8601(value)
+    parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_SHANGHAI_TZ)
+    bucket_date = parsed.astimezone(_SHANGHAI_TZ).date()
+    max_date = _max_valid_date()
+    if bucket_date < _MIN_VALID_DATE or bucket_date > max_date:
+        raise ValueError(
+            f"bucket_start date out of allowed range [{_MIN_VALID_DATE}, {max_date}]: {cleaned}"
+        )
+    return cleaned
 
 
 def _validate_iso8601(value: str) -> str:
@@ -221,7 +255,7 @@ class MemberPayload(BaseModel):
 
     display_name: str | None = Field(default=None, max_length=128)
     primary_account: AccountPayload | None = None
-    accounts: list[AccountPayload] = Field(default_factory=list)
+    accounts: list[AccountPayload] = Field(default_factory=list, max_length=32)
     account_source: Literal["live", "cached", "none"] = "none"
     account_observed_at: str | None = None
 
@@ -244,14 +278,14 @@ class MemberPayload(BaseModel):
 class OverallMetricsPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cache_read_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
+    input_tokens: NonNegBoundedInt
+    output_tokens: NonNegBoundedInt
+    cache_read_tokens: NonNegBoundedInt
+    total_tokens: NonNegBoundedInt
     cache_share: float | None = Field(default=None, ge=0.0, le=1.0)
-    responses: int = Field(ge=0)
-    tool_calls: int = Field(ge=0)
-    user_prompts: int = Field(ge=0)
+    responses: NonNegBoundedInt
+    tool_calls: NonNegBoundedInt
+    user_prompts: NonNegBoundedInt
 
 
 class ModelMetricsPayload(BaseModel):
@@ -259,27 +293,27 @@ class ModelMetricsPayload(BaseModel):
 
     model: str | None = Field(default=None, max_length=200)
     display_name: str = Field(min_length=1, max_length=200)
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cache_read_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
+    input_tokens: NonNegBoundedInt
+    output_tokens: NonNegBoundedInt
+    cache_read_tokens: NonNegBoundedInt
+    total_tokens: NonNegBoundedInt
     cache_share: float | None = Field(default=None, ge=0.0, le=1.0)
-    responses: int = Field(ge=0)
-    tool_calls: int = Field(ge=0)
+    responses: NonNegBoundedInt
+    tool_calls: NonNegBoundedInt
 
 
 class SourceMetricsPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     source: Literal["App", "CLI"]
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cache_read_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
+    input_tokens: NonNegBoundedInt
+    output_tokens: NonNegBoundedInt
+    cache_read_tokens: NonNegBoundedInt
+    total_tokens: NonNegBoundedInt
     cache_share: float | None = Field(default=None, ge=0.0, le=1.0)
-    responses: int = Field(ge=0)
-    tool_calls: int = Field(ge=0)
-    user_prompts: int = Field(ge=0)
+    responses: NonNegBoundedInt
+    tool_calls: NonNegBoundedInt
+    user_prompts: NonNegBoundedInt
 
 
 class RangeSummaryPayload(BaseModel):
@@ -306,18 +340,18 @@ class HourlyBucketPayload(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     display_name: str = Field(min_length=1, max_length=200)
     source: Literal["App", "CLI"]
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cache_read_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
+    input_tokens: NonNegBoundedInt
+    output_tokens: NonNegBoundedInt
+    cache_read_tokens: NonNegBoundedInt
+    total_tokens: NonNegBoundedInt
     cache_share: float | None = Field(default=None, ge=0.0, le=1.0)
-    responses: int = Field(ge=0)
-    tool_calls: int = Field(ge=0)
+    responses: NonNegBoundedInt
+    tool_calls: NonNegBoundedInt
 
     @field_validator("bucket_start")
     @classmethod
     def validate_bucket_start(cls, value: str) -> str:
-        return _validate_iso8601(value)
+        return _validate_bucket_start_iso(value)
 
 
 class DailyBucketPayload(BaseModel):
@@ -327,22 +361,18 @@ class DailyBucketPayload(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     display_name: str = Field(min_length=1, max_length=200)
     source: Literal["App", "CLI"]
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    cache_read_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
+    input_tokens: NonNegBoundedInt
+    output_tokens: NonNegBoundedInt
+    cache_read_tokens: NonNegBoundedInt
+    total_tokens: NonNegBoundedInt
     cache_share: float | None = Field(default=None, ge=0.0, le=1.0)
-    responses: int = Field(ge=0)
-    tool_calls: int = Field(ge=0)
+    responses: NonNegBoundedInt
+    tool_calls: NonNegBoundedInt
 
     @field_validator("date")
     @classmethod
     def validate_date(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not _DATE_RE.match(cleaned):
-            raise ValueError(f"invalid YYYY-MM-DD date: {value}")
-        datetime.strptime(cleaned, "%Y-%m-%d")
-        return cleaned
+        return _validate_date_str(value)
 
 
 class HourlyPromptBucketPayload(BaseModel):
@@ -350,12 +380,12 @@ class HourlyPromptBucketPayload(BaseModel):
 
     bucket_start: str
     source: Literal["App", "CLI"]
-    user_prompts: int = Field(ge=0)
+    user_prompts: NonNegBoundedInt
 
     @field_validator("bucket_start")
     @classmethod
     def validate_bucket_start(cls, value: str) -> str:
-        return _validate_iso8601(value)
+        return _validate_bucket_start_iso(value)
 
 
 class DailyPromptBucketPayload(BaseModel):
@@ -363,16 +393,12 @@ class DailyPromptBucketPayload(BaseModel):
 
     date: str
     source: Literal["App", "CLI"]
-    user_prompts: int = Field(ge=0)
+    user_prompts: NonNegBoundedInt
 
     @field_validator("date")
     @classmethod
     def validate_date(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not _DATE_RE.match(cleaned):
-            raise ValueError(f"invalid YYYY-MM-DD date: {value}")
-        datetime.strptime(cleaned, "%Y-%m-%d")
-        return cleaned
+        return _validate_date_str(value)
 
 
 class UsageBucketsPayload(BaseModel):
@@ -380,18 +406,18 @@ class UsageBucketsPayload(BaseModel):
 
     hourly_window_hours: int = Field(default=48, ge=1, le=720)
     daily_window_days: int = Field(default=90, ge=1, le=3650)
-    hourly: list[HourlyBucketPayload] = Field(default_factory=list)
-    daily: list[DailyBucketPayload] = Field(default_factory=list)
-    hourly_prompts: list[HourlyPromptBucketPayload] = Field(default_factory=list)
-    daily_prompts: list[DailyPromptBucketPayload] = Field(default_factory=list)
+    hourly: list[HourlyBucketPayload] = Field(default_factory=list, max_length=2000)
+    daily: list[DailyBucketPayload] = Field(default_factory=list, max_length=5000)
+    hourly_prompts: list[HourlyPromptBucketPayload] = Field(default_factory=list, max_length=2000)
+    daily_prompts: list[DailyPromptBucketPayload] = Field(default_factory=list, max_length=5000)
 
 
 class UsageDataPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     generated_at: str
-    file_count: int = Field(ge=0)
-    read_failures: int = Field(ge=0)
+    file_count: NonNegBoundedInt
+    read_failures: NonNegBoundedInt
     summary: SummaryCollectionPayload
     buckets: UsageBucketsPayload
 
@@ -456,11 +482,11 @@ class UpdateSettingsRequest(BaseModel):
     clear_monthly_plan_cost: bool = False
     cost_currency: Literal["USD", "CNY"] | None = None
     cost_split_mode: Literal["total_tokens", "weighted_usage"] | None = None
-    daily_member_token_limit: int | None = Field(default=None, ge=0)
+    daily_member_token_limit: NonNegBoundedInt | None = None
     clear_daily_member_token_limit: bool = False
-    monthly_member_token_limit: int | None = Field(default=None, ge=0)
+    monthly_member_token_limit: NonNegBoundedInt | None = None
     clear_monthly_member_token_limit: bool = False
-    group_monthly_token_limit: int | None = Field(default=None, ge=0)
+    group_monthly_token_limit: NonNegBoundedInt | None = None
     clear_group_monthly_token_limit: bool = False
     online_threshold_minutes: int | None = Field(default=None, ge=1, le=1440)
     expose_group_token_to_viewers: bool | None = None
@@ -476,8 +502,8 @@ class UpdateSettingsRequest(BaseModel):
 class CreateUserRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     color: str | None = Field(default=None, max_length=24)
-    daily_token_limit: int | None = Field(default=None, ge=0)
-    monthly_token_limit: int | None = Field(default=None, ge=0)
+    daily_token_limit: NonNegBoundedInt | None = None
+    monthly_token_limit: NonNegBoundedInt | None = None
     note: str | None = Field(default=None, max_length=240)
 
     @field_validator("name")
@@ -494,9 +520,9 @@ class UpdateUserRequest(BaseModel):
     # Compatibility alias for legacy custom_name clients
     custom_name: str | None = Field(default=None, max_length=80)
     color: str | None = Field(default=None, max_length=24)
-    daily_token_limit: int | None = Field(default=None, ge=0)
+    daily_token_limit: NonNegBoundedInt | None = None
     clear_daily_token_limit: bool = False
-    monthly_token_limit: int | None = Field(default=None, ge=0)
+    monthly_token_limit: NonNegBoundedInt | None = None
     clear_monthly_token_limit: bool = False
     is_hidden: bool | None = None
     note: str | None = Field(default=None, max_length=240)
@@ -529,9 +555,9 @@ class CreatePoolRequest(BaseModel):
     monthly_cost: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
     cost_currency: Literal["USD", "CNY"] = "USD"
     cost_split_mode: Literal["total_tokens", "weighted_usage"] = "total_tokens"
-    window_5h_token_limit: int | None = Field(default=None, ge=0)
-    weekly_token_limit: int | None = Field(default=None, ge=0)
-    monthly_token_limit: int | None = Field(default=None, ge=0)
+    window_5h_token_limit: NonNegBoundedInt | None = None
+    weekly_token_limit: NonNegBoundedInt | None = None
+    monthly_token_limit: NonNegBoundedInt | None = None
     note: str | None = Field(default=None, max_length=240)
 
     @field_validator("name")
@@ -553,11 +579,11 @@ class UpdatePoolRequest(BaseModel):
     clear_monthly_cost: bool = False
     cost_currency: Literal["USD", "CNY"] | None = None
     cost_split_mode: Literal["total_tokens", "weighted_usage"] | None = None
-    window_5h_token_limit: int | None = Field(default=None, ge=0)
+    window_5h_token_limit: NonNegBoundedInt | None = None
     clear_window_5h_token_limit: bool = False
-    weekly_token_limit: int | None = Field(default=None, ge=0)
+    weekly_token_limit: NonNegBoundedInt | None = None
     clear_weekly_token_limit: bool = False
-    monthly_token_limit: int | None = Field(default=None, ge=0)
+    monthly_token_limit: NonNegBoundedInt | None = None
     clear_monthly_token_limit: bool = False
     is_hidden: bool | None = None
     note: str | None = Field(default=None, max_length=240)
@@ -628,7 +654,7 @@ class CreateQuotaRuleRequest(BaseModel):
     pool_id: int | None = Field(default=None, ge=1)
     window_kind: QuotaRuleWindowLiteral
     metric: QuotaRuleMetricLiteral = "total_tokens"
-    limit_value: int = Field(ge=1)
+    limit_value: int = Field(ge=1, le=_MAX_SAFE_INT)
     warn_ratio: float = Field(default=0.8, gt=0.0, le=1.0)
     action: QuotaRuleActionLiteral = "warn"
     enabled: bool = True
@@ -682,7 +708,7 @@ class UpdateQuotaRuleRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     window_kind: QuotaRuleWindowLiteral | None = None
     metric: QuotaRuleMetricLiteral | None = None
-    limit_value: int | None = Field(default=None, ge=1)
+    limit_value: int | None = Field(default=None, ge=1, le=_MAX_SAFE_INT)
     warn_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     action: QuotaRuleActionLiteral | None = None
     enabled: bool | None = None

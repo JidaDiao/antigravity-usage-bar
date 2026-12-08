@@ -18,6 +18,22 @@ from app.tiers import check_tier_mismatch, infer_account_plan_type
 VALID_RANGES = ("5h", "24h", "today", "week", "7d", "30d", "month", "all", "custom")
 VALID_SOURCES = ("all", "App", "CLI")
 MAX_CUSTOM_RANGE_DAYS = 366
+MAX_SERIES_BUCKETS = 400
+
+_DEVICE_DISPLAY_COLS = (
+    "device_id, user_id, observed_account_id, manual_account_id, custom_label, "
+    "label, hostname, platform, os_version, arch, client_kind, client_version, "
+    "member_display_name, account_email, account_name, account_source, "
+    "account_observed_at, last_sent_at, last_received_at, last_trigger, "
+    "file_count, read_failures"
+)
+
+_ACCOUNT_BASE_COLS = (
+    "id, email, account_name, label, role, pool_id, default_user_id, "
+    "detected_tier_id, detected_tier_name, quota_observed_at, quota_observed_device_id, "
+    "first_seen_at, last_seen_at"
+)
+_ACCOUNT_QUOTA_COLS = f"{_ACCOUNT_BASE_COLS}, last_quota_json"
 
 
 def _cache_share(input_tokens: int, cache_read_tokens: int) -> float | None:
@@ -1188,9 +1204,15 @@ def _build_series(
     if chart_unit == "week":
         cursor = _week_start(start_date)
         current_wk = _week_start(today_date)
+        end_wk = _week_start(end_date)
+        total_weeks = ((end_wk - cursor).days // 7) + 1
+        if total_weeks > MAX_SERIES_BUCKETS:
+            cursor = end_wk - timedelta(weeks=MAX_SERIES_BUCKETS - 1)
+        max_safe_wk_end_cursor = date.max - timedelta(days=6)
+        max_safe_next_week = date.max - timedelta(days=7)
         while cursor <= end_date:
             key = cursor.isoformat()
-            wk_end = cursor + timedelta(days=6)
+            wk_end = cursor + timedelta(days=6) if cursor <= max_safe_wk_end_cursor else date.max
             agg = bucket_totals.get(key, _AggTotals())
             u_map = {k: v for k, v in sorted(bucket_users.get(key, {}).items()) if v > 0}
             p_map = {k: v for k, v in sorted(bucket_pools.get(key, {}).items()) if v > 0}
@@ -1209,9 +1231,14 @@ def _build_series(
                     "by_account": a_map,
                 }
             )
+            if cursor > max_safe_next_week:
+                break
             cursor += timedelta(days=7)
     else:
         cursor = start_date
+        total_days = (end_date - cursor).days + 1
+        if total_days > MAX_SERIES_BUCKETS:
+            cursor = end_date - timedelta(days=MAX_SERIES_BUCKETS - 1)
         while cursor <= end_date:
             key = cursor.isoformat()
             agg = bucket_totals.get(key, _AggTotals())
@@ -1232,6 +1259,8 @@ def _build_series(
                     "by_account": a_map,
                 }
             )
+            if cursor == date.max:
+                break
             cursor += timedelta(days=1)
 
     return {"unit": chart_unit, "buckets": buckets}
@@ -1440,7 +1469,7 @@ def build_overview(
     visible_pool_rows = [p for p in pool_rows if not bool(p["is_hidden"])]
     pool_by_id = {int(p["id"]): p for p in pool_rows}
 
-    account_rows = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+    account_rows = conn.execute(f"SELECT {_ACCOUNT_QUOTA_COLS} FROM accounts ORDER BY id ASC").fetchall()
     account_by_id = {int(a["id"]): a for a in account_rows}
     accounts_by_pool: dict[int | None, list[sqlite3.Row]] = defaultdict(list)
     account_to_pool_key: dict[int, str] = {0: "unassigned"}
@@ -1453,7 +1482,9 @@ def build_overview(
         else:
             account_to_pool_key[aid] = "unassigned"
 
-    all_device_rows = conn.execute("SELECT * FROM devices ORDER BY last_received_at DESC").fetchall()
+    all_device_rows = conn.execute(
+        f"SELECT {_DEVICE_DISPLAY_COLS} FROM devices ORDER BY last_received_at DESC"
+    ).fetchall()
     # Include devices belonging to visible users AND unassigned devices (user_id IS NULL).
     visible_devices = [
         d for d in all_device_rows
@@ -2322,14 +2353,17 @@ def build_user_detail(
     all_pool_rows = conn.execute("SELECT * FROM subscription_pools").fetchall()
     pool_by_id = {int(p["id"]): p for p in all_pool_rows}
     visible_pool_ids = {int(p["id"]) for p in all_pool_rows if not bool(p["is_hidden"]) or is_admin}
-    account_by_id = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
+    account_by_id = {
+        int(a["id"]): a
+        for a in conn.execute(f"SELECT {_ACCOUNT_BASE_COLS} FROM accounts").fetchall()
+    }
     account_to_pool_key = {0: "unassigned"}
     for aid, acc in account_by_id.items():
         pid = int(acc["pool_id"]) if acc["pool_id"] is not None else None
         account_to_pool_key[aid] = str(pid) if (pid is not None and pid in visible_pool_ids) else "unassigned"
 
     u_devices = conn.execute(
-        "SELECT * FROM devices WHERE user_id = ? ORDER BY last_received_at DESC",
+        f"SELECT {_DEVICE_DISPLAY_COLS}, last_summary_json FROM devices WHERE user_id = ? ORDER BY last_received_at DESC",
         (user_id,),
     ).fetchall()
     allowed_devices = [str(d["device_id"]) for d in u_devices]
@@ -2401,23 +2435,20 @@ def build_user_detail(
     if allowed_devices:
         dev_ph = ",".join("?" for _ in allowed_devices)
         for r in conn.execute(
-            f"SELECT device_id, SUM(total_tokens) AS tot FROM usage_daily WHERE device_id IN ({dev_ph}) GROUP BY device_id",
-            allowed_devices,
-        ).fetchall():
-            device_all_stored[str(r["device_id"])] = int(r["tot"] or 0)
-
-        qrow = conn.execute(
             f"""
-            SELECT SUM(CASE WHEN date = ? THEN total_tokens ELSE 0 END) AS today_tot,
-                   SUM(total_tokens) AS month_tot
+            SELECT device_id,
+                   SUM(total_tokens) AS all_tot,
+                   SUM(CASE WHEN date = ? THEN total_tokens ELSE 0 END) AS today_tot,
+                   SUM(CASE WHEN date >= ? AND date <= ? THEN total_tokens ELSE 0 END) AS month_tot
             FROM usage_daily
-            WHERE date >= ? AND date <= ? AND device_id IN ({dev_ph})
+            WHERE device_id IN ({dev_ph})
+            GROUP BY device_id
             """,
             [today_str, month_start_str, today_str, *allowed_devices],
-        ).fetchone()
-        if qrow:
-            today_tokens = int(qrow["today_tot"] or 0)
-            month_tokens = int(qrow["month_tot"] or 0)
+        ).fetchall():
+            device_all_stored[str(r["device_id"])] = int(r["all_tot"] or 0)
+            today_tokens += int(r["today_tot"] or 0)
+            month_tokens += int(r["month_tot"] or 0)
 
     daily_limit = (
         int(urow["daily_token_limit"])
@@ -2741,15 +2772,24 @@ def build_pool_detail(
     visible_user_ids = {uid for uid, u in user_by_id.items() if not bool(u["is_hidden"])}
     pool_by_id = {int(p["id"]): p for p in conn.execute("SELECT * FROM subscription_pools").fetchall()}
 
-    pool_accounts = conn.execute(
-        "SELECT * FROM accounts WHERE pool_id = ? ORDER BY id ASC",
+    all_accounts_rows = conn.execute(
+        f"""
+        SELECT {_ACCOUNT_BASE_COLS},
+               CASE WHEN pool_id = ? THEN last_quota_json ELSE NULL END AS last_quota_json
+        FROM accounts
+        ORDER BY id ASC
+        """,
         (pool_id,),
     ).fetchall()
+    all_accounts_map = {int(a["id"]): a for a in all_accounts_rows}
+    pool_accounts = [a for a in all_accounts_rows if a["pool_id"] is not None and int(a["pool_id"]) == pool_id]
     account_by_id = {int(a["id"]): a for a in pool_accounts}
     pool_account_ids = list(account_by_id.keys())
     account_to_pool_key = {aid: str(pool_id) for aid in pool_account_ids}
 
-    all_devices = conn.execute("SELECT * FROM devices ORDER BY last_received_at DESC").fetchall()
+    all_devices = conn.execute(
+        f"SELECT {_DEVICE_DISPLAY_COLS} FROM devices ORDER BY last_received_at DESC"
+    ).fetchall()
     visible_devices = [
         d for d in all_devices
         if d["user_id"] is None or int(d["user_id"]) in visible_user_ids
@@ -2916,7 +2956,6 @@ def build_pool_detail(
         )
     user_breakdown.sort(key=lambda x: (-x["usage"]["total_tokens"], x["user_name"]))
 
-    all_accounts_map = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
     devices_list = [
         _format_device_item(
             device_by_id[did],
@@ -3121,8 +3160,14 @@ def user_participates_in_pool(conn: sqlite3.Connection, *, user_id: int, pool_id
     prow = conn.execute("SELECT id, is_hidden FROM subscription_pools WHERE id = ?", (pool_id,)).fetchone()
     if prow is None or bool(prow["is_hidden"]):
         return False
-    account_by_id = {int(a["id"]): a for a in conn.execute("SELECT * FROM accounts").fetchall()}
-    user_devices = conn.execute("SELECT * FROM devices WHERE user_id = ?", (user_id,)).fetchall()
+    account_by_id = {
+        int(a["id"]): a
+        for a in conn.execute("SELECT id, pool_id, default_user_id FROM accounts").fetchall()
+    }
+    user_devices = conn.execute(
+        "SELECT device_id, observed_account_id, manual_account_id FROM devices WHERE user_id = ?",
+        (user_id,),
+    ).fetchall()
     linked = _collect_user_linked_pool_ids(
         conn,
         user_id=user_id,
@@ -3179,7 +3224,7 @@ def build_viewer_personal_dashboard(
     pool_by_id = {int(p["id"]): p for p in all_pools}
     visible_pool_ids = {int(p["id"]) for p in all_pools if not bool(p["is_hidden"])}
 
-    all_accounts = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+    all_accounts = conn.execute(f"SELECT {_ACCOUNT_QUOTA_COLS} FROM accounts ORDER BY id ASC").fetchall()
     account_by_id = {int(a["id"]): a for a in all_accounts}
     accounts_by_pool: dict[int, list[sqlite3.Row]] = defaultdict(list)
     account_to_pool_key: dict[int, str] = {0: "unassigned"}
@@ -3193,7 +3238,7 @@ def build_viewer_personal_dashboard(
             account_to_pool_key[aid] = "unassigned"
 
     u_devices = conn.execute(
-        "SELECT * FROM devices WHERE user_id = ? ORDER BY last_received_at DESC",
+        f"SELECT {_DEVICE_DISPLAY_COLS} FROM devices WHERE user_id = ? ORDER BY last_received_at DESC",
         (user_id,),
     ).fetchall()
     my_device_ids = [str(d["device_id"]) for d in u_devices]

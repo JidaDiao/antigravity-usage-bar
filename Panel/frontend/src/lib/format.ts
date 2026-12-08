@@ -17,6 +17,22 @@ const EXACT_INT = new Intl.NumberFormat('en-US', {
   useGrouping: true,
 });
 
+const TIER_FORMATTERS = new Map<string, Intl.NumberFormat>();
+
+function getTierFormatter(useGrouping: boolean, fractionDigits: number): Intl.NumberFormat {
+  const key = `${useGrouping ? '1' : '0'}:${fractionDigits}`;
+  let formatter = TIER_FORMATTERS.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('en-US', {
+      useGrouping,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: fractionDigits,
+    });
+    TIER_FORMATTERS.set(key, formatter);
+  }
+  return formatter;
+}
+
 function roundHalfUp(value: number, scale: number): number {
   const factor = 10 ** scale;
   return Math.floor(value * factor + 0.5 + 1e-12) / factor;
@@ -39,11 +55,7 @@ function formatTiered(magnitude: number, sign: string, fixedScale: number | null
       continue;
     }
 
-    const formatted = new Intl.NumberFormat('en-US', {
-      useGrouping: rounded >= 1_000,
-      minimumFractionDigits: 0,
-      maximumFractionDigits: fractionDigits,
-    }).format(rounded);
+    const formatted = getTierFormatter(rounded >= 1_000, fractionDigits).format(rounded);
     return `${sign}${formatted}${tier.suffix}`;
   }
 }

@@ -86,15 +86,22 @@ TARBALL="$STAGE_DIR/antigravity-panel.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$STAGE_DIR" backend frontend deploy
 
 echo "==> Uploading and installing antigravity-panel on $SSH_TARGET:$REMOTE_DIR..."
-REMOTE_SCRIPT="$(cat <<'REMOTE'
+{
+  cat <<'REMOTE_HEAD'
 set -euo pipefail
 REMOTE_DIR="$1"
 DOMAIN="$2"
-INSTALL_SCRIPT="/tmp/agy-panel-install.sh"
-TAR_TMP="/tmp/antigravity-panel.tar.gz"
-trap 'rm -f "$TAR_TMP" "$INSTALL_SCRIPT"' EXIT
+WORK_DIR="$(mktemp -d)"
+chmod 0700 "$WORK_DIR"
+TAR_TMP="$WORK_DIR/antigravity-panel.tar.gz"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-cat > "$TAR_TMP"
+base64 -d <<'TARBALL_EOF' > "$TAR_TMP"
+REMOTE_HEAD
+  base64 < "$TARBALL"
+  printf '\n'
+  cat <<'REMOTE_TAIL'
+TARBALL_EOF
 
 id -u agypanel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin agypanel
 mkdir -p "$REMOTE_DIR/data" /var/www/certbot
@@ -118,7 +125,7 @@ fi
 
 rm -rf "$REMOTE_DIR/backend/app" "$REMOTE_DIR/frontend/dist"
 tar --warning=no-unknown-keyword -xzf "$TAR_TMP" -C "$REMOTE_DIR"
-rm -f "$TAR_TMP"
+rm -rf "$WORK_DIR"
 
 if [ ! -d "$REMOTE_DIR/venv" ]; then
   python3 -m venv "$REMOTE_DIR/venv"
@@ -151,7 +158,15 @@ chown -R agypanel:agypanel "$REMOTE_DIR"
 chmod 0700 "$REMOTE_DIR/data"
 chmod 0600 "$REMOTE_DIR/.env"
 
-cp "$REMOTE_DIR/deploy/antigravity-panel.service" /etc/systemd/system/antigravity-panel.service
+python3 - "$REMOTE_DIR/deploy/antigravity-panel.service" /etc/systemd/system/antigravity-panel.service "$REMOTE_DIR" <<'PY'
+import pathlib, sys
+src, dst, remote_dir = sys.argv[1:4]
+content = pathlib.Path(src).read_text(encoding="utf-8")
+rendered = content.replace("/opt/antigravity-panel", remote_dir.rstrip("/"))
+pathlib.Path(dst).write_text(rendered, encoding="utf-8")
+PY
+chmod 0644 /etc/systemd/system/antigravity-panel.service
+
 systemctl daemon-reload
 systemctl enable --now antigravity-panel.service
 systemctl restart antigravity-panel.service
@@ -170,9 +185,7 @@ if [ "$HEALTH_OK" != "1" ]; then
   journalctl -u antigravity-panel -n 20 --no-pager >&2 || true
   exit 1
 fi
-REMOTE
-)"
-REMOTE_B64="$(printf '%s\n' "$REMOTE_SCRIPT" | base64 | tr -d '\n')"
-run_ssh "$SSH_TARGET" "sh -c 'printf %s \"$REMOTE_B64\" | base64 -d > /tmp/agy-panel-install.sh && exec bash /tmp/agy-panel-install.sh \"\$1\" \"\$2\"' _ $(printf '%q' "$REMOTE_DIR") $(printf '%q' "$DOMAIN")" < "$TARBALL"
+REMOTE_TAIL
+} | run_ssh "$SSH_TARGET" "bash -s -- $(printf '%q' "$REMOTE_DIR") $(printf '%q' "$DOMAIN")"
 
 echo "==> Done! Verify https://$DOMAIN/api/v1/health"

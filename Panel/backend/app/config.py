@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -9,6 +10,9 @@ from zoneinfo import ZoneInfo
 
 APP_VERSION = "1.4.1"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
+DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1,testclient"
+
+logger = logging.getLogger(__name__)
 
 
 def _load_dotenv(env_file: Path) -> None:
@@ -44,6 +48,7 @@ class Settings:
     session_ttl_seconds: int = 30 * 86400
     max_body_bytes: int = 2 * 1024 * 1024
     trust_proxy_headers: bool = True
+    trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1", "testclient"})
 
     @property
     def timezone(self) -> ZoneInfo:
@@ -72,9 +77,36 @@ class Settings:
         if not session_secret:
             session_secret = secrets.token_hex(32)
 
-        viewer_pw = os.environ.get("PANEL_VIEWER_PASSWORD", "").strip() or "antigravity-viewer"
-        admin_pw = os.environ.get("PANEL_ADMIN_PASSWORD", "").strip() or "antigravity-admin"
+        allow_defaults = os.environ.get("PANEL_ALLOW_DEFAULT_PASSWORDS", "").strip().lower() in ("1", "true", "yes")
+        generated_pw_names: list[str] = []
+
+        viewer_pw = os.environ.get("PANEL_VIEWER_PASSWORD", "").strip()
+        if not viewer_pw:
+            if allow_defaults:
+                viewer_pw = "antigravity-viewer"
+            else:
+                viewer_pw = secrets.token_urlsafe(12)
+                generated_pw_names.append("PANEL_VIEWER_PASSWORD")
+
+        admin_pw = os.environ.get("PANEL_ADMIN_PASSWORD", "").strip()
+        if not admin_pw:
+            if allow_defaults:
+                admin_pw = "antigravity-admin"
+            else:
+                admin_pw = secrets.token_urlsafe(16)
+                generated_pw_names.append("PANEL_ADMIN_PASSWORD")
+
+        if generated_pw_names:
+            logger.warning(
+                "Initial password env var(s) %s not set; generated random high-entropy password(s). "
+                "Configure explicit passwords in .env or set PANEL_ALLOW_DEFAULT_PASSWORDS=1 for legacy defaults.",
+                ", ".join(generated_pw_names),
+            )
+
         ingest_token = os.environ.get("PANEL_INGEST_TOKEN", "").strip() or secrets.token_urlsafe(24)
+
+        proxies_raw = os.environ.get("PANEL_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES)
+        trusted_proxies = frozenset(p.strip() for p in proxies_raw.split(",") if p.strip())
 
         ttl_raw = os.environ.get("PANEL_SESSION_TTL_SECONDS", "").strip()
         try:
@@ -92,4 +124,5 @@ class Settings:
             initial_admin_password=admin_pw,
             initial_ingest_token=ingest_token,
             session_ttl_seconds=session_ttl,
+            trusted_proxies=trusted_proxies,
         )

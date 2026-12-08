@@ -428,10 +428,19 @@ def list_quota_rules_with_usage(
 ) -> list[dict[str, Any]]:
     current = (now or datetime.now(tz)).astimezone(tz)
     rules = conn.execute("SELECT * FROM quota_rules ORDER BY id DESC").fetchall()
-    devices_map = {str(r["device_id"]): r for r in conn.execute("SELECT * FROM devices").fetchall()}
-    users_map = {int(r["id"]): r for r in conn.execute("SELECT * FROM users").fetchall()}
-    accounts_map = {int(r["id"]): r for r in conn.execute("SELECT * FROM accounts").fetchall()}
-    pools_map = {int(r["id"]): r for r in conn.execute("SELECT * FROM subscription_pools").fetchall()}
+    devices_map = {
+        str(r["device_id"]): r
+        for r in conn.execute("SELECT device_id, custom_label, label, hostname FROM devices").fetchall()
+    }
+    users_map = {int(r["id"]): r for r in conn.execute("SELECT id, name FROM users").fetchall()}
+    accounts_map = {
+        int(r["id"]): r
+        for r in conn.execute("SELECT id, label, account_name, email FROM accounts").fetchall()
+    }
+    pools_map = {
+        int(r["id"]): r
+        for r in conn.execute("SELECT id, name FROM subscription_pools").fetchall()
+    }
 
     items: list[dict[str, Any]] = []
     for r in rules:

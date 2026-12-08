@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, ApiError } from './lib/api';
+import { api, ApiError, setUnauthorizedHandler } from './lib/api';
 import { useTheme } from './lib/theme';
 import type {
   AdminTab,
@@ -79,11 +79,40 @@ export default function App() {
 
   const overviewReqIdRef = useRef(0);
   const myReqIdRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const myAbortRef = useRef<AbortController | null>(null);
 
   const openAdminTab = (tab: AdminTab) => {
     setAdminInitialTab(tab);
     setAdminOpen(true);
   };
+
+  const handleSessionExpired = useCallback(() => {
+    overviewAbortRef.current?.abort();
+    myAbortRef.current?.abort();
+    overviewAbortRef.current = null;
+    myAbortRef.current = null;
+    inFlightRef.current = false;
+    overviewReqIdRef.current += 1;
+    myReqIdRef.current += 1;
+    setLoading(false);
+    setSelectedUserId(null);
+    setSelectedPoolId(null);
+    setSetupOpen(false);
+    setAdminOpen(false);
+    setOverview(null);
+    setMyDashboard(null);
+    setLoadError(null);
+    setAuth((prev) =>
+      prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
+    );
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(handleSessionExpired);
+    return () => setUnauthorizedHandler(null);
+  }, [handleSessionExpired]);
 
   const checkAuth = useCallback(async () => {
     try {
@@ -107,49 +136,69 @@ export default function App() {
   const fetchOverview = useCallback(
     async (silent = false) => {
       if (!isAdminAuthenticated) return;
+      if (silent && inFlightRef.current) return;
+      if (!silent) {
+        overviewAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      overviewAbortRef.current = controller;
+      inFlightRef.current = true;
       const reqId = ++overviewReqIdRef.current;
       if (!silent) setLoading(true);
       try {
-        const res = await api.getOverview({ range, source, from: customFrom, to: customTo });
-        if (reqId !== overviewReqIdRef.current) return;
+        const res = await api.getOverview(
+          { range, source, from: customFrom, to: customTo },
+          { signal: controller.signal }
+        );
+        if (reqId !== overviewReqIdRef.current || controller.signal.aborted) return;
         setOverview(res);
         setLoadError(null);
         document.title = res.group.name;
       } catch (err) {
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
         if (reqId !== overviewReqIdRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
-          setAuth((prev) =>
-            prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
-          );
-          setOverview(null);
+          handleSessionExpired();
           return;
         }
         setLoadError(err instanceof ApiError ? err.message : '拉取看板数据失败');
       } finally {
+        if (overviewAbortRef.current === controller) {
+          overviewAbortRef.current = null;
+          inFlightRef.current = false;
+        }
         if (!silent && reqId === overviewReqIdRef.current) setLoading(false);
       }
     },
-    [isAdminAuthenticated, range, source, customFrom, customTo]
+    [isAdminAuthenticated, range, source, customFrom, customTo, handleSessionExpired]
   );
 
   const fetchMyDashboard = useCallback(
     async (silent = false) => {
       if (!isViewerWithUser || viewerUserId === null) return;
+      if (silent && inFlightRef.current) return;
+      if (!silent) {
+        myAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      myAbortRef.current = controller;
+      inFlightRef.current = true;
       const reqId = ++myReqIdRef.current;
       if (!silent) setLoading(true);
       try {
-        const res = await api.getMyDashboard({ range, source, from: customFrom, to: customTo });
-        if (reqId !== myReqIdRef.current) return;
+        const res = await api.getMyDashboard(
+          { range, source, from: customFrom, to: customTo },
+          { signal: controller.signal }
+        );
+        if (reqId !== myReqIdRef.current || controller.signal.aborted) return;
         setMyDashboard(res);
         setLoadError(null);
         document.title = `${res.user.name} · ${res.group_name}`;
       } catch (err) {
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
         if (reqId !== myReqIdRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
-          setAuth((prev) =>
-            prev ? { ...prev, authenticated: false, role: null, viewer_user: null } : prev
-          );
-          setMyDashboard(null);
+          handleSessionExpired();
           return;
         }
         if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
@@ -160,10 +209,14 @@ export default function App() {
         }
         setLoadError(err instanceof ApiError ? err.message : '拉取个人订阅数据失败');
       } finally {
+        if (myAbortRef.current === controller) {
+          myAbortRef.current = null;
+          inFlightRef.current = false;
+        }
         if (!silent && reqId === myReqIdRef.current) setLoading(false);
       }
     },
-    [isViewerWithUser, viewerUserId, range, source, customFrom, customTo]
+    [isViewerWithUser, viewerUserId, range, source, customFrom, customTo, handleSessionExpired]
   );
 
   const fetchActiveData = useCallback(
@@ -182,9 +235,16 @@ export default function App() {
   useEffect(() => {
     if (isAdminAuthenticated) {
       fetchOverview(false);
+      return () => {
+        overviewAbortRef.current?.abort();
+      };
     } else if (isViewerWithUser) {
       fetchMyDashboard(false);
+      return () => {
+        myAbortRef.current?.abort();
+      };
     }
+    return undefined;
   }, [isAdminAuthenticated, isViewerWithUser, fetchOverview, fetchMyDashboard]);
 
   useEffect(() => {
@@ -194,7 +254,11 @@ export default function App() {
         fetchActiveData(true);
       }
     }, AUTO_REFRESH_MS);
-    const clockId = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    const clockId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 15_000);
     return () => {
       window.clearInterval(refreshId);
       window.clearInterval(clockId);
@@ -214,7 +278,7 @@ export default function App() {
         setCompact((c) => !c);
       } else if (key === 'r') {
         fetchActiveData(false);
-      } else if (key === 'v') {
+      } else if (key === 'v' && isAdminAuthenticated) {
         setViewMode((m) => (m === 'users' ? 'pools' : 'users'));
       } else if (e.key === '?') {
         setShortcutsOpen(true);

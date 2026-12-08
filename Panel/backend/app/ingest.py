@@ -875,6 +875,35 @@ def ingest_usage_payload(
         and incoming_gen_dt is not None
         and incoming_gen_dt < prev_gen_dt
     )
+    if is_stale:
+        # Clock-rollback guard: if incoming bucket totals strictly exceed stored DB totals
+        # for the covered window, allow ingest instead of silently discarding as stale_ignored.
+        if payload.usage.buckets.daily:
+            min_date = min(b.date for b in payload.usage.buckets.daily)
+            incoming_daily_tot = sum(
+                b.input_tokens + b.output_tokens + b.cache_read_tokens
+                for b in payload.usage.buckets.daily
+            )
+            stored_row = conn.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0) AS tot FROM usage_daily WHERE device_id = ? AND date >= ?",
+                (device.device_id, min_date),
+            ).fetchone()
+            stored_daily_tot = int(stored_row["tot"]) if stored_row is not None else 0
+            if incoming_daily_tot > stored_daily_tot:
+                is_stale = False
+        elif payload.usage.buckets.hourly:
+            min_bucket = min(_normalize_hour_bucket(b.bucket_start, tz)[0] for b in payload.usage.buckets.hourly)
+            incoming_hourly_tot = sum(
+                b.input_tokens + b.output_tokens + b.cache_read_tokens
+                for b in payload.usage.buckets.hourly
+            )
+            stored_row = conn.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0) AS tot FROM usage_hourly WHERE device_id = ? AND bucket_start >= ?",
+                (device.device_id, min_bucket),
+            ).fetchone()
+            stored_hourly_tot = int(stored_row["tot"]) if stored_row is not None else 0
+            if incoming_hourly_tot > stored_hourly_tot:
+                is_stale = False
 
     if is_stale:
         assert existing_device is not None
@@ -1212,6 +1241,8 @@ def ingest_usage_payload(
             if prev_row is not None
             else (0, 0, 0, 0, 0)
         )
+        if prev_row is not None and prev_vals == new_vals:
+            continue
 
         conn.execute(
             """
@@ -1271,6 +1302,8 @@ def ingest_usage_payload(
         ).fetchone()
         prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
         new_prompts = bucket.user_prompts
+        if prev_row is not None and prev_prompts == new_prompts:
+            continue
 
         conn.execute(
             """
@@ -1345,6 +1378,9 @@ def ingest_usage_payload(
                 else:
                     auth_vals = prev_vals
 
+        if prev_row is not None and prev_vals == auth_vals:
+            continue
+
         auth_tot = auth_vals[0] + auth_vals[1] + auth_vals[2]
         conn.execute(
             """
@@ -1404,6 +1440,8 @@ def ingest_usage_payload(
             auth_prompts = bucket.user_prompts
         else:
             auth_prompts = max(prev_prompts, bucket.user_prompts)
+        if prev_row is not None and prev_prompts == auth_prompts:
+            continue
 
         conn.execute(
             """

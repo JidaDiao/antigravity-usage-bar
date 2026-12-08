@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AtSign,
@@ -182,11 +182,22 @@ export function AdminDrawer({
   } | null>(null);
   const [revealGroupTok, setRevealGroupTok] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const flashTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
       setTab(initialTab);
     } else {
+      requestSeqRef.current += 1;
       // Clear sensitive plaintext secrets and transient UI states when the drawer closes.
       setFreshToken(null);
       setRevealGroupTok(false);
@@ -227,21 +238,28 @@ export function AdminDrawer({
     return parsed;
   };
 
-  const flash = (kind: 'ok' | 'err', text: string) => {
+  const flash = useCallback((kind: 'ok' | 'err', text: string) => {
     setNotice({ kind, text });
-    window.setTimeout(() => {
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
       setNotice((curr) => (curr?.text === text ? null : curr));
     }, 3500);
-  };
+  }, []);
 
   const copyText = async (key: string, text: string) => {
     if (await copyToClipboard(text)) {
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1800);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((k) => (k === key ? null : k));
+      }, 1800);
     }
   };
 
   const loadAllAdminData = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
       const [s, u, p, a, d, t, e, qr] = await Promise.all([
@@ -254,6 +272,7 @@ export function AdminDrawer({
         api.getAdminEvents(40),
         api.getAdminQuotaRules(),
       ]);
+      if (seq !== requestSeqRef.current) return;
       setSettings(s);
       setGroupName(s.group_name);
       setMonthlyCost(s.monthly_plan_cost !== null ? String(s.monthly_plan_cost) : '');
@@ -279,11 +298,12 @@ export function AdminDrawer({
       setEvents(e.events);
       setQuotaRules(qr.rules);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       flash('err', err instanceof ApiError ? err.message : '加载管理数据失败');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, []);
+  }, [flash]);
 
   useEffect(() => {
     if (open && role === 'admin') {
@@ -311,11 +331,11 @@ export function AdminDrawer({
 
   const handleElevate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!adminPassword.trim()) return;
+    if (!adminPassword) return;
     setAuthLoading(true);
     setAuthError(null);
     try {
-      await api.login(adminPassword.trim(), true);
+      await api.login(adminPassword, true);
       setAdminPassword('');
       onElevated();
     } catch (err) {
@@ -961,19 +981,19 @@ export function AdminDrawer({
     if (parsedGroupMonthlyLimit === null) payload.clear_group_monthly_token_limit = true;
     else payload.group_monthly_token_limit = parsedGroupMonthlyLimit;
 
-    if (newViewerPw.trim()) {
-      if (newViewerPw.trim().length < 4) {
+    if (newViewerPw) {
+      if (newViewerPw.length < 4) {
         flash('err', '查看密码至少 4 位');
         return;
       }
-      payload.new_viewer_password = newViewerPw.trim();
+      payload.new_viewer_password = newViewerPw;
     }
-    if (newAdminPw.trim()) {
-      if (newAdminPw.trim().length < 6) {
+    if (newAdminPw) {
+      if (newAdminPw.length < 6) {
         flash('err', '管理员密码至少 6 位');
         return;
       }
-      payload.new_admin_password = newAdminPw.trim();
+      payload.new_admin_password = newAdminPw;
     }
 
     try {
@@ -1091,7 +1111,7 @@ export function AdminDrawer({
               )}
               <button
                 type="submit"
-                disabled={authLoading || !adminPassword.trim()}
+                disabled={authLoading || !adminPassword}
                 className="press w-full h-10 rounded-[10px] bg-[var(--fg)] text-[var(--bg)] text-[13px] font-medium disabled:opacity-45 cursor-pointer"
               >
                 {authLoading ? '验证中…' : '解锁管理权限'}
