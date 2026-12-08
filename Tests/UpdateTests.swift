@@ -511,6 +511,140 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(canRetry)
     }
 
+    func testAppUpdaterPersistsReleaseAcrossRestartAndThrottlesPanelOpenChecks() async throws {
+        let suiteName = "UpdateTests.Persistence.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let appURL = root.appending(path: "Antigravity Usage Bar.app", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+
+        let releaseJSON = """
+        {
+          "tag_name": "v1.3.0",
+          "name": "Antigravity Usage Bar v1.3.0",
+          "html_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.3.0",
+          "body": "Persisted update",
+          "assets": [
+            {
+              "name": "Antigravity-Usage-Bar-1.3.0-macOS.zip",
+              "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.3.0/Antigravity-Usage-Bar-1.3.0-macOS.zip",
+              "size": 2048,
+              "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+          ]
+        }
+        """
+
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        MockUpdateURLProtocol.handlerLock.withLock { handler in
+            handler = { request in
+                let count = requestCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if count == 1 {
+                    let response = HTTPURLResponse(
+                        url: request.url!,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json", "ETag": "\"etag-130\""]
+                    )!
+                    return (response, Data(releaseJSON.utf8))
+                }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "\"etag-130\"")
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 304,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["ETag": "\"etag-130\""]
+                )!
+                return (response, Data())
+            }
+        }
+        defer { MockUpdateURLProtocol.handlerLock.withLock { $0 = nil } }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockUpdateURLProtocol.self]
+        let client = UpdateNetworkClient(
+            repository: "JidaDiao/antigravity-usage-bar",
+            currentVersionString: "1.0.0",
+            sessionConfiguration: config,
+            architecture: "arm64"
+        )
+
+        let first = AppUpdater(
+            client: client,
+            defaults: defaults,
+            bundleURL: appURL,
+            currentVersionOverride: "1.0.0",
+            terminateApp: {}
+        )
+        var stateChanges = 0
+        first.onStateChange = { stateChanges += 1 }
+        await first.performCheck(userInitiated: false)
+        XCTAssertGreaterThanOrEqual(stateChanges, 1)
+
+        // Simulate app restart with same defaults: phase must immediately be .available without network call.
+        let restarted = AppUpdater(
+            client: client,
+            defaults: defaults,
+            bundleURL: appURL,
+            currentVersionOverride: "1.0.0",
+            terminateApp: {}
+        )
+        guard case .available(let restoredRelease) = restarted.phase else {
+            return XCTFail("Expected restored .available on restart, got \(restarted.phase)")
+        }
+        XCTAssertEqual(restoredRelease.version, AppVersion("1.3.0"))
+        XCTAssertTrue(restarted.shouldShowBanner)
+        XCTAssertTrue(restarted.hasPendingUpdate)
+
+        // Within 15-minute throttle window, opening the panel should NOT hit the network.
+        restarted.checkIfNeededOnPanelOpen()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(requestCount.withLock { $0 }, 1)
+
+        // Backdate lastUpdateCheck beyond 15 minutes; opening panel sends conditional If-None-Match check.
+        defaults.set(Date().timeIntervalSince1970 - AppUpdater.panelOpenCheckInterval - 5, forKey: UpdateDefaults.lastCheck)
+        let expiredCheckUpdater = AppUpdater(
+            client: client,
+            defaults: defaults,
+            bundleURL: appURL,
+            currentVersionOverride: "1.0.0",
+            terminateApp: {}
+        )
+        expiredCheckUpdater.checkIfNeededOnPanelOpen()
+        for _ in 0..<20 where requestCount.withLock({ $0 }) < 2 {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(requestCount.withLock { $0 }, 2)
+
+        // Dismissed version and cached payload must be cleaned once upgraded to >= 1.3.0.
+        expiredCheckUpdater.dismissBanner()
+        XCTAssertFalse(expiredCheckUpdater.shouldShowBanner)
+        XCTAssertTrue(expiredCheckUpdater.hasPendingUpdate)
+
+        let upgraded = AppUpdater(
+            client: UpdateNetworkClient(
+                repository: "JidaDiao/antigravity-usage-bar",
+                currentVersionString: "1.3.0",
+                sessionConfiguration: config,
+                architecture: "arm64"
+            ),
+            defaults: defaults,
+            bundleURL: appURL,
+            currentVersionOverride: "1.3.0",
+            terminateApp: {}
+        )
+        XCTAssertEqual(upgraded.phase, .idle)
+        XCTAssertNil(upgraded.bannerDismissedVersion)
+        XCTAssertNil(defaults.data(forKey: UpdateDefaults.cachedReleasePayload))
+        XCTAssertNil(defaults.string(forKey: UpdateDefaults.dismissedVersion))
+    }
+
     func testDownloadVerifiesSHA256AndRejectsUntrustedRedirectAndOversize() async throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

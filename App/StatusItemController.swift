@@ -23,6 +23,8 @@ final class StatusItemController: NSObject {
     private var observers: [NSObjectProtocol] = []
     private var needleTimer: Timer?
     private var hideTask: Task<Void, Never>?
+    private var wakeCheckTask: Task<Void, Never>?
+    private var updateBadgeDot: StatusBarBadgeDotView?
     private var lastHiddenAt = Date.distantPast
     private var seenIncreaseTick = 0
 
@@ -48,6 +50,8 @@ final class StatusItemController: NSObject {
         super.init()
 
         configureButton()
+        updater.onStateChange = { [weak self] in self?.updateMenuBarBadge() }
+        updateMenuBarBadge()
         store.onSnapshotChange = { [weak self] in self?.handleSnapshotChange() }
         #if DEBUG
         // Local preview hooks:
@@ -88,6 +92,13 @@ final class StatusItemController: NSObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
         })
+        observers.append(workspace.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleWakeUpdateCheck() }
+        })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -111,7 +122,42 @@ final class StatusItemController: NSObject {
         button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         button.toolTip = "Antigravity 用量"
         button.setAccessibilityLabel("Antigravity Usage Bar")
+
+        let dot = StatusBarBadgeDotView()
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.isHidden = true
+        button.addSubview(dot)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+            dot.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 18),
+            dot.topAnchor.constraint(equalTo: button.topAnchor, constant: 3),
+        ])
+        updateBadgeDot = dot
+
         updateTitle()
+    }
+
+    private func updateMenuBarBadge() {
+        guard let button = statusItem.button else { return }
+        if let release = updater.availableRelease {
+            updateBadgeDot?.isHidden = false
+            button.toolTip = "Antigravity 用量 · 有新版本 \(release.version.displayString)"
+            button.setAccessibilityLabel("Antigravity Usage Bar，有新版本 \(release.version.displayString)")
+        } else {
+            updateBadgeDot?.isHidden = true
+            button.toolTip = "Antigravity 用量"
+            button.setAccessibilityLabel("Antigravity Usage Bar")
+        }
+    }
+
+    private func scheduleWakeUpdateCheck() {
+        wakeCheckTask?.cancel()
+        wakeCheckTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.updater.checkIfNeededOnPanelOpen()
+        }
     }
 
     private func updateTitle() {
@@ -182,6 +228,7 @@ final class StatusItemController: NSObject {
         statusItem.button?.highlight(true)
         store.setPanelVisible(true)
         remoteSync.reloadGuardStatus()
+        updater.checkIfNeededOnPanelOpen()
 
         state.openedAt = Date()
         state.openCount += 1
@@ -350,6 +397,9 @@ final class StatusItemController: NSObject {
         if modifiers == .command {
             switch key {
             case "r": refresh()
+            case "u":
+                guard updater.hasPendingUpdate, !updater.isBusy else { return false }
+                updater.triggerPrimaryUpdateAction()
             case ",": state.setSettings(true)
             case "w": hidePanel()
             case "q": NSApplication.shared.terminate(nil)
@@ -434,5 +484,31 @@ enum GaugeIcon {
         case ..<0.62: return CGFloat(-78 + 92 * easeInOut((progress - 0.22) / 0.4))
         default: return CGFloat(14 * (1 - easeOut((progress - 0.62) / 0.38)))
         }
+    }
+}
+
+private final class StatusBarBadgeDotView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.cornerRadius = 3
+        layer.backgroundColor = NSColor.controlAccentColor.cgColor
+        layer.borderWidth = 1
+        layer.borderColor = NSColor.windowBackgroundColor.withAlphaComponent(0.75).cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 }

@@ -9,6 +9,8 @@ enum UpdateDefaults {
     static let autoCheck = "autoCheckUpdates"
     static let lastCheck = "lastUpdateCheck"
     static let dismissedVersion = "dismissedUpdateVersion"
+    static let cachedReleasePayload = "cachedUpdateReleasePayload"
+    static let cachedReleaseETag = "cachedUpdateReleaseETag"
 }
 
 // MARK: - Semantic Version
@@ -564,6 +566,14 @@ final class UpdateNetworkClient: Sendable {
     var releasesPageURL: URL {
         URL(string: "https://github.com/\(repository)/releases/latest")
             ?? URL(string: "https://github.com")!
+    }
+
+    func parseCachedRelease(data: Data) throws -> ReleaseInfo? {
+        try GitHubReleaseParser.parse(
+            data: data,
+            architecture: architecture,
+            isTrustedURL: isTrustedURL
+        )
     }
 
     func fetchLatestRelease(

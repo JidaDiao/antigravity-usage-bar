@@ -17,7 +17,9 @@ enum UpdatePhase: Equatable, Sendable {
 @MainActor
 @Observable
 final class AppUpdater {
-    static let autoCheckInterval: TimeInterval = 12 * 3600
+    static let autoCheckInterval: TimeInterval = 3600
+    static let panelOpenCheckInterval: TimeInterval = 15 * 60
+    private static let maxPersistedPayloadBytes = 64 * 1024
 
     private let client: UpdateNetworkClient
     private let defaults: UserDefaults
@@ -34,10 +36,23 @@ final class AppUpdater {
     let currentVersion: AppVersion
     let currentVersionDisplay: String
 
-    private(set) var phase: UpdatePhase = .idle
+    private(set) var phase: UpdatePhase = .idle {
+        didSet {
+            if phase != oldValue {
+                onStateChange?()
+            }
+        }
+    }
     private(set) var lastCheckedAt: Date?
-    private(set) var bannerDismissedVersion: String?
+    private(set) var bannerDismissedVersion: String? {
+        didSet {
+            if bannerDismissedVersion != oldValue {
+                onStateChange?()
+            }
+        }
+    }
     private(set) var installEligibility: UpdateInstallEligibility
+    @ObservationIgnored var onStateChange: (@MainActor () -> Void)?
 
     init(
         client: UpdateNetworkClient? = nil,
@@ -60,19 +75,52 @@ final class AppUpdater {
         self.bundleURL = resolvedBundleURL
         self.bundleIdentifier = resolvedBundleID
         self.terminateApp = terminateApp
-        self.currentVersion = AppVersion(versionRaw) ?? AppVersion("0.0.0")!
+        let parsedCurrentVersion = AppVersion(versionRaw) ?? AppVersion("0.0.0")!
+        self.currentVersion = parsedCurrentVersion
         self.currentVersionDisplay = versionRaw
-        self.client = client ?? UpdateNetworkClient(
+        let resolvedClient = client ?? UpdateNetworkClient(
             repository: repository,
             currentVersionString: versionRaw
         )
+        self.client = resolvedClient
         self.installEligibility = UpdateInstallEligibility.evaluate(bundleURL: resolvedBundleURL)
 
         let storedCheck = defaults.double(forKey: UpdateDefaults.lastCheck)
         if storedCheck > 0 {
             self.lastCheckedAt = Date(timeIntervalSince1970: storedCheck)
         }
-        self.bannerDismissedVersion = defaults.string(forKey: UpdateDefaults.dismissedVersion)
+        if let dismissed = defaults.string(forKey: UpdateDefaults.dismissedVersion) {
+            if let dismissedVersion = AppVersion(dismissed), dismissedVersion <= parsedCurrentVersion {
+                defaults.removeObject(forKey: UpdateDefaults.dismissedVersion)
+                self.bannerDismissedVersion = nil
+            } else {
+                self.bannerDismissedVersion = dismissed
+            }
+        } else {
+            self.bannerDismissedVersion = nil
+        }
+
+        let storedETag = defaults.string(forKey: UpdateDefaults.cachedReleaseETag)
+        let storedPayload = defaults.data(forKey: UpdateDefaults.cachedReleasePayload)
+        if let storedPayload, storedPayload.count <= Self.maxPersistedPayloadBytes {
+            do {
+                if let cachedRelease = try resolvedClient.parseCachedRelease(data: storedPayload) {
+                    self.cachedPayload = storedPayload
+                    self.cachedETag = storedETag
+                    if cachedRelease.version > parsedCurrentVersion {
+                        self.phase = .available(cachedRelease)
+                    } else {
+                        self.clearPersistedReleaseCache()
+                    }
+                } else {
+                    self.clearPersistedReleaseCache()
+                }
+            } catch {
+                self.clearPersistedReleaseCache()
+            }
+        } else if storedPayload != nil || storedETag != nil {
+            self.clearPersistedReleaseCache()
+        }
     }
 
     var releasesPageURL: URL {
@@ -139,14 +187,22 @@ final class AppUpdater {
         guard backgroundLoopTask == nil else { return }
         backgroundLoopTask = Task { [weak self] in
             // Delay the first background check slightly so launch stays instantaneous.
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(2))
             while let self, !Task.isCancelled {
                 if self.isAutoCheckEnabled && self.shouldRunScheduledCheck() && !self.isBusy {
                     await self.performCheck(userInitiated: false)
                 }
-                try? await Task.sleep(for: .seconds(3600))
+                try? await Task.sleep(for: .seconds(1800))
             }
         }
+    }
+
+    func checkIfNeededOnPanelOpen() {
+        guard isAutoCheckEnabled, !isBusy else { return }
+        if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < Self.panelOpenCheckInterval {
+            return
+        }
+        checkForUpdates(userInitiated: false)
     }
 
     func checkForUpdates(userInitiated: Bool = true) {
@@ -154,6 +210,15 @@ final class AppUpdater {
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             await self?.performCheck(userInitiated: userInitiated)
+        }
+    }
+
+    func triggerPrimaryUpdateAction() {
+        guard availableRelease != nil, !isBusy else { return }
+        if canInstallInPlace {
+            installAvailableUpdate()
+        } else {
+            openReleasePage()
         }
     }
 
@@ -225,6 +290,7 @@ final class AppUpdater {
             cachedETag = result.etag
             cachedPayload = result.cachedPayload
             recordCheckTime()
+            persistReleaseCache(etag: result.etag, payload: result.cachedPayload)
 
             if let release = result.release, release.version > currentVersion {
                 if userInitiated && bannerDismissedVersion == release.version.raw {
@@ -233,6 +299,7 @@ final class AppUpdater {
                 }
                 phase = .available(release)
             } else {
+                clearPersistedReleaseCache()
                 phase = .upToDate
             }
         } catch let error as UpdateError {
@@ -372,6 +439,26 @@ final class AppUpdater {
         if case .available(let release) = phase { return release }
         if case .failed(_, let release, _) = phase { return release }
         return nil
+    }
+
+    private func persistReleaseCache(etag: String?, payload: Data?) {
+        guard let payload, payload.count <= Self.maxPersistedPayloadBytes else {
+            clearPersistedReleaseCache()
+            return
+        }
+        defaults.set(payload, forKey: UpdateDefaults.cachedReleasePayload)
+        if let etag, !etag.isEmpty {
+            defaults.set(etag, forKey: UpdateDefaults.cachedReleaseETag)
+        } else {
+            defaults.removeObject(forKey: UpdateDefaults.cachedReleaseETag)
+        }
+    }
+
+    private func clearPersistedReleaseCache() {
+        cachedETag = nil
+        cachedPayload = nil
+        defaults.removeObject(forKey: UpdateDefaults.cachedReleasePayload)
+        defaults.removeObject(forKey: UpdateDefaults.cachedReleaseETag)
     }
 
     private func cleanupActiveWorkDir() {

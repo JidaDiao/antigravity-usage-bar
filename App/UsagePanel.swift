@@ -126,13 +126,15 @@ struct UsagePanel: View {
     @State private var showAllTasks = false
     @State private var scrubIndex: Int?
     @State private var contentHeight: CGFloat = 0
+    @State private var pinnedBannerHeight: CGFloat = 0
     @Environment(\.palette) private var palette
 
     private let taskPreviewCount = 4
     private var report: UsageReport? { store.snapshot?.reports[state.range] }
     private var scrollHeight: CGFloat {
-        let available = state.maxCardHeight - Self.headerHeight - Self.footerHeight
-        return min(max(contentHeight, 1), max(200, available))
+        let bannerOffset = updater.shouldShowBanner ? pinnedBannerHeight : 0
+        let available = state.maxCardHeight - Self.headerHeight - Self.footerHeight - bannerOffset
+        return min(max(contentHeight, 1), max(180, available))
     }
 
     var body: some View {
@@ -168,7 +170,16 @@ struct UsagePanel: View {
 
     private var mainPane: some View {
         VStack(spacing: 0) {
-            PanelHeader(store: store, state: state)
+            PanelHeader(store: store, updater: updater, state: state)
+            if updater.shouldShowBanner {
+                UpdateBanner(updater: updater)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        pinnedBannerHeight = height
+                    }
+                    .transition(.opacity.combined(with: .offset(y: -6)))
+            }
             ScrollView {
                 content
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -183,15 +194,11 @@ struct UsagePanel: View {
             .frame(height: scrollHeight)
             PanelFooter(store: store, updater: updater, state: state)
         }
+        .animation(Motion.ease(0.24), value: updater.shouldShowBanner)
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if updater.shouldShowBanner {
-                UpdateBanner(updater: updater)
-                    .padding(.bottom, 10)
-            }
-
             let policy = remoteSync.latestPolicy
             let hasLoopWarning = remoteSync.guardStatus.runtimeState?.loopWarning != nil
             let hasFailClosedAlert = remoteSync.guardStatus.isActive

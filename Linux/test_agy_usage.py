@@ -60,6 +60,9 @@ class UsageTests(unittest.TestCase):
         self.app_path = self.gemini / "antigravity/brain/same/.system_generated/logs/transcript_full.jsonl"
         self.cli_path = self.gemini / "antigravity-cli/brain/same/.system_generated/logs/transcript_full.jsonl"
         self.now = datetime(2026, 1, 2, 8, tzinfo=ZoneInfo("Asia/Shanghai"))
+        cache_patch = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "xdg-cache")})
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
 
     @staticmethod
     def response(timestamp="2026-01-01T16:30:00Z", model="MODEL", **fields):
@@ -1095,42 +1098,68 @@ class UsageTests(unittest.TestCase):
         self.write(self.app_path, self.response(self.now.isoformat(), "gemini-4-neon", input_tokens=5000) + "\n")
         snapshot = usage.Scanner(self.gemini).scan(self.now)
         tz = ZoneInfo("Asia/Shanghai")
-        release = usage.CliReleaseInfo(
-            version="1.2.0",
-            tag_name="v1.2.0",
-            title="Antigravity Usage Bar v1.2.0",
-            html_url="https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v1.2.0",
-            asset_name="agy-usage",
-            download_url="https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v1.2.0/agy-usage",
-            asset_size=102400,
-            inline_sha256="e" * 64,
-        )
+        release_payload = {
+            "tag_name": "v9.9.0",
+            "name": "Antigravity Usage Bar v9.9.0",
+            "html_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/tag/v9.9.0",
+            "assets": [{
+                "name": "agy-usage",
+                "browser_download_url": "https://github.com/JidaDiao/antigravity-usage-bar/releases/download/v9.9.0/agy-usage",
+                "size": 102400,
+                "digest": "sha256:" + "e" * 64,
+            }],
+        }
+        usage._save_update_cache({
+            "checked_at": time.time(),
+            "etag": '"etag-990"',
+            "payload": json.dumps(release_payload),
+        })
 
         with patch.object(usage.curses, "has_colors", lambda: False), \
                 patch.object(usage.curses, "doupdate", lambda: None), \
                 patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True):
+            # 1. Dashboard synchronously warms up cached update on frame 0 without network calls.
             win = FakeWindow(26, 108)
             board = usage.Dashboard(win, self.gemini, tz, "today", "all")
             board.screen.ascii = False
             board.auto_update_started = True
             board.snapshot = snapshot
             board.accounts = [{"name": "Alice", "email": "alice@example.com"}]
-            board.update_state = "available"
-            board.update_release = release
+            self.assertEqual(board.update_state, "available")
+            self.assertEqual(board.update_release.version, "9.9.0")
             board.retarget(0, "intro")
             board.render(5.0)
             lines = win.lines()
-            self.assertIn("v1.2.0 · 按 V 更新", lines[1])
-            self.assertIn("V 更新", lines[-1])
+            self.assertIn("发现新版本 v9.9.0", lines[2])
+            self.assertIn("按 V 立即更新", lines[2])
+            self.assertTrue(lines[-1].lstrip().startswith("V 立即更新"))
 
-            # Pressing V triggers install and sets relaunch_target once background install finishes.
+            # 2. Pressing Esc dismisses dedicated banner and preserves fallback badge on account line.
+            board.handle_key(27, 5.5)
+            self.assertTrue(board.update_banner_dismissed)
+            board.render(5.6)
+            lines_dismissed = win.lines()
+            self.assertIn("v9.9.0 · 按 V 更新", lines_dismissed[1])
+            self.assertNotIn("发现新版本 v9.9.0", "\n".join(lines_dismissed))
+
+            # 3. Install failure shows sticky error banner; pressing V retries and completes update.
+            with patch.object(usage, "install_cli_update", side_effect=usage.UpdateError("网络超时", code="network")):
+                board.handle_key(ord("v"), 6.0)
+                deadline = time.monotonic() + 3.0
+                while board.pending_update and time.monotonic() < deadline:
+                    board.update(time.monotonic())
+                    time.sleep(0.02)
+            self.assertEqual(board.update_state, "error")
+            board.render(100.0)
+            self.assertIn("更新失败：网络超时", "\n".join(win.lines()))
+
             with patch.object(usage, "install_cli_update", return_value={
                 "status": "updated",
-                "version": "1.2.0",
+                "version": "9.9.0",
                 "target": "/tmp/fake-agy-usage",
                 "service_status": "not_applicable",
             }):
-                board.handle_key(ord("v"), 6.0)
+                board.handle_key(ord("v"), 101.0)
                 deadline = time.monotonic() + 3.0
                 while board.pending_update and time.monotonic() < deadline:
                     board.update(time.monotonic())
@@ -1138,7 +1167,7 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(board.update_state, "updated")
             self.assertEqual(board.relaunch_target, "/tmp/fake-agy-usage")
 
-            # Narrow terminal keeps account names intact without overflowing into badge.
+            # 4. Narrow 40-col terminal preserves account names AND renders dedicated compact update banner.
             narrow = FakeWindow(18, 40)
             board2 = usage.Dashboard(narrow, self.gemini, tz, "today", "all")
             board2.screen.ascii = False
@@ -1148,11 +1177,21 @@ class UsageTests(unittest.TestCase):
                 {"name": "Alice", "email": "alice@example.com"},
                 {"name": "Bob", "email": "bob@example.com"},
             ]
-            board2.update_state = "available"
-            board2.update_release = release
             board2.retarget(0, "intro")
             board2.render(5.0)
-            self.assertIn("Alice   ● Bob", narrow.lines()[1])
+            narrow_lines = narrow.lines()
+            self.assertIn("Alice   ● Bob", narrow_lines[1])
+            self.assertIn("v9.9.0", narrow_lines[2])
+            self.assertIn("[V 更新]", narrow_lines[2])
+
+            # 5. Tiny terminal (<40 cols) still surfaces update shortcut.
+            tiny = FakeWindow(10, 36)
+            board3 = usage.Dashboard(tiny, self.gemini, tz, "today", "all")
+            board3.screen.ascii = False
+            board3.auto_update_started = True
+            board3.snapshot = snapshot
+            board3.render(5.0)
+            self.assertIn("v9.9.0 · 按 V 更新", tiny.lines()[2])
 
     def test_rolling_24h_range_scanner_cache_invalidation_and_tui_switch(self):
         tz = ZoneInfo("Asia/Shanghai")

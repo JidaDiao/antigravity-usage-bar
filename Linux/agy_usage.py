@@ -47,7 +47,7 @@ except ImportError:
 
 APP_VERSION = "1.5.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
-UPDATE_CHECK_INTERVAL = 12 * 3600
+UPDATE_CHECK_INTERVAL = 30 * 60
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024
 UPDATE_CHECKSUM_LIMIT = 8 * 1024
 UPDATE_SCRIPT_LIMIT = 5 * 1024 * 1024
@@ -5271,6 +5271,24 @@ def _load_update_cache(cache_path=None):
         return {}
 
 
+def _load_cached_available_update(
+    current_version=APP_VERSION,
+    cache_path=None,
+    trust_check=is_trusted_github_url,
+):
+    cache = _load_update_cache(cache_path)
+    cached_body = cache.get("payload")
+    if not isinstance(cached_body, str) or not cached_body:
+        return None
+    try:
+        release = parse_github_release(cached_body.encode("utf-8"), trust_check=trust_check)
+    except (UpdateError, UnicodeError, ValueError, TypeError):
+        return None
+    if release is not None and compare_versions(release.version, current_version) > 0:
+        return release
+    return None
+
+
 def _save_update_cache(payload, cache_path=None):
     path = cache_path or update_cache_path()
     try:
@@ -5825,25 +5843,36 @@ class TerminalScreen:
         except curses.error:
             pass
 
-    def style(self, color, bold=False):
+    def style(self, color, bold=False, background=None, reverse=False):
         index = ROLES.get(color, color)
+        bg_index = ROLES.get(background, background) if background is not None else None
         style = 0
         if self.colored:
             foreground = index if self.rich else basic_color(index)
-            pair = self.pairs.get(foreground)
+            resolved_bg = (
+                self.background
+                if bg_index is None
+                else (bg_index if self.rich else basic_color(bg_index))
+            )
+            key = (foreground, resolved_bg)
+            pair = self.pairs.get(key)
             if pair is None:
                 number = len(self.pairs) + 1
                 pair = 0
                 if number < curses.COLOR_PAIRS:
-                    curses.init_pair(number, foreground, self.background)
+                    curses.init_pair(number, foreground, resolved_bg)
                     pair = curses.color_pair(number)
-                self.pairs[foreground] = pair
+                self.pairs[key] = pair
             style |= pair
-        if (not self.rich and 232 <= index < 245) or self.dimmed:
+        if reverse or (background is not None and not self.colored):
+            style |= curses.A_REVERSE
+        elif not self.rich and 232 <= index < 245:
+            style |= curses.A_DIM
+        if self.dimmed and background is None and not reverse:
             style |= curses.A_DIM
         return style | (curses.A_BOLD if bold else 0)
 
-    def put(self, row, col, text, color="text", bold=False, width=None):
+    def put(self, row, col, text, color="text", bold=False, width=None, background=None, reverse=False):
         height, columns = self.window.getmaxyx()
         if not (0 <= row < height and 0 <= col < columns - 1):
             return 0
@@ -5853,28 +5882,49 @@ class TerminalScreen:
         segment, used = clip_cells(text, min(available, width) if width is not None else available)
         if segment:
             try:
-                self.window.addstr(row, col, segment, self.style(color, bold))
+                self.window.addstr(row, col, segment, self.style(color, bold, background=background, reverse=reverse))
             except (curses.error, UnicodeError):
                 # A resize can invalidate coordinates between getmaxyx() and addstr().
                 pass
         return used
 
-    def right(self, row, edge, text, color="text", bold=False):
-        return self.put(row, edge - cells(text), text, color, bold)
+    def right(self, row, edge, text, color="text", bold=False, background=None, reverse=False):
+        return self.put(row, edge - cells(text), text, color, bold, background=background, reverse=reverse)
 
-    def parts(self, row, col, parts, width=None):
+    def parts(self, row, col, parts, width=None, background=None, reverse=False):
         limit = col + width if width is not None else None
         for part in parts:
             text = part[0]
             color = part[1] if len(part) > 1 else "text"
             bold = part[2] if len(part) > 2 else False
+            part_bg = part[3] if len(part) > 3 else background
+            part_rev = part[4] if len(part) > 4 else reverse
             if limit is not None and col >= limit:
                 break
-            col += self.put(row, col, text, color, bold, None if limit is None else limit - col)
+            col += self.put(
+                row,
+                col,
+                text,
+                color,
+                bold,
+                None if limit is None else limit - col,
+                background=part_bg,
+                reverse=part_rev,
+            )
         return col
 
-    def right_parts(self, row, edge, parts):
-        return self.parts(row, edge - sum(cells(part[0]) for part in parts), parts)
+    def right_parts(self, row, edge, parts, background=None, reverse=False):
+        return self.parts(
+            row,
+            edge - sum(cells(part[0]) for part in parts),
+            parts,
+            background=background,
+            reverse=reverse,
+        )
+
+    def fill_row(self, row, col, width, color="text", background=None, reverse=False):
+        if width > 0:
+            self.put(row, col, " " * width, color=color, width=width, background=background, reverse=reverse)
 
     def hline(self, row, col, width, character, color):
         self.put(row, col, character * max(0, width), color)
@@ -5909,9 +5959,15 @@ class Dashboard:
         self.update_release = None
         self.update_notice = ""
         self.update_notice_until = -1e9
+        self.update_banner_dismissed = False
         self.pending_update = False
         self.auto_update_started = False
         self.relaunch_target = None
+        if os.environ.get("AGY_NO_UPDATE_CHECK") != "1":
+            cached_release = _load_cached_available_update()
+            if cached_release is not None:
+                self.update_release = cached_release
+                self.update_state = "available"
         self.help_open = False
         self.compact_units = True
         self.breakdown = "models"
@@ -6028,6 +6084,7 @@ class Dashboard:
         if manual:
             self.update_state = "checking"
             self.update_notice = ""
+            self.update_banner_dismissed = False
 
         def check():
             try:
@@ -6046,6 +6103,7 @@ class Dashboard:
         self.pending_update = True
         self.update_state = "updating"
         self.update_notice = ""
+        self.update_banner_dismissed = False
         release = self.update_release
 
         def install():
@@ -6084,11 +6142,15 @@ class Dashboard:
                     elif self.update_state == "checking":
                         self.update_state = "idle"
                 elif payload and payload.get("update_available") and payload.get("release") is not None:
-                    self.update_release = payload["release"]
+                    incoming = payload["release"]
+                    if self.update_release is None or self.update_release.version != incoming.version:
+                        self.update_banner_dismissed = False
+                    self.update_release = incoming
                     self.update_state = "available"
                     self.update_notice = ""
                 else:
                     self.update_release = None
+                    self.update_banner_dismissed = False
                     if manual:
                         self.update_state = "up_to_date"
                         self.update_notice_until = now + 5.0
@@ -6101,7 +6163,8 @@ class Dashboard:
                 if err is not None:
                     self.update_state = "error"
                     self.update_notice = err
-                    self.update_notice_until = now + 10.0
+                    self.update_notice_until = float("inf")
+                    self.update_banner_dismissed = False
                 elif payload and payload.get("status") == "updated":
                     self.update_state = "updated"
                     self.relaunch_target = payload.get("target")
@@ -6236,6 +6299,15 @@ class Dashboard:
                 if was_task:
                     self.focus = "rank"
                 self.change_view(now)
+            elif self.update_state == "error":
+                self.update_notice = ""
+                self.update_notice_until = -1e9
+                self.update_state = "available" if self.update_release is not None else "idle"
+            elif self.update_state == "available" and not self.update_banner_dismissed:
+                self.update_banner_dismissed = True
+            elif self.update_state == "up_to_date":
+                self.update_state = "idle"
+                self.update_notice_until = -1e9
         elif key == ord("?"):
             self.toggle_help(now)
         elif key in (ord("r"), ord("R")):
@@ -6244,7 +6316,7 @@ class Dashboard:
         elif self.help_open:
             pass
         elif key in (ord("v"), ord("V")):
-            if self.update_state == "available" and self.update_release is not None:
+            if self.update_release is not None and self.update_state in ("available", "error"):
                 self.request_update_install()
             elif not self.pending_update:
                 self.request_update_check(manual=True)
@@ -6358,6 +6430,108 @@ class Dashboard:
             parts.pop()
         screen.right_parts(row, left + width, parts)
 
+    def _should_show_update_banner(self, now):
+        if self.update_state == "available" and self.update_release is not None:
+            return not self.update_banner_dismissed
+        if self.update_state in ("checking", "updating"):
+            return True
+        if self.update_state in ("up_to_date", "error") and now < self.update_notice_until:
+            return True
+        return False
+
+    def update_banner(self, row, left, width, now):
+        screen = self.screen
+        banner_bg = 236
+        spinner = SPINNER[int(now / 0.08) % len(SPINNER)]
+        screen.fill_row(row, left, width, color="text", background=banner_bg)
+        pill_fg = 16 if screen.rich else "strong"
+
+        if self.update_state == "available" and self.update_release is not None:
+            release = self.update_release
+            size_note = _format_byte_size(release.asset_size)
+            if width >= 74:
+                detail = f"（当前 v{APP_VERSION}" + (f" · {size_note}" if size_note else "") + "）"
+                left_parts = [
+                    (" ⬆ ", "green", True),
+                    ("发现新版本 ", "strong", True),
+                    (f"v{release.version}", "accent2", True),
+                    (detail, "dim"),
+                ]
+                right_parts = [
+                    (" 按 V 立即更新 ", pill_fg, True, "green", not screen.rich),
+                    ("  Esc 稍后 ", "dim"),
+                ]
+            elif width >= 50:
+                left_parts = [
+                    (" ⬆ ", "green", True),
+                    ("新版本 ", "strong", True),
+                    (f"v{release.version}", "accent2", True),
+                    (f"（当前 v{APP_VERSION}）", "dim"),
+                ]
+                right_parts = [
+                    (" 按 V 更新 ", pill_fg, True, "green", not screen.rich),
+                    (" ", "dim"),
+                ]
+            else:
+                left_parts = [
+                    (" ⬆ ", "green", True),
+                    (f"新版本 v{release.version}" if width >= 36 else f"v{release.version}", "strong", True),
+                ]
+                right_parts = [(" [V 更新] ", pill_fg, True, "green", not screen.rich)]
+            right_width = sum(cells(part[0]) for part in right_parts)
+            screen.parts(row, left, left_parts, max(1, width - right_width - 1), background=banner_bg)
+            screen.right_parts(row, left + width, right_parts, background=banner_bg)
+            return
+
+        if self.update_state == "updating" and self.update_release is not None:
+            parts = [
+                (f" {spinner} ", "accent", True),
+                (f"正在更新至 v{self.update_release.version}…", "strong", True),
+            ]
+            if width >= 66:
+                parts.append(("  校验 SHA-256 并自动重启", "dim"))
+            screen.parts(row, left, parts, width, background=banner_bg)
+            return
+
+        if self.update_state == "checking":
+            screen.parts(
+                row,
+                left,
+                [(f" {spinner} ", "accent", True), ("正在检查最新版本…", "text")],
+                width,
+                background=banner_bg,
+            )
+            return
+
+        if self.update_state == "up_to_date":
+            screen.parts(
+                row,
+                left,
+                [(" ● ", "green", True), (f"当前已是最新版本 v{APP_VERSION}", "text")],
+                width,
+                background=banner_bg,
+            )
+            return
+
+        if self.update_state == "error":
+            right_parts = (
+                [(" V 重试 ", pill_fg, True, "amber", not screen.rich), (" Esc ", "dim")]
+                if self.update_release is not None and width >= 54
+                else [(" V 重试 ", pill_fg, True, "amber", not screen.rich)]
+                if self.update_release is not None
+                else [(" Esc 关闭 ", "dim")]
+            )
+            right_width = sum(cells(part[0]) for part in right_parts)
+            msg_room = max(8, width - right_width - 12)
+            screen.parts(
+                row,
+                left,
+                [(" ▲ ", "amber", True), ("更新失败：", "amber", True), (ellipsize(self.update_notice or "未知错误", msg_room), "text")],
+                max(1, width - right_width - 1),
+                background=banner_bg,
+            )
+            screen.right_parts(row, left + width, right_parts, background=banner_bg)
+
     def _update_badge(self, now):
         spinner = SPINNER[int(now / 0.08) % len(SPINNER)]
         if self.update_state == "available" and self.update_release is not None:
@@ -6388,7 +6562,7 @@ class Dashboard:
                         parts.append((f'  {printable(account["email"])}', "dim"))
             return parts
 
-        badge = self._update_badge(now)
+        badge = () if self._should_show_update_banner(now) else self._update_badge(now)
         badge_width = sum(cells(part[0]) for part in badge) if badge else 0
         parts = build(show_email=True)
         account_width = sum(cells(part[0]) for part in parts)
@@ -6900,7 +7074,12 @@ class Dashboard:
             screen.right(row + height - 2, inner + inner_width, f"{self.offset + 1}–{end} / {len(rows)}", "faint")
 
     def footer(self, row, left, width):
-        items = [(f"1-{len(RANGES)}", "范围"), ("S", "来源"), ("U", "精确" if self.compact_units else "K/M")]
+        items = []
+        if self.update_state == "available" and self.update_release is not None:
+            items.append(("V", "立即更新", "green", "strong"))
+        elif self.update_state == "error" and self.update_release is not None:
+            items.append(("V", "重试更新", "amber", "strong"))
+        items += [(f"1-{len(RANGES)}", "范围"), ("S", "来源"), ("U", "精确" if self.compact_units else "K/M")]
         if self.chart_visible:
             items.append(("Tab", "面板"))
         if self.effective_focus() == "chart":
@@ -6916,17 +7095,18 @@ class Dashboard:
             items += [("←→", "模型/任务/来源"), ("↑↓", "选择"), ("Enter", enter_label)]
         if self.drill is not None:
             items.append(("Esc", "返回全部"))
-        if self.update_state == "available":
-            items.append(("V", "更新"))
         items += [("R", "刷新"), ("?", "帮助")]
         self.screen.right_parts(row, left + width, [("Q", "accent2"), (" 退出", "faint")])
         edge = left + width - 9
         col = left
-        for key, label in items:
+        for entry in items:
+            key, label = entry[0], entry[1]
+            key_color = entry[2] if len(entry) > 2 else "accent2"
+            label_color = entry[3] if len(entry) > 3 else "faint"
             size = cells(key) + 1 + cells(label)
             if col + size > edge:
                 break
-            self.screen.parts(row, col, [(key, "accent2"), (f" {label}", "faint")])
+            self.screen.parts(row, col, [(key, key_color, len(entry) > 2), (f" {label}", label_color, len(entry) > 3)])
             col += size + 3
 
     def help_drawer(self, height, columns, now):
@@ -6955,6 +7135,8 @@ class Dashboard:
             self.chart_visible = False
             screen.put(0, 1, "Antigravity 用量", "accent", bold=True)
             screen.put(1, 1, "扩大终端显示仪表盘", "dim")
+            if self.update_state == "available" and self.update_release is not None and height >= 4:
+                screen.put(2, 1, f"⬆ v{self.update_release.version} · 按 V 更新", "green", bold=True)
             screen.put(height - 1, 1, "Q 退出", "accent2")
         else:
             wide = columns >= 90 and height >= 22
@@ -6962,11 +7144,16 @@ class Dashboard:
             self.chart_visible = wide or stacked
             width = min(110, columns - 4)
             left = (columns - width) // 2
+            show_banner = self._should_show_update_banner(now)
             compact_header = (wide and height < 26) or (stacked and height < 35) or (not wide and not stacked and height < 20)
-            top = 1 if height >= (27 if wide else 36 if stacked else 20) else 0
+            top = 1 if height >= ((28 if show_banner else 27) if wide else (37 if show_banner else 36) if stacked else (21 if show_banner else 20)) else 0
             self.header(top, left, width, now)
             self.account_line(top + 1, left, width, now)
-            tabs_row = top + (2 if compact_header else 3)
+            if show_banner:
+                self.update_banner(top + 2, left, width, now)
+                tabs_row = top + 3
+            else:
+                tabs_row = top + (2 if compact_header else 3)
             self.tabs(tabs_row, left, width, now)
             view = self.view()
             body = tabs_row + 3
@@ -6979,7 +7166,7 @@ class Dashboard:
                 sample_text = target_text if len(target_text) >= len(self.hero_text) else self.hero_text
                 digits = sum(len(BIG_DIGITS.get(character, ("   ",))[0]) + 1 for character in (sample_text or "0"))
                 stat_room = 30 if width >= 78 else 26
-                big_room = (wide and height >= 24) or (stacked and height >= 33)
+                big_room = (wide and height >= (25 if show_banner else 24)) or (stacked and height >= (34 if show_banner else 33))
                 big = not screen.ascii and big_room and digits + stat_room <= width
                 self.hero(body, left, width, view, now, big)
                 body += 5 if big else 3
@@ -6989,7 +7176,7 @@ class Dashboard:
                 available = footer - 1 - body
                 if wide:
                     chart_width = width * 3 // 5
-                    panel_height = min(14, available)
+                    panel_height = max(3, min(14, available))
                     if self.showing_trace():
                         self.task_trace(body, left, panel_height, chart_width, view["task"])
                     else:
@@ -6998,16 +7185,16 @@ class Dashboard:
                     footer = body + panel_height + 1
                 elif stacked:
                     min_rank = 5 if available < 15 else 7
-                    chart_height = min(13, available - min_rank - 1)
+                    chart_height = max(4, min(13, available - min_rank - 1))
                     if self.showing_trace():
                         self.task_trace(body, left, chart_height, width, view["task"])
                     else:
                         self.trend(body, left, chart_height, width, view, now)
-                    rank_height = min(13, available - chart_height - 1)
+                    rank_height = max(3, min(13, available - chart_height - 1))
                     self.details(body + chart_height + 1, left, rank_height, width, view, now)
                     footer = body + chart_height + rank_height + 2
                 else:
-                    rank_height = min(13, available)
+                    rank_height = max(3, min(13, available))
                     if self.showing_trace():
                         self.task_trace(body, left, rank_height, width, view["task"])
                     else:
@@ -7035,6 +7222,7 @@ class Dashboard:
             else None
         )
         notice_visible = self.update_state in ("up_to_date", "error") and now < self.update_notice_until
+        banner_visible = self._should_show_update_banner(now)
         return (
             height,
             columns,
@@ -7042,6 +7230,9 @@ class Dashboard:
             live_dot,
             pulse_step,
             delta_step,
+            self.update_state,
+            self.update_banner_dismissed,
+            banner_visible,
             notice_visible,
             _tui_guard_badge(),
         )
@@ -7159,6 +7350,13 @@ def _main_impl():
         print(json.dumps(public_report(report), ensure_ascii=False))
     else:
         display_usage(report, args.range, args.source, exact=args.exact)
+        if sys.stderr.isatty() and os.environ.get("AGY_NO_UPDATE_CHECK") != "1":
+            cached = _load_cached_available_update()
+            if cached is not None:
+                print(
+                    f"\n发现新版本 v{cached.version}（当前 v{APP_VERSION}），运行 agy-usage update 一键更新",
+                    file=sys.stderr,
+                )
     return 0
 
 

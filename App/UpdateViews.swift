@@ -8,6 +8,14 @@ struct UpdateBanner: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
+        let isFailed: Bool = {
+            if case .failed = updater.phase { return true }
+            return false
+        }()
+        let surface = isFailed ? palette.amber.opacity(0.14) : palette.accentSoft
+        let border = isFailed ? palette.amber.opacity(0.45) : palette.accent.opacity(0.45)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
         Group {
             switch updater.phase {
             case .available(let release):
@@ -28,13 +36,14 @@ struct UpdateBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .panelCard(palette)
+        .background(surface, in: shape)
+        .overlay(shape.strokeBorder(border, lineWidth: 1))
         .transition(.opacity.combined(with: .offset(y: -6)))
     }
 
     private func availableView(_ release: ReleaseInfo) -> some View {
         HStack(spacing: 10) {
-            IconTile(symbol: "arrow.down.circle", tint: palette.accent)
+            IconTile(symbol: "arrow.down.circle.fill", tint: palette.accent)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text("发现新版本 \(release.version.displayString)")
@@ -44,16 +53,21 @@ struct UpdateBanner: View {
                         .buttonStyle(PanelLinkButtonStyle())
                         .help("在浏览器中查看更新说明")
                 }
-                Text(updater.canInstallInPlace ? "点击直接更新并自动重启，无需手动下载 DMG" : "需移入「应用程序」文件夹后方可一键更新")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.muted)
-                    .lineLimit(1)
+                Text(
+                    updater.canInstallInPlace
+                        ? "当前 v\(updater.currentVersionDisplay) · \(UpdateFormatting.byteSize(release.asset.size)) · 一键更新并重启"
+                        : "需移入「应用程序」文件夹后方可一键更新"
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(palette.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
             }
             Spacer(minLength: 4)
             if updater.canInstallInPlace {
-                Button("更新") { updater.installAvailableUpdate() }
+                Button("立即更新") { updater.installAvailableUpdate() }
                     .buttonStyle(PanelAccentButtonStyle())
-                    .help("下载并更新到 \(release.version.displayString)")
+                    .help("立即下载并更新到 \(release.version.displayString)  ⌘U")
             } else {
                 Button("下载页") { updater.openReleasePage() }
                     .buttonStyle(PanelLinkButtonStyle())
@@ -135,8 +149,8 @@ struct UpdateBanner: View {
                 .font(.system(size: 10, weight: .semibold))
         }
         .buttonStyle(PanelIconButtonStyle(size: 24))
-        .help("暂不提醒此版本")
-        .accessibilityLabel("关闭更新提示")
+        .help("暂缓提醒，可随时从顶栏继续更新")
+        .accessibilityLabel("暂缓更新提示")
     }
 }
 

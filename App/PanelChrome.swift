@@ -6,6 +6,7 @@ import SwiftUI
 
 struct PanelHeader: View {
     let store: UsageStore
+    let updater: AppUpdater
     @Bindable var state: PanelState
 
     @Environment(\.palette) private var palette
@@ -24,7 +25,29 @@ struct PanelHeader: View {
             Text("用量")
                 .font(.system(size: 14))
                 .foregroundStyle(palette.muted)
-            Spacer()
+            Spacer(minLength: 4)
+            if let release = updater.availableRelease, !updater.shouldShowBanner {
+                Button {
+                    updater.triggerPrimaryUpdateAction()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(release.version.displayString)
+                            .font(.system(size: 11, weight: .semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(palette.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("立即更新到 \(release.version.displayString)  ⌘U")
+                .accessibilityLabel("立即更新到 \(release.version.displayString)")
+            }
             Button {
                 state.setAccount(!state.showAccount)
             } label: {
