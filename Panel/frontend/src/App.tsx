@@ -517,6 +517,7 @@ export default function App() {
     name: p.name,
     color: p.color,
     planType: p.plan_type,
+    participantCount: p.participant_count,
     weeklyQuota: p.weekly_quota,
     liveQuota: p.live_quota,
     quotaWeekly: p.quota_weekly,
@@ -599,6 +600,7 @@ export default function App() {
                 unassignedDevices={overview.unassigned_devices}
                 poolCount={overview.pools.length}
                 viewMode={viewMode}
+                range={range}
                 compact={compact}
                 showCost={showCost}
                 costCurrency={overview.group.cost_currency}
@@ -615,6 +617,7 @@ export default function App() {
                 unassignedPool={overview.unassigned_pool}
                 userCount={overview.users.length}
                 viewMode={viewMode}
+                range={range}
                 compact={compact}
                 nowMs={nowMs}
                 onViewModeChange={setViewMode}

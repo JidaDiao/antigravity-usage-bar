@@ -16,7 +16,9 @@ import {
   planTypeLabel,
   relativeTime,
 } from '../lib/format';
+import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart } from './TrendChart';
+import { FairShareTick } from './ui/FairShareTick';
 import { OverlayShell } from './ui/OverlayShell';
 
 interface MemberDrawerProps {
@@ -226,17 +228,25 @@ export function MemberDrawer({
               {/* My Subscribed Pools & Share Inside Each Pool */}
               {detail.pools.length > 0 && (
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
-                      参与的订阅与池内占比（共 {detail.user.subscribed_pool_count} 个订阅）
+                      参与的订阅与额度占比（共 {detail.user.subscribed_pool_count} 个订阅）
                     </h4>
-                    <span className="text-[11px] text-[var(--faint)]">百分比 = 本人 ÷ 该订阅池总消耗</span>
+                    <span className="text-[11px] text-[var(--faint)]">
+                      {detail.pools.some((p) => p.weekly_quota_share != null)
+                        ? '优先展示本周占整池额度 · 虚线为人均参考'
+                        : '百分比 = 本人 ÷ 该池本期已消耗'}
+                    </span>
                   </div>
                   <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
                     {detail.pools.map((p) => {
                       const poolShare = p.pool_share ?? p.share;
                       const pColor = memberColorVar(p.pool_color);
+                      const hasWeeklyShare = p.pool_id !== null && p.weekly_quota_share != null;
+                      const fairShare = hasWeeklyShare
+                        ? computeFairShareReference(p.pool_member_count)
+                        : null;
                       const showWeighted =
                         p.cost_split_mode === 'weighted_usage' &&
                         Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
@@ -270,10 +280,21 @@ export function MemberDrawer({
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-2.5 tabular-nums shrink-0">
-                              <span className="text-[14px] font-semibold text-[var(--fg)]">
-                                {p.pool_id !== null ? formatPercent(poolShare) : '待归池'}
-                              </span>
+                            <div className="flex items-center gap-2 tabular-nums shrink-0">
+                              {hasWeeklyShare ? (
+                                <>
+                                  <span className="text-[13.5px] font-semibold text-[var(--fg)]">
+                                    占整周 {formatQuotaPercent(p.weekly_quota_share)}
+                                  </span>
+                                  <span className="text-[11px] text-[var(--muted)]">
+                                    本期占已用 {formatPercent(poolShare)}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-[13.5px] font-semibold text-[var(--fg)]">
+                                  {p.pool_id !== null ? `占已用 ${formatPercent(poolShare)}` : '待归池'}
+                                </span>
+                              )}
                               {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
                                 <span className="text-[12px] font-medium text-[var(--accent)]">
                                   {formatCurrency(p.estimated_cost, p.cost_currency)}
@@ -282,22 +303,54 @@ export function MemberDrawer({
                             </div>
                           </div>
 
-                          {p.pool_id !== null && (
-                            <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+                          {p.pool_id !== null &&
+                            (hasWeeklyShare ? (
                               <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${Math.min(Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0), 100)}%`,
-                                  backgroundColor: pColor,
-                                }}
-                              />
-                            </div>
-                          )}
+                                className="relative py-[2px]"
+                                title={`占整周额度 ${formatQuotaPercent(p.weekly_quota_share)}（全池本周已用 ${formatQuotaPercent(p.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}）`}
+                              >
+                                <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
+                                  {(p.pool_weekly_used_fraction ?? 0) > 0 && (
+                                    <div
+                                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10 transition-all duration-300"
+                                      style={{
+                                        width: `${Math.min(Math.max((p.pool_weekly_used_fraction ?? 0) * 100, 0), 100)}%`,
+                                      }}
+                                    />
+                                  )}
+                                  <div
+                                    className="h-full rounded-full relative transition-all duration-300"
+                                    style={{
+                                      width: `${Math.min(
+                                        Math.max((p.weekly_quota_share ?? 0) * 100, (p.weekly_quota_share ?? 0) > 0 ? 0.8 : 0),
+                                        100
+                                      )}%`,
+                                      backgroundColor: pColor,
+                                    }}
+                                  />
+                                </div>
+                                <FairShareTick fairShare={fairShare} />
+                              </div>
+                            ) : (
+                              <div className="h-1.5 w-full overflow-hidden" title="本期已消耗占比（非总额度）">
+                                <div
+                                  className="h-full rounded-full transition-all duration-300"
+                                  style={{
+                                    width: `${Math.min(Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0), 100)}%`,
+                                    backgroundColor: pColor,
+                                  }}
+                                />
+                              </div>
+                            ))}
 
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--faint)] tabular-nums">
                             <span>
-                              本人 {formatTokens(p.usage.total_tokens, compact)}
-                              {p.pool_id !== null && ` / 全池 ${formatTokens(p.pool_total_tokens, compact)}`}
+                              本期本人 {formatTokens(p.usage.total_tokens, compact)}
+                              {p.pool_id !== null && ` / 全池已用 ${formatTokens(p.pool_total_tokens, compact)}`}
+                              {hasWeeklyShare && p.pool_weekly_remaining_fraction != null && (
+                                <> · 池周余 {formatQuotaPercent(p.pool_weekly_remaining_fraction, 0)}</>
+                              )}
+                              {fairShare && <> · {fairShare.label}</>}
                             </span>
                             <span className="flex items-center gap-2">
                               {showWeighted && (

@@ -9,7 +9,13 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import type { PoolDetailResponse, QuotaStatus, RangeKey, SourceFilter } from '../types/api';
+import type {
+  PoolDetailResponse,
+  QuotaStatus,
+  RangeKey,
+  SourceFilter,
+  WeeklyQuotaParticipant,
+} from '../types/api';
 import {
   accountRoleLabel,
   detectModelFamily,
@@ -22,9 +28,11 @@ import {
   planTypeLabel,
   relativeTime,
 } from '../lib/format';
+import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { LiveQuotaCard } from './LiveQuotaPanel';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
+import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
 import { OverlayShell } from './ui/OverlayShell';
 
 interface PoolDrawerProps {
@@ -273,6 +281,10 @@ export function PoolDrawer({
                         costCurrency={detail.pool.cost_currency}
                         compact={compact}
                         nowMs={nowMs}
+                        participantCount={Math.max(
+                          detail.pool.participant_count,
+                          detail.pool.weekly_quota.participants.length
+                        )}
                         showSourceEmail
                         onSelectUser={onSelectUser}
                       />
@@ -328,81 +340,153 @@ export function PoolDrawer({
               </div>
 
               {/* Per-User Consumption & Pool AA Split */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
-                    池内使用人消耗{detail.pool.monthly_cost ? '与本池 AA 分摊' : ''}
-                  </h4>
-                  {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
-                    <span className="text-[12px] text-[var(--muted)] tabular-nums">
-                      本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
-                    </span>
-                  )}
-                </div>
-                {detail.user_breakdown.length === 0 ? (
-                  <div className="text-[12px] text-[var(--faint)] py-3">当前范围内无使用记录</div>
-                ) : (
-                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
-                    {detail.user_breakdown.map((u) => {
-                      const showWeighted =
-                        detail.pool.cost_split_mode === 'weighted_usage' &&
-                        u.cost_share !== undefined &&
-                        Math.abs(u.cost_share - u.share) > 0.005;
-                      return (
-                        <div
-                          key={u.user_id ?? 'unassigned'}
-                          className="px-3.5 py-2.5 space-y-1.5 text-[12.5px]"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: memberColorVar(u.user_color) }}
-                              />
-                              {u.user_id !== null && onSelectUser ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onSelectUser(u.user_id!)}
-                                  className="font-medium text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
-                                >
-                                  {u.user_name}
-                                </button>
-                              ) : (
-                                <span className="font-medium text-[var(--fg)] truncate">{u.user_name}</span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-3 tabular-nums shrink-0">
-                              <span className="font-semibold">{formatTokens(u.usage.total_tokens, compact)}</span>
-                              <span className="text-[12px] font-semibold text-[var(--fg)] w-12 text-right">
-                                {formatPercent(u.share)}
-                              </span>
-                              {u.estimated_cost !== null && (
-                                <span className="text-[12px] font-medium text-[var(--accent)] w-16 text-right">
-                                  {formatCurrency(u.estimated_cost, detail.pool.cost_currency)}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+              {(() => {
+                const wq = detail.pool.weekly_quota ?? null;
+                const useWeeklyContext =
+                  range === 'week' && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+                const wkParticipantById = new Map<number | null, WeeklyQuotaParticipant>();
+                for (const wp of wq?.participants ?? []) {
+                  wkParticipantById.set(wp.user_id, wp);
+                }
+                const fairShare = computeFairShareReference(
+                  Math.max(detail.pool.participant_count, wq?.participants.length ?? 0)
+                );
+                const overallUsedPct =
+                  useWeeklyContext && wq?.overall_used_fraction != null
+                    ? Math.min(Math.max(wq.overall_used_fraction * 100, 0), 100)
+                    : null;
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-[12.5px] font-semibold text-[var(--secondary)]">
+                          池内使用人消耗{detail.pool.monthly_cost ? '与本池 AA 分摊' : ''}
+                        </h4>
+                        {!useWeeklyContext && (
+                          <span className="text-[11px] text-[var(--faint)]">
+                            所选区间已消耗构成（非额度上限）
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3">
+                        {useWeeklyContext && <FairShareLegendBadge fairShare={fairShare} />}
+                        {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
+                          <span className="text-[12px] text-[var(--muted)] tabular-nums">
+                            本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {detail.user_breakdown.length === 0 ? (
+                      <div className="text-[12px] text-[var(--faint)] py-3">当前范围内无使用记录</div>
+                    ) : (
+                      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+                        {detail.user_breakdown.map((u) => {
+                          const wkP = wkParticipantById.get(u.user_id ?? null);
+                          const hasWeeklyQuotaShare = useWeeklyContext && wkP?.share_of_weekly_quota != null;
+                          const showWeighted =
+                            detail.pool.cost_split_mode === 'weighted_usage' &&
+                            u.cost_share !== undefined &&
+                            Math.abs(u.cost_share - u.share) > 0.005;
+                          return (
                             <div
-                              className="h-full rounded-full"
-                              style={{
-                                width: `${Math.min(Math.max(u.share * 100, u.usage.total_tokens > 0 ? 1.5 : 0), 100)}%`,
-                                backgroundColor: memberColorVar(u.user_color),
-                              }}
-                            />
-                          </div>
-                          {showWeighted && (
-                            <div className="text-[11px] text-[var(--faint)] text-right tabular-nums">
-                              加权分摊占比 {formatPercent(u.cost_share)}
+                              key={u.user_id ?? 'unassigned'}
+                              className="px-3.5 py-2.5 space-y-1.5 text-[12.5px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: memberColorVar(u.user_color) }}
+                                  />
+                                  {u.user_id !== null && onSelectUser ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onSelectUser(u.user_id!)}
+                                      className="font-medium text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
+                                    >
+                                      {u.user_name}
+                                    </button>
+                                  ) : (
+                                    <span className="font-medium text-[var(--fg)] truncate">{u.user_name}</span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums shrink-0">
+                                  <span className="font-semibold">{formatTokens(u.usage.total_tokens, compact)}</span>
+                                  {hasWeeklyQuotaShare && wkP ? (
+                                    <>
+                                      <span className="text-[12px] font-semibold text-[var(--fg)]">
+                                        占整周 {formatQuotaPercent(wkP.share_of_weekly_quota)}
+                                      </span>
+                                      <span className="text-[11px] text-[var(--muted)]">
+                                        占已用 {formatPercent(u.share)}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="text-[12px] font-semibold text-[var(--fg)]">
+                                      占已用 {formatPercent(u.share)}
+                                    </span>
+                                  )}
+                                  {u.estimated_cost !== null && (
+                                    <span className="text-[12px] font-medium text-[var(--accent)]">
+                                      {formatCurrency(u.estimated_cost, detail.pool.cost_currency)}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {hasWeeklyQuotaShare && wkP ? (
+                                <div
+                                  className="relative py-[2px]"
+                                  title={`${u.user_name}：占整周额度 ${formatQuotaPercent(wkP.share_of_weekly_quota)}（占已用 ${formatPercent(u.share)}${fairShare ? ` · ${fairShare.label}` : ''}）`}
+                                >
+                                  <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
+                                    {overallUsedPct !== null && overallUsedPct > 0 && (
+                                      <div
+                                        className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
+                                        style={{ width: `${overallUsedPct}%` }}
+                                      />
+                                    )}
+                                    <div
+                                      className="h-full rounded-full relative"
+                                      style={{
+                                        width: `${Math.min(
+                                          Math.max(
+                                            (wkP.share_of_weekly_quota ?? 0) * 100,
+                                            (wkP.share_of_weekly_quota ?? 0) > 0 ? 0.8 : 0
+                                          ),
+                                          100
+                                        )}%`,
+                                        backgroundColor: memberColorVar(u.user_color),
+                                      }}
+                                    />
+                                  </div>
+                                  <FairShareTick fairShare={fairShare} />
+                                </div>
+                              ) : (
+                                <div className="h-1.5 w-full overflow-hidden" title="所选区间已消耗占比（非额度上限）">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${Math.min(Math.max(u.share * 100, u.usage.total_tokens > 0 ? 1.5 : 0), 100)}%`,
+                                      backgroundColor: memberColorVar(u.user_color),
+                                    }}
+                                  />
+                                </div>
+                              )}
+                              {showWeighted && (
+                                <div className="text-[11px] text-[var(--faint)] text-right tabular-nums">
+                                  加权分摊占比 {formatPercent(u.cost_share)}
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()}
 
               {/* Primary + Family Sub-Accounts */}
               <div className="space-y-2.5">

@@ -26,10 +26,12 @@ import {
   planTypeLabel,
   relativeTime,
 } from '../lib/format';
+import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { QuotaChargeStrip, type ChargeSource } from './QuotaCharge';
 import { AnimatedNumber } from './ui/AnimatedNumber';
+import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
 
 interface ViewerDashboardProps {
   data: ViewerPersonalDashboardResponse;
@@ -81,6 +83,11 @@ export function ViewerDashboard({
         name: sub.pool_name,
         color: sub.pool_color,
         planType: sub.plan_type,
+        participantCount: Math.max(
+          sub.participant_count,
+          sub.participants.length,
+          sub.weekly_quota?.participants.length ?? 0
+        ),
         weeklyQuota: sub.weekly_quota,
         liveQuota: sub.live_quota,
         quotaWeekly: sub.quota_weekly,
@@ -431,8 +438,11 @@ export function ViewerDashboard({
                 useWeekly && wk?.overall_used_fraction !== null && wk?.overall_used_fraction !== undefined
                   ? Math.max(0, Math.min(100, wk.overall_used_fraction * 100))
                   : null;
-              const displayedParticipantCount =
-                useWeekly && wkParticipants.length > 0 ? wkParticipants.length : sub.participants.length;
+              const displayedParticipantCount = Math.max(
+                sub.participant_count,
+                useWeekly && wkParticipants.length > 0 ? wkParticipants.length : sub.participants.length
+              );
+              const fairShare = computeFairShareReference(displayedParticipantCount);
 
               return (
                 <article key={sub.pool_id} className="panel-card overflow-hidden anim-rise" style={{ ['--i' as string]: 3 }}>
@@ -467,18 +477,21 @@ export function ViewerDashboard({
                       </p>
                     </div>
 
-                    {/* Highlight: My Share of Used + My Weekly Quota Share */}
+                    {/* Highlight: My Share of Full Weekly Quota (primary) + Share of Used (secondary) */}
                     <div className="flex items-center gap-4 sm:text-right tabular-nums shrink-0 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/35 px-3.5 py-2">
                       <div>
                         <div className="text-[11px] text-[var(--muted)]">
-                          {useWeekly ? '本周我占已用' : '当期我占'}
+                          {useWeekly && myQuotaShare !== null ? '本周我占整周额度' : '本期占已用'}
                         </div>
                         <div className="text-[20px] leading-tight font-semibold text-[var(--accent)]">
-                          {formatPercent(myDisplayedShare)}
+                          {useWeekly && myQuotaShare !== null
+                            ? formatQuotaPercent(myQuotaShare)
+                            : formatPercent(myDisplayedShare)}
                         </div>
-                        {myQuotaShare !== null && (
+                        {useWeekly && myQuotaShare !== null && (
                           <div className="text-[11px] text-[var(--muted)]">
-                            占整周额度 {formatPercent(myQuotaShare)}
+                            占已用 {formatPercent(myDisplayedShare)}
+                            {fairShare ? ` · ${fairShare.label}` : ''}
                           </div>
                         )}
                       </div>
@@ -516,14 +529,16 @@ export function ViewerDashboard({
                         costCurrency={sub.cost_currency}
                         compact={compact}
                         nowMs={nowMs}
+                        participantCount={displayedParticipantCount}
                         showSourceEmail={false}
                       />
                     )}
 
                     {/* Co-sharers Breakdown Table */}
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
                         <span>同车成员</span>
+                        {useWeekly && <FairShareLegendBadge fairShare={fairShare} />}
                       </div>
                       <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
                         {(useWeekly && wkParticipants.length > 0
@@ -568,20 +583,34 @@ export function ViewerDashboard({
                                       >
                                         {formatTokens(p.cycle_tokens, compact)}
                                       </span>
-                                      <span
-                                        className={`font-semibold ${
-                                          p.is_self
-                                            ? 'text-[var(--accent)]'
-                                            : p.cycle_tokens > 0
-                                            ? 'text-[var(--fg)]'
-                                            : 'text-[var(--faint)]'
-                                        }`}
-                                      >
-                                        占已用 {formatPercent(p.share_of_used)}
-                                      </span>
-                                      {p.share_of_weekly_quota !== null && (
-                                        <span className="text-[11px] text-[var(--muted)]">
-                                          整周 {formatPercent(p.share_of_weekly_quota)}
+                                      {p.share_of_weekly_quota !== null ? (
+                                        <>
+                                          <span
+                                            className={`font-semibold ${
+                                              p.is_self
+                                                ? 'text-[var(--accent)]'
+                                                : p.cycle_tokens > 0
+                                                ? 'text-[var(--fg)]'
+                                                : 'text-[var(--faint)]'
+                                            }`}
+                                          >
+                                            占整周 {formatQuotaPercent(p.share_of_weekly_quota)}
+                                          </span>
+                                          <span className="text-[11px] text-[var(--muted)]">
+                                            占已用 {formatPercent(p.share_of_used)}
+                                          </span>
+                                        </>
+                                      ) : (
+                                        <span
+                                          className={`font-semibold ${
+                                            p.is_self
+                                              ? 'text-[var(--accent)]'
+                                              : p.cycle_tokens > 0
+                                              ? 'text-[var(--fg)]'
+                                              : 'text-[var(--faint)]'
+                                          }`}
+                                        >
+                                          占已用 {formatPercent(p.share_of_used)}
                                         </span>
                                       )}
                                       {p.cycle_api_cost_usd > 0 && (
@@ -596,20 +625,30 @@ export function ViewerDashboard({
                                       )}
                                     </div>
                                   </div>
-                                  <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
-                                    {overallUsedPct !== null && overallUsedPct > 0 && (
+                                  <div
+                                    className="relative py-[2px]"
+                                    title={
+                                      p.share_of_weekly_quota !== null
+                                        ? `${p.user_name}：占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)}（占已用 ${formatPercent(p.share_of_used)}${fairShare ? ` · ${fairShare.label}` : ''}）`
+                                        : `${p.user_name}：占本周已用 ${formatPercent(p.share_of_used)}`
+                                    }
+                                  >
+                                    <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
+                                      {overallUsedPct !== null && overallUsedPct > 0 && (
+                                        <div
+                                          className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
+                                          style={{ width: `${overallUsedPct}%` }}
+                                        />
+                                      )}
                                       <div
-                                        className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
-                                        style={{ width: `${overallUsedPct}%` }}
+                                        className="h-full rounded-full relative transition-all duration-300"
+                                        style={{
+                                          width: `${barPct}%`,
+                                          backgroundColor: participantColor,
+                                        }}
                                       />
-                                    )}
-                                    <div
-                                      className="h-full rounded-full relative transition-all duration-300"
-                                      style={{
-                                        width: `${barPct}%`,
-                                        backgroundColor: participantColor,
-                                      }}
-                                    />
+                                    </div>
+                                    {p.share_of_weekly_quota !== null && <FairShareTick fairShare={fairShare} />}
                                   </div>
                                 </div>
                               );
@@ -664,7 +703,7 @@ export function ViewerDashboard({
                                             : 'text-[var(--faint)]'
                                         }`}
                                       >
-                                        {formatPercent(p.share)}
+                                        占已用 {formatPercent(p.share)}
                                       </span>
                                       {showMonthlyCost && p.estimated_cost !== null && (
                                         <span className="text-[12px] font-medium text-[var(--secondary)]">
@@ -673,7 +712,7 @@ export function ViewerDashboard({
                                       )}
                                     </div>
                                   </div>
-                                  <div className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden">
+                                  <div className="h-1.5 w-full overflow-hidden" title="本期已消耗占比（非额度上限）">
                                     <div
                                       className="h-full rounded-full transition-all duration-300"
                                       style={{ width: `${pSharePct}%`, backgroundColor: participantColor }}

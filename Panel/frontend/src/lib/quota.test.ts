@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_QUOTA_RULE_LIMIT,
+  computeFairShareReference,
   formatDurationZh,
+  formatQuotaPercent,
   parseTokenLimitInput,
   projectBurn,
   shortFamilyLabel,
@@ -75,5 +77,41 @@ describe('parseTokenLimitInput', () => {
     expect(parseTokenLimitInput('abc')).toBeNull();
     expect(parseTokenLimitInput('9000000000000001')).toBeNull();
     expect(parseTokenLimitInput('10000000B')).toBeNull();
+  });
+});
+
+describe('computeFairShareReference & formatQuotaPercent', () => {
+  it('computes fair share references only for >= 2 participants', () => {
+    expect(computeFairShareReference(null)).toBeNull();
+    expect(computeFairShareReference(undefined)).toBeNull();
+    expect(computeFairShareReference(0)).toBeNull();
+    expect(computeFairShareReference(1)).toBeNull();
+
+    expect(computeFairShareReference(2)).toEqual({
+      participantCount: 2,
+      fraction: 0.5,
+      pct: 50,
+      pctText: '50%',
+      label: '人均 50%',
+    });
+    expect(computeFairShareReference(3)).toEqual({
+      participantCount: 3,
+      fraction: 1 / 3,
+      pct: (1 / 3) * 100,
+      pctText: '33.3%',
+      label: '人均 33.3%',
+    });
+    expect(computeFairShareReference(4)?.pctText).toBe('25%');
+    expect(computeFairShareReference(5)?.pctText).toBe('20%');
+  });
+
+  it('formats full-quota ratios with <1% / <0.1% precision bounds', () => {
+    expect(formatQuotaPercent(null)).toBe('—');
+    expect(formatQuotaPercent(undefined)).toBe('—');
+    expect(formatQuotaPercent(0, 0)).toBe('0%');
+    expect(formatQuotaPercent(0.004, 0)).toBe('<1%');
+    expect(formatQuotaPercent(0.004, 1)).toBe('0.4%');
+    expect(formatQuotaPercent(0.0004, 1)).toBe('<0.1%');
+    expect(formatQuotaPercent(0.082, 0)).toBe('8%');
   });
 });

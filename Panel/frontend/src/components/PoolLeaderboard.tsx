@@ -4,6 +4,7 @@ import type {
   PoolOverviewItem,
   PoolPlanType,
   QuotaStatus,
+  RangeKey,
   UnassignedPoolSummary,
   ViewMode,
 } from '../types/api';
@@ -16,7 +17,9 @@ import {
   memberColorVar,
   planTypeLabel,
 } from '../lib/format';
+import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { useFlip } from '../lib/motion';
+import { FairShareTick } from './ui/FairShareTick';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { ViewModeToggle } from './MemberLeaderboard';
 
@@ -27,6 +30,7 @@ interface PoolLeaderboardProps {
   unassignedPool: UnassignedPoolSummary | null;
   userCount: number;
   viewMode: ViewMode;
+  range: RangeKey;
   compact: boolean;
   nowMs: number;
   onViewModeChange: (mode: ViewMode) => void;
@@ -78,6 +82,7 @@ export function PoolLeaderboard({
   unassignedPool,
   userCount,
   viewMode,
+  range,
   compact,
   onViewModeChange,
   onSelectPool,
@@ -207,6 +212,17 @@ export function PoolLeaderboard({
               pool.quota_monthly?.level === 'exceeded';
             const members = pool.user_breakdown.filter((u) => u.usage.total_tokens > 0);
             const hasCost = pool.monthly_cost !== null && pool.monthly_cost > 0;
+            const wq = pool.weekly_quota ?? null;
+            const useWeeklyBar =
+              range === 'week' && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+            const fairShare = computeFairShareReference(
+              Math.max(pool.participant_count, wq?.participants.length ?? 0)
+            );
+            const weeklyRemainingFrac =
+              wq?.has_weekly_quota && wq.overall_remaining_fraction !== null && wq.overall_remaining_fraction !== undefined
+                ? wq.overall_remaining_fraction
+                : null;
+            const weeklyRemainingPctInt = weeklyRemainingFrac !== null ? Math.round(weeklyRemainingFrac * 100) : null;
 
             return (
               <div key={pool.id} data-flip-key={pool.id} className="bg-[var(--card)]">
@@ -276,66 +292,173 @@ export function PoolLeaderboard({
                                 ? `${formatCurrency(pool.monthly_cost, pool.cost_currency)}/月 · ${
                                     pool.active_participant_count > 0 ? `${pool.active_participant_count} 人分摊` : '当期闲置'
                                   }`
-                                : `占全组 ${formatPercent(pool.share)}`}
+                                : `占本期已用 ${formatPercent(pool.share)}`}
                             </div>
                           </div>
                           <ChevronRight className="w-4 h-4 mt-1 text-[var(--faint)] transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-[var(--fg)]" />
                         </div>
                       </div>
 
-                      {/* Who drew from this pool in the selected range */}
-                      <div
-                        className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex gap-[2px]"
-                        title="池内各使用人在所选时间范围的消耗占比"
-                      >
-                        {members.length > 0
-                          ? members.map((u) => (
-                              <div
-                                key={u.user_id ?? 'unassigned'}
-                                className="h-full first:rounded-l-full last:rounded-r-full fill-transition"
-                                style={{ width: `${u.share * 100}%`, backgroundColor: memberColorVar(u.user_color) }}
-                                title={`${u.user_name}：${formatPercent(u.share)}（${formatExact(u.usage.total_tokens)} Token）`}
-                              />
-                            ))
-                          : total > 0 && <div className="h-full w-full rounded-full" style={{ backgroundColor: colorCss }} />}
-                      </div>
+                      {/* Weekly quota progress bar (in week view with weekly quota) or range consumption composition bar */}
+                      {useWeeklyBar && wq ? (
+                        (() => {
+                          const usedFrac = Math.max(0, Math.min(1, wq.overall_used_fraction ?? 0));
+                          const usedPct = usedFrac > 0 ? Math.min(Math.max(usedFrac * 100, 1), 100) : 0;
+                          const wkSegments = wq.participants.filter((p) => p.cycle_tokens > 0 && p.share_of_used > 0);
+                          return (
+                            <div
+                              className="relative py-[2px]"
+                              title={`本周全池已用 ${formatQuotaPercent(usedFrac)}，剩余 ${formatQuotaPercent(wq.overall_remaining_fraction)}${fairShare ? ` · ${fairShare.label}` : ''}`}
+                            >
+                              <div className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex">
+                                {usedPct > 0 && (
+                                  <div
+                                    className="h-full flex gap-[1.5px] overflow-hidden rounded-full fill-transition"
+                                    style={{ width: `${usedPct}%` }}
+                                  >
+                                    {wkSegments.length > 0 ? (
+                                      wkSegments.map((p) => (
+                                        <div
+                                          key={p.user_id ?? 'unassigned'}
+                                          className="h-full first:rounded-l-full last:rounded-r-full fill-transition"
+                                          style={{
+                                            width: `${p.share_of_used * 100}%`,
+                                            backgroundColor: memberColorVar(p.user_color),
+                                          }}
+                                          title={`${p.user_name}：占整周 ${formatQuotaPercent(p.share_of_weekly_quota)}（占已用 ${formatPercent(p.share_of_used)} · ${formatExact(p.cycle_tokens)} Token）`}
+                                        />
+                                      ))
+                                    ) : (
+                                      <div className="h-full w-full rounded-full" style={{ backgroundColor: colorCss }} />
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <FairShareTick fairShare={fairShare} />
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div
+                          className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex gap-[2px]"
+                          title="池内各使用人在所选时间范围的已消耗构成（非总额度）"
+                        >
+                          {members.length > 0
+                            ? members.map((u) => (
+                                <div
+                                  key={u.user_id ?? 'unassigned'}
+                                  className="h-full first:rounded-l-full last:rounded-r-full fill-transition"
+                                  style={{ width: `${u.share * 100}%`, backgroundColor: memberColorVar(u.user_color) }}
+                                  title={`${u.user_name}：占本期已用 ${formatPercent(u.share)}（${formatExact(u.usage.total_tokens)} Token）`}
+                                />
+                              ))
+                            : total > 0 && <div className="h-full w-full rounded-full" style={{ backgroundColor: colorCss }} />}
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {pool.user_breakdown.map((u) => {
-                          const content = (
-                            <>
-                              <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: memberColorVar(u.user_color) }} />
-                              <span>{u.user_name}</span>
-                              <span className={u.usage.total_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
-                                {formatPercent(u.share, 0)}
-                              </span>
-                              {u.estimated_cost !== null && hasCost && (
-                                <span className="text-[var(--accent)] font-medium">{formatCurrency(u.estimated_cost, pool.cost_currency)}</span>
-                              )}
-                            </>
-                          );
-                          return u.user_id !== null && onSelectUser ? (
-                            <button
-                              key={u.user_id}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectUser(u.user_id!);
-                              }}
-                              className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
-                            >
-                              {content}
-                            </button>
-                          ) : (
-                            <span
-                              key={u.user_id ?? 'unassigned'}
-                              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
-                            >
-                              {content}
-                            </span>
-                          );
-                        })}
+                        {useWeeklyBar && wq && wq.participants.length > 0
+                          ? wq.participants.map((p) => {
+                              const breakdownUser = pool.user_breakdown.find((u) => u.user_id === p.user_id);
+                              const chipCost =
+                                hasCost && breakdownUser && breakdownUser.estimated_cost !== null
+                                  ? breakdownUser.estimated_cost
+                                  : null;
+                              const chipTitle = `${p.user_name}：占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)} · 占本周已用 ${formatPercent(p.share_of_used)} · ${formatExact(p.cycle_tokens)} Token${
+                                chipCost !== null ? ` · 预计 AA ${formatCurrency(chipCost, pool.cost_currency)}` : ''
+                              }`;
+                              const content = (
+                                <>
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{ backgroundColor: memberColorVar(p.user_color) }}
+                                  />
+                                  <span>{p.user_name}</span>
+                                  <span className={p.cycle_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
+                                    占整周 {formatQuotaPercent(p.share_of_weekly_quota, 0)}
+                                  </span>
+                                  {chipCost !== null && (
+                                    <span className="text-[var(--accent)] font-medium">
+                                      {formatCurrency(chipCost, pool.cost_currency)}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                              return p.user_id !== null && onSelectUser ? (
+                                <button
+                                  key={p.user_id}
+                                  type="button"
+                                  title={chipTitle}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectUser(p.user_id!);
+                                  }}
+                                  className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
+                                >
+                                  {content}
+                                </button>
+                              ) : (
+                                <span
+                                  key={p.user_id ?? 'unassigned'}
+                                  title={chipTitle}
+                                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
+                                >
+                                  {content}
+                                </span>
+                              );
+                            })
+                          : pool.user_breakdown.map((u) => {
+                              const chipTitle = `${u.user_name}：占本期已用 ${formatPercent(u.share)} · ${formatExact(u.usage.total_tokens)} Token`;
+                              const content = (
+                                <>
+                                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: memberColorVar(u.user_color) }} />
+                                  <span>{u.user_name}</span>
+                                  <span className={u.usage.total_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
+                                    占已用 {formatPercent(u.share, 0)}
+                                  </span>
+                                  {u.estimated_cost !== null && hasCost && (
+                                    <span className="text-[var(--accent)] font-medium">{formatCurrency(u.estimated_cost, pool.cost_currency)}</span>
+                                  )}
+                                </>
+                              );
+                              return u.user_id !== null && onSelectUser ? (
+                                <button
+                                  key={u.user_id}
+                                  type="button"
+                                  title={chipTitle}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectUser(u.user_id!);
+                                  }}
+                                  className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
+                                >
+                                  {content}
+                                </button>
+                              ) : (
+                                <span
+                                  key={u.user_id ?? 'unassigned'}
+                                  title={chipTitle}
+                                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
+                                >
+                                  {content}
+                                </span>
+                              );
+                            })}
                         <span className="flex-1" />
+                        {weeklyRemainingFrac !== null && weeklyRemainingPctInt !== null && (
+                          <span
+                            className={`inline-flex items-center gap-1 h-6 px-2 rounded-full border text-[12px] font-medium tabular-nums ${
+                              weeklyRemainingPctInt <= 20
+                                ? 'border-[var(--red)]/40 bg-[var(--red-soft)] text-[var(--red)]'
+                                : weeklyRemainingPctInt <= 40
+                                ? 'border-[var(--amber)]/40 bg-[var(--amber-soft)] text-[var(--amber)]'
+                                : 'border-[var(--green)]/35 bg-[var(--green-soft)] text-[var(--green)]'
+                            }`}
+                            title={`当前周额度综合剩余 ${formatQuotaPercent(weeklyRemainingFrac)}（已用 ${formatQuotaPercent(wq?.overall_used_fraction)}）`}
+                          >
+                            周余 {formatQuotaPercent(weeklyRemainingFrac, 0)}
+                          </span>
+                        )}
                         <WindowMetricPill label="近 5h" tokens={pool.tokens_5h} quota={pool.quota_5h} compact={compact} />
                         <WindowMetricPill label="本周" tokens={pool.tokens_week} quota={pool.quota_weekly} compact={compact} />
                       </div>
@@ -438,7 +561,7 @@ export function PoolLeaderboard({
                     <div className="text-[15px] font-semibold text-[var(--fg)]">
                       {formatTokens(unassignedPool.usage.total_tokens, compact)}
                     </div>
-                    <div className="text-[12px] text-[var(--muted)]">占全组 {formatPercent(unassignedPool.share)}</div>
+                    <div className="text-[12px] text-[var(--muted)]">占本期已用 {formatPercent(unassignedPool.share)}</div>
                   </div>
                   <button
                     type="button"

@@ -805,6 +805,22 @@ def _build_pool_weekly_breakdown(
     }
 
 
+def _extract_user_weekly_quota_fields(
+    weekly_quota: dict[str, Any] | None,
+    user_id: int,
+) -> tuple[float | None, float | None, float | None]:
+    if not weekly_quota or not weekly_quota.get("has_weekly_quota"):
+        return None, None, None
+    used_frac = weekly_quota.get("overall_used_fraction")
+    rem_frac = weekly_quota.get("overall_remaining_fraction")
+    if used_frac is None:
+        return None, None, None
+    for participant in weekly_quota.get("participants") or []:
+        if participant.get("user_id") == user_id:
+            return participant.get("share_of_weekly_quota"), used_frac, rem_frac
+    return 0.0, used_frac, rem_frac
+
+
 @dataclass
 class _AggTotals:
     input_tokens: int = 0
@@ -1769,6 +1785,7 @@ def build_overview(
 
     # Format Subscription Pools list.
     pool_items: list[dict[str, Any]] = []
+    pool_weekly_by_id: dict[int, dict[str, Any]] = {}
     for p in visible_pool_rows:
         pid = int(p["id"])
         plan_type = str(p["plan_type"])
@@ -1874,6 +1891,7 @@ def build_overview(
             current=current,
             tz=tz,
         )
+        pool_weekly_by_id[pid] = p_weekly_quota
         pool_items.append(
             {
                 "id": pid,
@@ -2094,6 +2112,9 @@ def build_overview(
             p_est_cost: float | None = None
             if m_cost is not None and m_cost > 0 and pool_tot > 0:
                 p_est_cost = pool_cost_maps.get(pid, {}).get(uid, 0.0)
+            wk_share, wk_used_frac, wk_rem_frac = _extract_user_weekly_quota_fields(
+                pool_weekly_by_id.get(pid), uid
+            )
             u_pools.append(
                 {
                     "pool_id": pid,
@@ -2106,6 +2127,9 @@ def build_overview(
                     "pool_share": pool_share,
                     "pool_cost_share": pool_cost_share,
                     "share_of_user": share_of_user,
+                    "weekly_quota_share": wk_share,
+                    "pool_weekly_used_fraction": wk_used_frac,
+                    "pool_weekly_remaining_fraction": wk_rem_frac,
                     "estimated_cost": p_est_cost,
                     "cost_currency": str(prow["cost_currency"]),
                     "cost_split_mode": split_mode,
@@ -2131,6 +2155,9 @@ def build_overview(
                     "pool_cost_share": un_pool_share,
                     "share_of_user": round(unassigned_u_agg.total_tokens / u_agg.total_tokens, 6)
                     if u_agg.total_tokens > 0 else 0.0,
+                    "weekly_quota_share": None,
+                    "pool_weekly_used_fraction": None,
+                    "pool_weekly_remaining_fraction": None,
                     "estimated_cost": None,
                     "cost_currency": effective_cost_currency,
                     "cost_split_mode": global_split_mode,
@@ -2355,7 +2382,7 @@ def build_user_detail(
     visible_pool_ids = {int(p["id"]) for p in all_pool_rows if not bool(p["is_hidden"]) or is_admin}
     account_by_id = {
         int(a["id"]): a
-        for a in conn.execute(f"SELECT {_ACCOUNT_BASE_COLS} FROM accounts").fetchall()
+        for a in conn.execute(f"SELECT {_ACCOUNT_QUOTA_COLS} FROM accounts").fetchall()
     }
     account_to_pool_key = {0: "unassigned"}
     for aid, acc in account_by_id.items():
@@ -2500,7 +2527,7 @@ def build_user_detail(
     full_pool_participants: dict[int, set[int | None]] = {pid: set() for pid in linked_pool_ids}
 
     if linked_pool_ids:
-        all_users_map = {int(u["id"]): u for u in conn.execute("SELECT id, is_hidden FROM users").fetchall()}
+        all_users_map = {int(u["id"]): u for u in conn.execute("SELECT id, name, color, is_hidden FROM users").fetchall()}
         visible_uids_for_pool = {uid for uid, u in all_users_map.items() if not bool(u["is_hidden"])}
         visible_uids_for_pool.add(user_id)
         all_devs_for_pool = conn.execute(
@@ -2587,6 +2614,27 @@ def build_user_detail(
             if est_cost > 0:
                 user_costs_by_currency[curr] = round(user_costs_by_currency[curr] + est_cost, 2)
 
+        p_accounts = [
+            acc for acc in account_by_id.values()
+            if acc["pool_id"] is not None and int(acc["pool_id"]) == pid
+        ]
+        p_live_quota = _select_pool_live_quota(p_accounts, current=current, tz=tz, is_admin=is_admin)
+        p_weekly_quota = _build_pool_weekly_breakdown(
+            conn,
+            pool_row=prow,
+            pool_account_ids=[int(a["id"]) for a in p_accounts],
+            live_quota=p_live_quota,
+            allowed_devices=pool_allowed_devs,
+            device_to_user_id=pool_dev_to_uid,
+            user_by_id=all_users_map,
+            participant_user_ids={uid_k for uid_k in full_pool_participants[pid] if uid_k is not None},
+            viewer_user_id=None,
+            source_filter="all",
+            current=current,
+            tz=tz,
+        )
+        wk_share, wk_used_frac, wk_rem_frac = _extract_user_weekly_quota_fields(p_weekly_quota, user_id)
+
         pool_breakdown.append(
             {
                 "pool_id": pid,
@@ -2599,6 +2647,9 @@ def build_user_detail(
                 "pool_share": pool_share,
                 "pool_cost_share": pool_cost_share,
                 "share_of_user": share_of_user,
+                "weekly_quota_share": wk_share,
+                "pool_weekly_used_fraction": wk_used_frac,
+                "pool_weekly_remaining_fraction": wk_rem_frac,
                 "estimated_cost": est_cost,
                 "cost_currency": curr,
                 "cost_split_mode": split_mode,
@@ -2623,6 +2674,9 @@ def build_user_detail(
                 "pool_share": share_of_user,
                 "pool_cost_share": share_of_user,
                 "share_of_user": share_of_user,
+                "weekly_quota_share": None,
+                "pool_weekly_used_fraction": None,
+                "pool_weekly_remaining_fraction": None,
                 "estimated_cost": None,
                 "cost_currency": str(settings_row["cost_currency"]),
                 "cost_split_mode": str(settings_row["cost_split_mode"] or "total_tokens"),

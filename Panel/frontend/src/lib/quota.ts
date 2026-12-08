@@ -88,3 +88,47 @@ export function formatDurationZh(seconds: number | null | undefined): string {
   const remHours = hours % 24;
   return remHours > 0 ? `${days}天${remHours}小时` : `${days}天`;
 }
+
+export interface FairShareReference {
+  participantCount: number;
+  fraction: number;
+  pct: number;
+  pctText: string;
+  label: string;
+}
+
+/**
+ * Compute per-capita fair-share reference (`100% / N`) for a shared pool.
+ * Returns null for single-user or invalid participant counts (< 2).
+ */
+export function computeFairShareReference(
+  participantCount: number | null | undefined
+): FairShareReference | null {
+  if (!participantCount || !Number.isFinite(participantCount) || participantCount < 2) {
+    return null;
+  }
+  const count = Math.floor(participantCount);
+  if (count < 2) return null;
+  const fraction = 1 / count;
+  const pct = fraction * 100;
+  const pctText = Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+  return {
+    participantCount: count,
+    fraction,
+    pct,
+    pctText,
+    label: `人均 ${pctText}`,
+  };
+}
+
+/**
+ * Format a full-quota share ratio (e.g. `share_of_quota` / `share_of_weekly_quota`),
+ * preserving `<1%` at `digits = 0` and `<0.1%` at `digits = 1` for tiny positive slices.
+ */
+export function formatQuotaPercent(ratio: number | null | undefined, digits = 1): string {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '—';
+  const pct = ratio * 100;
+  if (digits === 0 && pct > 0 && pct < 1) return '<1%';
+  if (digits === 1 && pct > 0 && pct < 0.1) return '<0.1%';
+  return `${pct.toFixed(digits)}%`;
+}

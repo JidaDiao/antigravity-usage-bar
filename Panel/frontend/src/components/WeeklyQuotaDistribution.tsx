@@ -23,7 +23,9 @@ import {
   memberColorVar,
   relativeTime,
 } from '../lib/format';
+import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { groupLiveQuotaBuckets } from './LiveQuotaPanel';
+import { FairShareTick } from './ui/FairShareTick';
 
 export interface LiveBucketTiming {
   isExpired: boolean;
@@ -133,6 +135,7 @@ interface WeeklyQuotaDistributionProps {
   costCurrency: CostCurrency;
   compact: boolean;
   nowMs: number;
+  participantCount?: number;
   showSourceEmail?: boolean;
   onSelectUser?: (userId: number) => void;
 }
@@ -144,10 +147,14 @@ export function WeeklyQuotaDistribution({
   costCurrency,
   compact,
   nowMs,
+  participantCount,
   showSourceEmail = false,
   onSelectUser,
 }: WeeklyQuotaDistributionProps) {
   const [show5h, setShow5h] = useState(false);
+  const fairShare = computeFairShareReference(
+    Math.max(participantCount ?? 0, weeklyQuota.participants.length)
+  );
 
   // Consolidate 5h buckets (handles legacy 7-row snapshots cleanly when expanded)
   const fiveHourDisplayBuckets: Array<{
@@ -209,9 +216,14 @@ export function WeeklyQuotaDistribution({
         <>
           {/* Header row */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--secondary)]">
+            <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--secondary)]">
               <TrendingUp className="w-3.5 h-3.5 text-[var(--accent)]" />
               <span>周额度</span>
+              {fairShare && (
+                <span className="text-[11px] font-normal text-[var(--faint)]">
+                  · {fairShare.participantCount} 人同拼 · 虚线为人均参考 {fairShare.pctText}
+                </span>
+              )}
             </div>
             {weeklyQuota.observed_at && (
               <span className="text-[11px] text-[var(--faint)] tabular-nums">
@@ -279,45 +291,48 @@ export function WeeklyQuotaDistribution({
                   </div>
 
                   {/* Signature 100%-wide Weekly Bar: colored used segments + gray remaining */}
-                  <div
-                    className="h-3 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative flex"
-                    title={
-                      timing.isExpired
-                        ? `${bucket.label} 周窗口已重置`
-                        : `${bucket.label}：已用 ${usedPctLabel}，剩余 ${remPctLabel}`
-                    }
-                  >
-                    {layout.usedWidthPct > 0 && (
-                      <div
-                        className="h-full flex overflow-hidden transition-all duration-300"
-                        style={{
-                          width: `${layout.usedWidthPct}%`,
-                          borderTopLeftRadius: '9999px',
-                          borderBottomLeftRadius: '9999px',
-                          borderTopRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
-                          borderBottomRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
-                        }}
-                      >
-                        {layout.unattributed ? (
-                          <div
-                            className="h-full w-full bg-[var(--accent)]/45"
-                            title={`已用 ${usedPctLabel}（暂缺对应模型上报日志，未细分到成员）`}
-                          />
-                        ) : (
-                          layout.segments.map((seg) => (
+                  <div className="relative py-[2px]">
+                    <div
+                      className="h-3 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative flex"
+                      title={
+                        timing.isExpired
+                          ? `${bucket.label} 周窗口已重置`
+                          : `${bucket.label}：已用 ${usedPctLabel}，剩余 ${remPctLabel}${fairShare ? `（${fairShare.label}）` : ''}`
+                      }
+                    >
+                      {layout.usedWidthPct > 0 && (
+                        <div
+                          className="h-full flex overflow-hidden transition-all duration-300"
+                          style={{
+                            width: `${layout.usedWidthPct}%`,
+                            borderTopLeftRadius: '9999px',
+                            borderBottomLeftRadius: '9999px',
+                            borderTopRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
+                            borderBottomRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
+                          }}
+                        >
+                          {layout.unattributed ? (
                             <div
-                              key={seg.key}
-                              className="h-full border-r border-[var(--card)]/75 last:border-r-0 transition-all duration-300"
-                              style={{
-                                width: `${seg.widthPctInsideUsed}%`,
-                                backgroundColor: memberColorVar(seg.userColor),
-                              }}
-                              title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占已用 ${formatPercent(seg.shareOfUsed)} · 占整周 ${formatPercent(seg.shareOfQuota)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
+                              className="h-full w-full bg-[var(--accent)]/45"
+                              title={`已用 ${usedPctLabel}（暂缺对应模型上报日志，未细分到成员）`}
                             />
-                          ))
-                        )}
-                      </div>
-                    )}
+                          ) : (
+                            layout.segments.map((seg) => (
+                              <div
+                                key={seg.key}
+                                className="h-full border-r border-[var(--card)]/75 last:border-r-0 transition-all duration-300"
+                                style={{
+                                  width: `${seg.widthPctInsideUsed}%`,
+                                  backgroundColor: memberColorVar(seg.userColor),
+                                }}
+                                title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占整周 ${formatQuotaPercent(seg.shareOfQuota)} · 占已用 ${formatPercent(seg.shareOfUsed)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
+                              />
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!timing.isExpired && <FairShareTick fairShare={fairShare} />}
                   </div>
 
                   {/* Per-user colored legend chips for this weekly bucket */}
@@ -338,11 +353,11 @@ export function WeeklyQuotaDistribution({
                                 我
                               </span>
                             )}
-                            <span className={seg.isSelf ? 'font-semibold text-[var(--accent)]' : 'font-medium text-[var(--fg)]'}>
-                              占已用 {formatPercent(seg.shareOfUsed)}
+                            <span className={seg.isSelf ? 'font-semibold text-[var(--accent)]' : 'font-semibold text-[var(--fg)]'}>
+                              占整周 {formatQuotaPercent(seg.shareOfQuota)}
                             </span>
                             <span className="text-[var(--faint)]">
-                              (整周 {formatPercent(seg.shareOfQuota)} · {formatTokens(seg.tokens, compact)})
+                              (占已用 {formatPercent(seg.shareOfUsed)} · {formatTokens(seg.tokens, compact)})
                             </span>
                           </>
                         );

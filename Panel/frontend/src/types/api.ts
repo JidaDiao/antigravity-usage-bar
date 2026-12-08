@@ -197,6 +197,9 @@ export interface UserPoolBadge {
   pool_share: number;
   pool_cost_share: number;
   share_of_user: number;
+  weekly_quota_share?: number | null;
+  pool_weekly_used_fraction?: number | null;
+  pool_weekly_remaining_fraction?: number | null;
   estimated_cost: number | null;
   cost_currency: CostCurrency;
   cost_split_mode: CostSplitMode;

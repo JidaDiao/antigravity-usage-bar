@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
+import pytest
 
 from tests.conftest import date_offset, make_payload
 
@@ -1527,6 +1528,152 @@ def test_rolling_24h_range_across_endpoints(client: TestClient):
     assert my_24h["range"]["key"] == "24h"
     assert my_24h["overall"]["total_tokens"] == 600_000
     assert len(my_24h["series"]["buckets"]) == 24
+
+
+def test_user_pool_badge_weekly_quota_fields_parity(client: TestClient):
+    now = datetime.now(TZ)
+    today = date_offset(0)
+    obs = (now - timedelta(minutes=2)).isoformat(timespec="seconds")
+    reset_active = (now + timedelta(days=4)).isoformat(timespec="seconds")
+    reset_expired = (now - timedelta(hours=2)).isoformat(timespec="seconds")
+
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    u_active = client.post("/api/admin/users", json={"name": "主力", "color": "indigo"}).json()["id"]
+    u_zero = client.post("/api/admin/users", json={"name": "零用量", "color": "sky"}).json()["id"]
+
+    p_active = client.post(
+        "/api/admin/pools",
+        json={"name": "周限活跃池", "plan_type": "ultra_5x", "monthly_cost": 100.0, "cost_currency": "USD"},
+    ).json()["id"]
+    p_no_wk = client.post(
+        "/api/admin/pools",
+        json={"name": "无周限池", "plan_type": "pro", "monthly_cost": 20.0, "cost_currency": "USD"},
+    ).json()["id"]
+    p_expired = client.post(
+        "/api/admin/pools",
+        json={"name": "已过期周限池", "plan_type": "ultra", "monthly_cost": 50.0, "cost_currency": "USD"},
+    ).json()["id"]
+
+    client.post("/api/admin/accounts", json={"email": "act1@gmail.com", "role": "primary", "pool_id": p_active, "default_user_id": u_active})
+    client.post("/api/admin/accounts", json={"email": "act2@gmail.com", "role": "family_member", "pool_id": p_active, "default_user_id": u_zero})
+    client.post("/api/admin/accounts", json={"email": "nowk@gmail.com", "role": "primary", "pool_id": p_no_wk, "default_user_id": u_active})
+    client.post("/api/admin/accounts", json={"email": "exp@gmail.com", "role": "primary", "pool_id": p_expired, "default_user_id": u_active})
+
+    def push(dev: str, email: str, tok: int, quota: dict | None = None):
+        payload = make_payload(
+            device_id=dev,
+            email=email,
+            daily_buckets=[
+                {
+                    "date": today,
+                    "model": "gemini-2.5-pro",
+                    "display_name": "Gemini 2.5 Pro",
+                    "source": "App",
+                    "input_tokens": tok // 2,
+                    "output_tokens": tok // 4,
+                    "cache_read_tokens": tok - tok // 2 - tok // 4,
+                    "total_tokens": tok,
+                    "cache_share": 0.33,
+                    "responses": 5,
+                    "tool_calls": 5,
+                }
+            ],
+            hourly_buckets=[],
+        )
+        if quota is not None:
+            payload["member"]["primary_account"]["quota"] = quota
+            payload["member"]["accounts"][0]["quota"] = quota
+        assert client.post("/api/v1/usage/push", json=payload, headers=AUTH_HEADER).status_code == 200
+
+    # Pool active: 10% used (90% remaining), u_active uses 100% of used -> weekly_quota_share == 0.1
+    push(
+        "dev-act-1",
+        "act1@gmail.com",
+        100_000,
+        {
+            "observed_at": obs,
+            "source": "quota_summary",
+            "buckets": [
+                {
+                    "bucket_id": "gemini:weekly",
+                    "label": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": reset_active,
+                }
+            ],
+        },
+    )
+    # Pool without weekly quota (5h only)
+    push(
+        "dev-nowk",
+        "nowk@gmail.com",
+        50_000,
+        {
+            "observed_at": obs,
+            "source": "live",
+            "buckets": [
+                {
+                    "bucket_id": "gemini:5h",
+                    "label": "Gemini Models",
+                    "window": "5h",
+                    "remaining_fraction": 0.80,
+                    "reset_time": reset_active,
+                }
+            ],
+        },
+    )
+    # Pool with expired weekly bucket
+    push(
+        "dev-exp",
+        "exp@gmail.com",
+        50_000,
+        {
+            "observed_at": obs,
+            "source": "quota_summary",
+            "buckets": [
+                {
+                    "bucket_id": "gemini:weekly",
+                    "label": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.50,
+                    "reset_time": reset_expired,
+                }
+            ],
+        },
+    )
+
+    assert client.patch("/api/admin/devices/dev-act-1", json={"user_id": u_active}).status_code == 200
+    assert client.patch("/api/admin/devices/dev-nowk", json={"user_id": u_active}).status_code == 200
+    assert client.patch("/api/admin/devices/dev-exp", json={"user_id": u_active}).status_code == 200
+
+    ov = client.get("/api/dashboard/overview?range=week").json()
+    ov_users = {u["id"]: u for u in ov["users"]}
+
+    for uid in (u_active, u_zero):
+        ov_pools = {p["pool_id"]: p for p in ov_users[uid]["pools"]}
+        det = client.get(f"/api/dashboard/users/{uid}?range=week").json()
+        det_pools = {p["pool_id"]: p for p in det["pools"]}
+        assert set(ov_pools.keys()) == set(det_pools.keys())
+        for pid in ov_pools:
+            for key in ("weekly_quota_share", "pool_weekly_used_fraction", "pool_weekly_remaining_fraction"):
+                assert ov_pools[pid][key] == det_pools[pid][key]
+
+    act_pools = {p["pool_id"]: p for p in ov_users[u_active]["pools"]}
+    assert act_pools[p_active]["weekly_quota_share"] == pytest.approx(0.1, abs=1e-4)
+    assert act_pools[p_active]["pool_weekly_used_fraction"] == pytest.approx(0.1, abs=1e-4)
+    assert act_pools[p_active]["pool_weekly_remaining_fraction"] == pytest.approx(0.9, abs=1e-4)
+    assert act_pools[p_no_wk]["weekly_quota_share"] is None
+    assert act_pools[p_no_wk]["pool_weekly_used_fraction"] is None
+    assert act_pools[p_no_wk]["pool_weekly_remaining_fraction"] is None
+    assert act_pools[p_expired]["weekly_quota_share"] is None
+    assert act_pools[p_expired]["pool_weekly_used_fraction"] is None
+    assert act_pools[p_expired]["pool_weekly_remaining_fraction"] is None
+
+    zero_pools = {p["pool_id"]: p for p in ov_users[u_zero]["pools"]}
+    assert zero_pools[p_active]["weekly_quota_share"] == 0.0
+    assert zero_pools[p_active]["pool_weekly_used_fraction"] == pytest.approx(0.1, abs=1e-4)
+    assert zero_pools[p_active]["pool_weekly_remaining_fraction"] == pytest.approx(0.9, abs=1e-4)
 
 
 
