@@ -402,7 +402,7 @@ struct RemoteSyncSettingsSection: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 if isSettingsVisible {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                    TimelineView(.periodic(from: .now, by: remoteSync.isInRetryOrOfflineState ? 5 : 30)) { context in
                         statusSummary(now: context.date)
                     }
                 } else {
@@ -492,7 +492,32 @@ struct RemoteSyncSettingsSection: View {
                     .monospacedDigit()
             }
 
-        case .failed(let message, let at, _):
+        case .waitingForNetwork(let lastError, _):
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(palette.amber).frame(width: 6, height: 6)
+                    Text("等待网络连接")
+                        .foregroundStyle(palette.amber)
+                }
+                .font(.system(size: 12))
+                if let lastSuccess = remoteSync.lastSuccessAt {
+                    Text("上次成功：\(relativeTime(lastSuccess, now: now)) · 网络恢复后自动重试")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let lastError, !lastError.isEmpty {
+                    Text("网络恢复后将自动重连（\(lastError)）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("网络恢复后将自动重连")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                }
+            }
+
+        case .failed(let message, let at, let isAuthError):
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Circle().fill(palette.red).frame(width: 6, height: 6)
@@ -504,6 +529,14 @@ struct RemoteSyncSettingsSection: View {
                     .font(.system(size: 11))
                     .foregroundStyle(palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                if remoteSync.config.enabled && draftCanPush, let nextRetry = remoteSync.nextRetryAt {
+                    let waitText = retryCountdownText(until: nextRetry, now: now)
+                    Text(isAuthError ? "请检查 Token · \(waitText)自动重试" : "\(waitText)自动重试（已连续失败 \(remoteSync.consecutiveFailures) 次）")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.faint)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -625,11 +658,10 @@ struct RemoteSyncSettingsSection: View {
         focusedField = nil
         if let raw = NSPasteboard.general.string(forType: .string),
            let parsed = try? RemoteSyncImportParser.parse(raw) {
-            remoteSync.applyImport(parsed, triggerPush: true)
-            syncDraftsFromConfig()
+            remoteSync.stageExternalImport(parsed)
             showImportBox = false
             importInputText = ""
-            showTransientFeedback(isError: false, message: "已从剪贴板导入 \(parsed.endpointHostSummary)，正在推送验证…")
+            showTransientFeedback(isError: false, message: "已识别剪贴板中的 \(parsed.endpointHostSummary) 配置，请确认后导入")
             return
         }
         withAnimation(Motion.ease(0.22)) {
@@ -917,5 +949,13 @@ struct RemoteSyncSettingsSection: View {
         if seconds < 3600 { return "\(seconds / 60) 分钟前" }
         if seconds < 86_400 { return "\(seconds / 3600) 小时前" }
         return "\(seconds / 86_400) 天前"
+    }
+
+    private func retryCountdownText(until target: Date, now: Date) -> String {
+        let seconds = Int(ceil(target.timeIntervalSince(now)))
+        if seconds <= 5 { return "即将" }
+        if seconds < 60 { return "约 \(seconds) 秒后" }
+        if seconds < 3600 { return "约 \(max(1, (seconds + 30) / 60)) 分钟后" }
+        return "约 \(max(1, seconds / 3600)) 小时后"
     }
 }

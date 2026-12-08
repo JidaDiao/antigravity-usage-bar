@@ -145,21 +145,38 @@ final class UsageStore {
 
     func start() {
         guard pollingTask == nil else { return }
-        pollingTask = Task { [weak self] in
-            while let self, !Task.isCancelled {
-                await self.refresh()
-                // Keep live 5s polling while the popover is open; back off to 30s in the background.
-                let interval: Duration = self.isPanelVisible ? .seconds(5) : .seconds(30)
-                try? await Task.sleep(for: interval)
-            }
-        }
+        startPolling(immediateRefresh: true)
     }
 
     func setPanelVisible(_ visible: Bool) {
-        let becameVisible = visible && !isPanelVisible
+        guard visible != isPanelVisible else { return }
         isPanelVisible = visible
-        if becameVisible {
+        if pollingTask != nil {
+            pollingTask?.cancel()
+            pollingTask = nil
+            startPolling(immediateRefresh: visible)
+        } else if visible {
             Task { await refresh() }
+        }
+    }
+
+    private func startPolling(immediateRefresh: Bool) {
+        pollingTask = Task { [weak self] in
+            var shouldRefreshImmediately = immediateRefresh
+            while !Task.isCancelled {
+                let interval: Duration
+                do {
+                    guard let self else { break }
+                    if shouldRefreshImmediately {
+                        await self.refresh()
+                    }
+                    shouldRefreshImmediately = true
+                    guard !Task.isCancelled else { break }
+                    // Keep live 5s polling while the popover is open; back off to 30s in the background.
+                    interval = self.isPanelVisible ? .seconds(5) : .seconds(30)
+                }
+                try? await Task.sleep(for: interval)
+            }
         }
     }
 

@@ -645,6 +645,39 @@ final class UpdateTests: XCTestCase {
         )
         XCTAssertNotEqual(failure.status, 0)
         XCTAssertEqual(try String(contentsOf: targetApp.appending(path: "version.txt"), encoding: .utf8), "v1.1.0")
+
+        // Elevated inline script syntax check + symlinked log file protection check.
+        let syntaxCheck = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-n", "-c", UpdateInstaller.elevatedHelperScriptBody]
+        )
+        XCTAssertEqual(syntaxCheck.status, 0, syntaxCheck.stderrString)
+
+        let secretTarget = root.appending(path: "secret.txt")
+        try Data("do-not-clobber".utf8).write(to: secretTarget)
+        let symlinkLog = root.appending(path: "symlink.log")
+        try FileManager.default.createSymbolicLink(at: symlinkLog, withDestinationURL: secretTarget)
+
+        let symlinkWorkDir = root.appending(path: "work-symlink", directoryHint: .isDirectory)
+        let symlinkStaged = symlinkWorkDir.appending(path: "staged/Antigravity Usage Bar.app", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: symlinkStaged, withIntermediateDirectories: true)
+        try Data("v1.2.0".utf8).write(to: symlinkStaged.appending(path: "version.txt"))
+        let symlinkScript = try UpdateInstaller.writeHelperScript(in: symlinkWorkDir)
+        let symlinkSwap = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: [
+                symlinkScript.path(percentEncoded: false),
+                "0",
+                symlinkStaged.path(percentEncoded: false),
+                targetApp.path(percentEncoded: false),
+                symlinkWorkDir.path(percentEncoded: false),
+                String(getuid()),
+                symlinkLog.path(percentEncoded: false),
+                "skip",
+            ]
+        )
+        XCTAssertEqual(symlinkSwap.status, 0, symlinkSwap.stderrString)
+        XCTAssertEqual(try String(contentsOf: secretTarget, encoding: .utf8), "do-not-clobber")
     }
 
     // MARK: - Helpers

@@ -1045,9 +1045,429 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertNotNil(warnRes.policyDecodeWarning)
     }
 
+    // MARK: - Network Awareness, Sleep/Wake & Transient Backoff
+
+    func testBackoffTransientVsPermanentAndFailureKindAndLoopback() {
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 1, failureKind: .transient), 15)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 2, failureKind: .transient), 30)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 3, failureKind: .transient), 60)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 4, failureKind: .transient), 120)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 5, failureKind: .transient), 300)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 6, failureKind: .transient), 600)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 7, failureKind: .transient), 900)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 20, failureKind: .transient), 900)
+
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 1, failureKind: .permanent), 10 * 60)
+        XCTAssertEqual(RemoteSyncBackoff.delaySeconds(intervalMinutes: 5, consecutiveFailures: 4, failureKind: .permanent), 60 * 60)
+
+        XCTAssertEqual(RemoteSyncError.network("timeout").failureKind, .transient)
+        XCTAssertEqual(RemoteSyncError.httpError(statusCode: 502, detail: nil).failureKind, .transient)
+        XCTAssertEqual(RemoteSyncError.httpError(statusCode: 408, detail: nil).failureKind, .transient)
+        XCTAssertEqual(RemoteSyncError.httpError(statusCode: 429, detail: nil).failureKind, .transient)
+        XCTAssertEqual(RemoteSyncError.httpError(statusCode: 400, detail: nil).failureKind, .permanent)
+        XCTAssertEqual(RemoteSyncError.unauthorized(statusCode: 401, detail: nil).failureKind, .permanent)
+        XCTAssertEqual(RemoteSyncError.redirectBlocked(statusCode: 302).failureKind, .permanent)
+        XCTAssertEqual(RemoteSyncError.invalidEndpoint("bad").failureKind, .permanent)
+        XCTAssertEqual(RemoteSyncError.invalidToken("bad").failureKind, .permanent)
+        XCTAssertEqual(RemoteSyncError.encoding("bad").failureKind, .permanent)
+
+        XCTAssertTrue(RemoteSyncURLValidator.isLoopbackEndpoint("http://localhost:8080/push"))
+        XCTAssertTrue(RemoteSyncURLValidator.isLoopbackEndpoint("http://127.0.0.1:8080/push"))
+        XCTAssertTrue(RemoteSyncURLValidator.isLoopbackEndpoint("http://127.1.2.3/push"))
+        XCTAssertTrue(RemoteSyncURLValidator.isLoopbackEndpoint("http://[::1]:8080/push"))
+        XCTAssertTrue(RemoteSyncURLValidator.isLoopbackEndpoint("http://panel.localhost/push"))
+        XCTAssertFalse(RemoteSyncURLValidator.isLoopbackEndpoint("https://panel.example.com/push"))
+        XCTAssertFalse(RemoteSyncURLValidator.isLoopbackEndpoint("not a url"))
+    }
+
+    func testManagerNetworkOfflineRecoverySwitchAndWake() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-net-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+
+        let statusLock = OSAllocatedUnfairLock<Int>(initialState: 200)
+        let requestCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        MockRemoteSyncURLProtocol.handlerLock.withLock {
+            $0 = { request, _ in
+                requestCountLock.withLock { $0 += 1 }
+                let code = statusLock.withLock { $0 }
+                let body = code == 200 ? Data(#"{"ok":true}"#.utf8) : Data(#"{"message":"upstream down"}"#.utf8)
+                return (HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            }
+        }
+
+        let monitor = await MainActor.run { MockConnectivityMonitor() }
+        let clockLock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_767_312_000))
+        let manager = await MainActor.run {
+            RemoteSyncManager(
+                configStore: store,
+                client: RemoteSyncClient(session: makeMockSession()),
+                deviceInfo: RemoteDeviceInfo(
+                    hostname: "MacBook", platform: "macos", osVersion: "15.4",
+                    arch: "arm64", clientKind: "macos-app", clientVersion: "1.4.1"
+                ),
+                connectivityMonitor: monitor,
+                networkRecoveryDebounce: .milliseconds(20),
+                wakeRecoveryDelay: .milliseconds(20),
+                nowProvider: { clockLock.withLock { $0 } }
+            )
+        }
+
+        await MainActor.run {
+            manager.updateConfig {
+                $0.enabled = true
+                $0.endpointURL = "https://panel.example.com/api/v1/usage/push"
+                $0.intervalMinutes = 5
+            }
+            manager.start()
+        }
+
+        // 1. Offline: pauses scheduling, enters .waitingForNetwork, clears nextRetryAt, keeps consecutiveFailures == 0
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: false, isConstrained: false, isExpensive: false, fingerprint: "offline"))
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        await MainActor.run {
+            if case .waitingForNetwork = manager.phase {
+                // expected
+            } else {
+                XCTFail("Expected .waitingForNetwork, got \(manager.phase)")
+            }
+            XCTAssertNil(manager.nextRetryAt)
+            XCTAssertEqual(manager.consecutiveFailures, 0)
+            XCTAssertEqual(requestCountLock.withLock { $0 }, 0)
+        }
+
+        // 2. Come online: triggers debounced recovery push -> .succeeded
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: false, fingerprint: "wifi-home"))
+        }
+        try await waitUntil(timeout: .seconds(2)) {
+            await MainActor.run {
+                if case .succeeded = manager.phase { return true }
+                return false
+            }
+        }
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 1)
+
+        // 3. Startup/manual failure schedules short transient retry (15s) and populates nextRetryAt
+        statusLock.withLock { $0 = 502 }
+        let failedManual = await manager.performPush(trigger: .manual, refreshLocal: false)
+        XCTAssertFalse(failedManual)
+        await MainActor.run {
+            XCTAssertEqual(manager.consecutiveFailures, 1)
+            XCTAssertEqual(manager.lastFailureKind, .transient)
+            let retryAt = try? XCTUnwrap(manager.nextRetryAt)
+            let now = clockLock.withLock { $0 }
+            XCTAssertEqual(retryAt?.timeIntervalSince(now) ?? -1, 15, accuracy: 0.5)
+        }
+
+        // 4. Switch network (Wi-Fi -> Hotspot/VPN) while failed cancels backoff and immediately recovers
+        statusLock.withLock { $0 = 200 }
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: true, fingerprint: "hotspot-vpn"))
+        }
+        try await waitUntil(timeout: .seconds(2)) {
+            await MainActor.run {
+                if case .succeeded = manager.phase, manager.consecutiveFailures == 0 { return true }
+                return false
+            }
+        }
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 3)
+
+        // 5. System wake while overdue triggers automatic recovery push
+        clockLock.withLock { $0 = $0.addingTimeInterval(600) }
+        await MainActor.run {
+            monitor.emitWake()
+        }
+        try await waitUntil(timeout: .seconds(2)) {
+            requestCountLock.withLock { $0 } >= 4
+        }
+
+        // 6. Loopback endpoint stays reachable even when monitor reports offline
+        await MainActor.run {
+            manager.updateConfig {
+                $0.endpointURL = "http://127.0.0.1:8080/api/v1/usage/push"
+            }
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: false, isConstrained: false, isExpensive: false, fingerprint: "offline-again"))
+            XCTAssertTrue(manager.isEffectiveNetworkReachable)
+            manager.stop()
+        }
+    }
+
+    func testManagerCancelsHungInFlightPushOnNetworkSwitch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-hung-push-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+
+        let attemptLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        MockRemoteSyncURLProtocol.handlerLock.withLock {
+            $0 = { request, _ in
+                let count = attemptLock.withLock { n -> Int in
+                    n += 1
+                    return n
+                }
+                if count == 1 {
+                    // Simulate a slow/hung first push via refreshBeforePush cancellation or slow response.
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (resp, Data(#"{"ok":true}"#.utf8))
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data(#"{"ok":true}"#.utf8))
+            }
+        }
+
+        let monitor = await MainActor.run { MockConnectivityMonitor() }
+        let manager = await MainActor.run {
+            RemoteSyncManager(
+                configStore: store,
+                client: RemoteSyncClient(session: makeMockSession()),
+                connectivityMonitor: monitor,
+                networkRecoveryDebounce: .milliseconds(20),
+                wakeRecoveryDelay: .milliseconds(20)
+            )
+        }
+
+        let firstStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let firstCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let refreshCallCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        await MainActor.run {
+            manager.refreshBeforePush = { _ in
+                let call = refreshCallCount.withLock { n -> Int in
+                    n += 1
+                    return n
+                }
+                if call == 1 {
+                    firstStarted.withLock { $0 = true }
+                    do {
+                        try await Task.sleep(for: .seconds(10))
+                    } catch {
+                        firstCancelled.withLock { $0 = true }
+                    }
+                }
+            }
+            manager.updateConfig {
+                $0.enabled = true
+                $0.endpointURL = "https://panel.example.com/api/v1/usage/push"
+                $0.intervalMinutes = 5
+            }
+            manager.start()
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: false, fingerprint: "wifi-1"))
+        }
+
+        let hungTask = Task { @MainActor in
+            await manager.performPush(trigger: .manual, refreshLocal: true)
+        }
+        try await waitUntil(timeout: .seconds(1)) {
+            firstStarted.withLock { $0 }
+        }
+
+        // Switching networks while the push is hung must cancel the hung push and recover on the new network.
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: true, fingerprint: "hotspot-2"))
+        }
+
+        let firstResult = await hungTask.value
+        XCTAssertFalse(firstResult)
+        XCTAssertTrue(firstCancelled.withLock { $0 })
+
+        try await waitUntil(timeout: .seconds(2)) {
+            await MainActor.run {
+                if case .succeeded = manager.phase { return true }
+                return false
+            }
+        }
+        XCTAssertEqual(attemptLock.withLock { $0 }, 1)
+        await MainActor.run { manager.stop() }
+    }
+
+    func testPermanentAuthFailureDoesNotBypassBackoffOnNetworkSwitch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-401-backoff-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+
+        let requestCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        MockRemoteSyncURLProtocol.handlerLock.withLock {
+            $0 = { request, _ in
+                requestCountLock.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data(#"{"error":"invalid token"}"#.utf8))
+            }
+        }
+
+        let monitor = await MainActor.run { MockConnectivityMonitor() }
+        let manager = await MainActor.run {
+            RemoteSyncManager(
+                configStore: store,
+                client: RemoteSyncClient(session: makeMockSession()),
+                connectivityMonitor: monitor,
+                networkRecoveryDebounce: .milliseconds(20),
+                wakeRecoveryDelay: .milliseconds(20)
+            )
+        }
+
+        await MainActor.run {
+            manager.updateConfig {
+                $0.enabled = true
+                $0.endpointURL = "https://panel.example.com/api/v1/usage/push"
+                $0.token = "bad-token"
+                $0.intervalMinutes = 5
+            }
+            manager.start()
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: false, fingerprint: "wifi-1"))
+        }
+
+        let ok = await manager.performPush(trigger: .manual, refreshLocal: false)
+        XCTAssertFalse(ok)
+        await MainActor.run {
+            XCTAssertEqual(manager.lastFailureKind, .permanent)
+            XCTAssertEqual(manager.consecutiveFailures, 1)
+        }
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 1)
+
+        // Wi-Fi flap / wake while online must NOT trigger an immediate retry for 401 permanent failure.
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: true, fingerprint: "hotspot-2"))
+            monitor.emitWake()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 1)
+        await MainActor.run {
+            XCTAssertEqual(manager.consecutiveFailures, 1)
+            manager.stop()
+        }
+    }
+
+    func testColdStartDefersStartupPushUntilInitialNetworkSnapshot() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-cold-start-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+
+        let requestCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        MockRemoteSyncURLProtocol.handlerLock.withLock {
+            $0 = { request, _ in
+                requestCountLock.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data(#"{"ok":true}"#.utf8))
+            }
+        }
+
+        let monitor = await MainActor.run { MockConnectivityMonitor() }
+        let manager = await MainActor.run {
+            RemoteSyncManager(
+                configStore: store,
+                client: RemoteSyncClient(session: makeMockSession()),
+                connectivityMonitor: monitor,
+                networkRecoveryDebounce: .milliseconds(20),
+                wakeRecoveryDelay: .milliseconds(20)
+            )
+        }
+
+        let dummySnapshot = UsageSnapshot(reports: [:], fileCount: 0, readFailures: 0)
+        await MainActor.run {
+            manager.updateConfig {
+                $0.enabled = true
+                $0.endpointURL = "https://panel.example.com/api/v1/usage/push"
+            }
+            manager.start()
+            manager.updateObservedData(snapshot: dummySnapshot, accounts: nil)
+            // Must defer startup push until initial network snapshot arrives.
+            XCTAssertFalse(manager.isPushing)
+        }
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 0)
+
+        // First network snapshot arrives reachable -> triggers deferred startup push.
+        await MainActor.run {
+            monitor.emitNetwork(RemoteSyncNetworkSnapshot(isReachable: true, isConstrained: false, isExpensive: false, fingerprint: "wifi-1"))
+        }
+        try await waitUntil(timeout: .seconds(2)) {
+            await MainActor.run {
+                if case .succeeded = manager.phase { return true }
+                return false
+            }
+        }
+        XCTAssertEqual(requestCountLock.withLock { $0 }, 1)
+        await MainActor.run { manager.stop() }
+    }
+
+    func testStageExternalImportStagesConfigWithoutImmediateApply() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-stage-import-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "remote-sync.json"))
+        let manager = RemoteSyncManager(configStore: store, client: RemoteSyncClient(session: makeMockSession()))
+
+        let parsed = try RemoteSyncImportParser.parse(
+            "agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&token=tok_clipboard&interval=10&enable=1"
+        )
+        manager.stageExternalImport(parsed)
+
+        XCTAssertEqual(manager.pendingExternalImport, parsed)
+        XCTAssertNil(manager.pendingExternalImportError)
+        XCTAssertEqual(manager.config.endpointURL, "")
+        XCTAssertFalse(manager.config.enabled)
+
+        manager.applyImport(parsed, triggerPush: false)
+        XCTAssertNil(manager.pendingExternalImport)
+        XCTAssertEqual(manager.config.endpointURL, "https://panel.example.com/api/v1/usage/push")
+        XCTAssertTrue(manager.config.enabled)
+    }
+
+    func testQuotaGuardInstallerRejectsDirectoryAsScript() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-guard-dirscript-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let guardDir = dir.appending(path: "antigravity-usage", directoryHint: .isDirectory)
+        let hooksURL = dir.appending(path: "config/hooks.json")
+        let paths = QuotaGuardPaths(guardDir: guardDir, hooksFileURL: hooksURL)
+        try FileManager.default.createDirectory(at: paths.scriptFileURL, withIntermediateDirectories: true)
+
+        let installer = QuotaGuardInstaller(paths: paths)
+        let status = installer.loadStatus()
+        XCTAssertFalse(status.scriptInstalled)
+    }
+
+    private func waitUntil(timeout: Duration, condition: @escaping @Sendable () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTFail("Condition not met within \(timeout)")
+    }
+
     private func makeMockSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockRemoteSyncURLProtocol.self]
         return URLSession(configuration: cfg)
+    }
+}
+
+@MainActor
+private final class MockConnectivityMonitor: RemoteSyncConnectivityMonitoring {
+    private var onNetworkChange: (@MainActor (RemoteSyncNetworkSnapshot) -> Void)?
+    private var onSystemWake: (@MainActor () -> Void)?
+
+    func start(
+        onNetworkChange: @escaping @MainActor (RemoteSyncNetworkSnapshot) -> Void,
+        onSystemWake: @escaping @MainActor () -> Void
+    ) {
+        self.onNetworkChange = onNetworkChange
+        self.onSystemWake = onSystemWake
+    }
+
+    func stop() {
+        onNetworkChange = nil
+        onSystemWake = nil
+    }
+
+    func emitNetwork(_ snapshot: RemoteSyncNetworkSnapshot) {
+        onNetworkChange?(snapshot)
+    }
+
+    func emitWake() {
+        onSystemWake?()
     }
 }

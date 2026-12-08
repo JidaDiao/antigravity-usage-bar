@@ -16,7 +16,11 @@ actor TranscriptScanner {
 
     private struct CachedTranscript {
         let stamp: FileStamp
-        let parsed: ParsedTranscript
+        let inode: UInt64
+        let device: UInt64
+        let parsedByteOffset: UInt64
+        let responses: [UsageResponse]
+        let userInputs: [UsageUserInput]
     }
 
     private static let skippedDirectories: Set<String> = [".git", "node_modules"]
@@ -52,12 +56,11 @@ actor TranscriptScanner {
             }
 
             do {
-                let data = try read(file.url, matching: stamp)
-                nextCache[file] = CachedTranscript(
-                    stamp: stamp,
-                    parsed: TranscriptParser.parseTranscript(data, source: file.source, sessionID: file.sessionID)
-                )
-                changed = true
+                let result = try readIncremental(file, stamp: stamp, previous: previous)
+                nextCache[file] = result.cached
+                if result.didMutateData {
+                    changed = true
+                }
             } catch {
                 // Retry on the next poll and keep the last complete snapshot of this file in the meantime.
                 nextCache[file] = previous
@@ -74,8 +77,8 @@ actor TranscriptScanner {
         previousHour = hour
         previousFailures = failures
 
-        let responses = cache.values.flatMap(\.parsed.responses)
-        let userInputs = cache.values.flatMap(\.parsed.userInputs)
+        let responses = cache.values.flatMap(\.responses)
+        let userInputs = cache.values.flatMap(\.userInputs)
         let reports = Dictionary(uniqueKeysWithValues: UsageRange.allCases.map { range in
             (
                 range,
@@ -95,8 +98,8 @@ actor TranscriptScanner {
     /// ensuring `generated_at` and sliding 48h/90d windows never go stale during idle periods
     /// while avoiding aggregation work when remote push is disabled.
     func remoteUsage(now: Date = .now) -> RemoteUsageData {
-        let responses = cache.values.flatMap(\.parsed.responses)
-        let userInputs = cache.values.flatMap(\.parsed.userInputs)
+        let responses = cache.values.flatMap(\.responses)
+        let userInputs = cache.values.flatMap(\.userInputs)
         return RemoteUsageBuilder.build(
             responses: responses,
             userInputs: userInputs,
@@ -191,22 +194,77 @@ actor TranscriptScanner {
         return url.deletingLastPathComponent().lastPathComponent
     }
 
-    private func read(_ url: URL, matching stamp: FileStamp) throws -> Data {
-        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+    private func readIncremental(
+        _ file: Transcript,
+        stamp: FileStamp,
+        previous: CachedTranscript?
+    ) throws -> (cached: CachedTranscript, didMutateData: Bool) {
+        let descriptor = file.url.withUnsafeFileSystemRepresentation { path in
             path.map { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) } ?? -1
         }
         guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
-        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? file.close() }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
 
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, FileStamp(info) == stamp else {
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             throw CocoaError(.fileReadUnknown)
         }
-        let data = try file.readToEnd() ?? Data()
-        guard fstat(descriptor, &info) == 0, FileStamp(info) == stamp else {
-            throw CocoaError(.fileReadUnknown)
+
+        let inode = UInt64(info.st_ino)
+        let device = UInt64(bitPattern: Int64(info.st_dev))
+        let fileSize = info.st_size >= 0 ? UInt64(info.st_size) : 0
+
+        let canTail: Bool
+        let startOffset: UInt64
+        if let previous,
+           previous.inode == inode,
+           previous.device == device,
+           fileSize > previous.parsedByteOffset {
+            canTail = true
+            startOffset = previous.parsedByteOffset
+            if startOffset > 0 {
+                guard startOffset <= UInt64(off_t.max),
+                      lseek(descriptor, off_t(startOffset), SEEK_SET) >= 0 else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+            }
+        } else {
+            canTail = false
+            startOffset = 0
         }
-        return data
+
+        let data = try handle.readToEnd() ?? Data()
+        let (parsed, consumedBytes) = TranscriptParser.parseTranscriptWithConsumedBytes(
+            data,
+            source: file.source,
+            sessionID: file.sessionID
+        )
+        let nextOffset = startOffset + UInt64(consumedBytes)
+
+        let responses: [UsageResponse]
+        let userInputs: [UsageUserInput]
+        let didMutateData: Bool
+        if canTail, let previous {
+            responses = previous.responses + parsed.responses
+            userInputs = previous.userInputs + parsed.userInputs
+            didMutateData = !parsed.responses.isEmpty || !parsed.userInputs.isEmpty
+        } else {
+            responses = parsed.responses
+            userInputs = parsed.userInputs
+            didMutateData = previous == nil
+                || responses != previous?.responses
+                || userInputs != previous?.userInputs
+        }
+
+        let cached = CachedTranscript(
+            stamp: stamp,
+            inode: inode,
+            device: device,
+            parsedByteOffset: nextOffset,
+            responses: responses,
+            userInputs: userInputs
+        )
+        return (cached, didMutateData)
     }
 }

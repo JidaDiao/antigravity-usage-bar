@@ -1,11 +1,114 @@
+import AppKit
+import Darwin
 import Foundation
+import Network
 import Observation
 
 enum RemoteSyncPhase: Equatable, Sendable {
     case idle
     case pushing
     case succeeded(at: Date, statusCode: Int)
+    case waitingForNetwork(lastError: String?, since: Date)
     case failed(message: String, at: Date, isAuthError: Bool)
+}
+
+struct RemoteSyncNetworkSnapshot: Equatable, Sendable {
+    let isReachable: Bool
+    let isConstrained: Bool
+    let isExpensive: Bool
+    let fingerprint: String
+
+    nonisolated static func from(path: NWPath) -> RemoteSyncNetworkSnapshot {
+        let interfaces = path.availableInterfaces
+            .map { "\($0.name):\(interfaceTypeName($0.type))" }
+            .sorted()
+            .joined(separator: ",")
+        let gateways = path.gateways
+            .map { String(describing: $0) }
+            .sorted()
+            .joined(separator: ",")
+        let statusName: String
+        switch path.status {
+        case .satisfied:
+            statusName = "satisfied"
+        case .unsatisfied:
+            statusName = "unsatisfied"
+        case .requiresConnection:
+            statusName = "requiresConnection"
+        @unknown default:
+            statusName = "unknown"
+        }
+        let fingerprint = "\(statusName)|if=\(interfaces)|gw=\(gateways)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|dns=\(path.supportsDNS)"
+        return RemoteSyncNetworkSnapshot(
+            isReachable: path.status == .satisfied,
+            isConstrained: path.isConstrained,
+            isExpensive: path.isExpensive,
+            fingerprint: fingerprint
+        )
+    }
+
+    nonisolated private static func interfaceTypeName(_ type: NWInterface.InterfaceType) -> String {
+        switch type {
+        case .wifi: return "wifi"
+        case .wiredEthernet: return "ethernet"
+        case .cellular: return "cellular"
+        case .loopback: return "loopback"
+        case .other: return "other"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
+@MainActor
+protocol RemoteSyncConnectivityMonitoring: AnyObject {
+    func start(
+        onNetworkChange: @escaping @MainActor (RemoteSyncNetworkSnapshot) -> Void,
+        onSystemWake: @escaping @MainActor () -> Void
+    )
+    func stop()
+}
+
+@MainActor
+final class SystemRemoteSyncConnectivityMonitor: RemoteSyncConnectivityMonitoring {
+    private let queue = DispatchQueue(label: "com.antigravity.usagebar.network-monitor", qos: .utility)
+    private var monitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
+
+    func start(
+        onNetworkChange: @escaping @MainActor (RemoteSyncNetworkSnapshot) -> Void,
+        onSystemWake: @escaping @MainActor () -> Void
+    ) {
+        stop()
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            let snapshot = RemoteSyncNetworkSnapshot.from(path: path)
+            Task { @MainActor in
+                onNetworkChange(snapshot)
+            }
+        }
+        monitor.start(queue: queue)
+        self.monitor = monitor
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                onSystemWake()
+            }
+        }
+    }
+
+    func stop() {
+        monitor?.cancel()
+        monitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
 }
 
 @MainActor
@@ -18,19 +121,40 @@ final class RemoteSyncManager {
     private let guardInstaller: QuotaGuardInstaller
     private let nowProvider: @Sendable () -> Date
 
+    private struct TriggerFileStamp: Comparable, Equatable, Sendable {
+        let seconds: Int
+        let nanoseconds: Int
+
+        static func < (lhs: TriggerFileStamp, rhs: TriggerFileStamp) -> Bool {
+            if lhs.seconds != rhs.seconds {
+                return lhs.seconds < rhs.seconds
+            }
+            return lhs.nanoseconds < rhs.nanoseconds
+        }
+    }
+
     private var scheduleTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
     private var triggerWatchTask: Task<Void, Never>?
-    private var activePushTask: Task<Void, Never>?
+    private var activePushTask: Task<Bool, Never>?
+    private var initialNetworkFallbackTask: Task<Void, Never>?
     private var activePolicyRefreshTask: Task<Void, Never>?
     private var guardMessageClearTask: Task<Void, Never>?
+    private var connectivityMonitor: (any RemoteSyncConnectivityMonitoring)?
+    private let hasExplicitConnectivityMonitor: Bool
+    private let networkRecoveryDebounce: Duration
+    private let wakeRecoveryDelay: Duration
+    private var scheduleGeneration: UInt64 = 0
     private var isStarted = false
     private var isPushInFlight = false
+    private var activePushStartedAt: ContinuousClock.Instant?
+    private var hasReceivedInitialNetworkSnapshot = false
     private var hasCompletedStartupPush = false
     private var hasLocalSnapshot = false
     private var hasConfigLoadError = false
     private var lastPersistedAccountTimestamp: Date?
-    private var lastHandledTriggerDate: Date?
-    private var lastPushCompletedAt: Date?
+    private var lastHandledTriggerStamp: TriggerFileStamp?
+    private var lastPushCompletedAt: ContinuousClock.Instant?
     private var latestLiveAccounts: [RemoteSyncAccount]?
     private var latestLiveObservedAt: Date?
 
@@ -41,6 +165,9 @@ final class RemoteSyncManager {
     private(set) var phase: RemoteSyncPhase = .idle
     private(set) var lastSuccessAt: Date?
     private(set) var consecutiveFailures = 0
+    private(set) var lastFailureKind: RemoteSyncFailureKind = .transient
+    private(set) var networkSnapshot: RemoteSyncNetworkSnapshot?
+    private(set) var nextRetryAt: Date?
     private(set) var lastLoadError: String?
     private(set) var lastSaveError: String?
     private(set) var pendingExternalImport: RemoteSyncImportConfig?
@@ -57,6 +184,9 @@ final class RemoteSyncManager {
         deviceInfo: RemoteDeviceInfo = .current(),
         policyStore: QuotaPolicyStore = QuotaPolicyStore(),
         guardInstaller: QuotaGuardInstaller = QuotaGuardInstaller(),
+        connectivityMonitor: (any RemoteSyncConnectivityMonitoring)? = nil,
+        networkRecoveryDebounce: Duration = .seconds(2),
+        wakeRecoveryDelay: Duration = .seconds(3),
         nowProvider: @escaping @Sendable () -> Date = { .now }
     ) {
         self.configStore = configStore
@@ -64,6 +194,10 @@ final class RemoteSyncManager {
         self.deviceInfo = deviceInfo
         self.policyStore = policyStore
         self.guardInstaller = guardInstaller
+        self.connectivityMonitor = connectivityMonitor
+        self.hasExplicitConnectivityMonitor = connectivityMonitor != nil
+        self.networkRecoveryDebounce = networkRecoveryDebounce
+        self.wakeRecoveryDelay = wakeRecoveryDelay
         self.nowProvider = nowProvider
         let loaded = configStore.loadResult()
         self.config = loaded.config
@@ -94,20 +228,69 @@ final class RemoteSyncManager {
         return false
     }
 
+    var isEffectiveNetworkReachable: Bool {
+        if RemoteSyncURLValidator.isLoopbackEndpoint(config.trimmedEndpointURL) {
+            return true
+        }
+        return networkSnapshot?.isReachable ?? true
+    }
+
+    var isInRetryOrOfflineState: Bool {
+        switch phase {
+        case .waitingForNetwork, .failed:
+            return true
+        case .idle, .pushing, .succeeded:
+            return false
+        }
+    }
+
     func start() {
         isStarted = true
+        hasReceivedInitialNetworkSnapshot = false
+        initialNetworkFallbackTask?.cancel()
+        initialNetworkFallbackTask = nil
+        if connectivityMonitor == nil && !hasExplicitConnectivityMonitor {
+            connectivityMonitor = SystemRemoteSyncConnectivityMonitor()
+        }
+        connectivityMonitor?.start(
+            onNetworkChange: { [weak self] snapshot in
+                self?.handleNetworkChange(snapshot)
+            },
+            onSystemWake: { [weak self] in
+                self?.handleSystemWake()
+            }
+        )
+        if connectivityMonitor != nil && !hasReceivedInitialNetworkSnapshot {
+            initialNetworkFallbackTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                self.initialNetworkFallbackTask = nil
+                guard !self.hasReceivedInitialNetworkSnapshot else { return }
+                self.hasReceivedInitialNetworkSnapshot = true
+                self.triggerDeferredStartupPushIfNeeded()
+            }
+        }
         restartScheduler()
         syncTriggerWatcherState()
     }
 
     func stop() {
         isStarted = false
+        hasReceivedInitialNetworkSnapshot = false
+        initialNetworkFallbackTask?.cancel()
+        initialNetworkFallbackTask = nil
+        connectivityMonitor?.stop()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        scheduleGeneration &+= 1
         scheduleTask?.cancel()
         scheduleTask = nil
+        nextRetryAt = nil
         triggerWatchTask?.cancel()
         triggerWatchTask = nil
         activePushTask?.cancel()
         activePushTask = nil
+        activePushStartedAt = nil
         activePolicyRefreshTask?.cancel()
         activePolicyRefreshTask = nil
         guardMessageClearTask?.cancel()
@@ -133,8 +316,15 @@ final class RemoteSyncManager {
         }
 
         if config.enabled, canPush, !hasCompletedStartupPush, hasLocalSnapshot, !isPushInFlight {
-            hasCompletedStartupPush = true
-            launchPushTask(trigger: .startup, refreshLocal: false)
+            let shouldWaitForInitialNetwork = isStarted && connectivityMonitor != nil && !hasReceivedInitialNetworkSnapshot
+            if !shouldWaitForInitialNetwork {
+                if isEffectiveNetworkReachable {
+                    hasCompletedStartupPush = true
+                    launchPushTask(trigger: .startup, refreshLocal: false)
+                } else {
+                    phase = .waitingForNetwork(lastError: preservedErrorFromCurrentPhase(), since: now)
+                }
+            }
         }
     }
 
@@ -149,6 +339,7 @@ final class RemoteSyncManager {
         let isReady = next.enabled && canPush
         let becameReady = isReady && !wasReady
         consecutiveFailures = 0
+        lastFailureKind = .transient
         lastSaveError = nil
         do {
             try configStore.save(next)
@@ -160,18 +351,46 @@ final class RemoteSyncManager {
 
         if !isReady {
             hasCompletedStartupPush = false
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            scheduleGeneration &+= 1
             scheduleTask?.cancel()
             scheduleTask = nil
+            nextRetryAt = nil
             syncTriggerWatcherState()
-            if !next.enabled, case .failed = phase {
-                phase = .idle
+            if !next.enabled {
+                switch phase {
+                case .failed, .waitingForNetwork:
+                    phase = .idle
+                case .idle, .pushing, .succeeded:
+                    break
+                }
             }
         } else {
-            restartScheduler()
-            syncTriggerWatcherState()
-            if becameReady, hasLocalSnapshot, !hasCompletedStartupPush, !isPushInFlight {
-                hasCompletedStartupPush = true
-                launchPushTask(trigger: .startup, refreshLocal: false)
+            if !isEffectiveNetworkReachable {
+                recoveryTask?.cancel()
+                recoveryTask = nil
+                scheduleGeneration &+= 1
+                scheduleTask?.cancel()
+                scheduleTask = nil
+                nextRetryAt = nil
+                if !isPushInFlight {
+                    phase = .waitingForNetwork(lastError: nil, since: nowProvider())
+                }
+                syncTriggerWatcherState()
+            } else {
+                if case .waitingForNetwork = phase {
+                    phase = .idle
+                }
+                restartScheduler()
+                syncTriggerWatcherState()
+                if becameReady, hasLocalSnapshot, !hasCompletedStartupPush, !isPushInFlight {
+                    let shouldWaitForInitialNetwork = isStarted && connectivityMonitor != nil && !hasReceivedInitialNetworkSnapshot
+                    if !shouldWaitForInitialNetwork {
+                        hasCompletedStartupPush = true
+                        launchPushTask(trigger: .startup, refreshLocal: false)
+                    }
+                }
             }
         }
     }
@@ -189,6 +408,12 @@ final class RemoteSyncManager {
             pendingExternalImport = nil
             pendingExternalImportError = error.localizedDescription
         }
+    }
+
+    /// Stages a parsed import configuration (e.g. from the clipboard) for explicit user confirmation.
+    func stageExternalImport(_ config: RemoteSyncImportConfig) {
+        pendingExternalImport = config
+        pendingExternalImportError = nil
     }
 
     func clearPendingExternalImport() {
@@ -221,9 +446,14 @@ final class RemoteSyncManager {
 
     @discardableResult
     func performPush(trigger: RemoteSyncTrigger, refreshLocal: Bool) async -> Bool {
+        guard !Task.isCancelled else {
+            activePushTask = nil
+            return false
+        }
         guard !isPushInFlight else { return false }
 
         if let validationError = currentValidationError() {
+            activePushTask = nil
             phase = .failed(message: validationError, at: nowProvider(), isAuthError: false)
             return false
         }
@@ -231,13 +461,40 @@ final class RemoteSyncManager {
         let previousPhase = phase
         let startedEnabled = config.enabled
         isPushInFlight = true
+        activePushStartedAt = ContinuousClock.now
         phase = .pushing
         if startedEnabled {
             hasCompletedStartupPush = true
         }
-        defer {
-            isPushInFlight = false
+
+        let pushTask = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            defer {
+                self.isPushInFlight = false
+                self.activePushStartedAt = nil
+                self.activePushTask = nil
+            }
+            return await self.executePush(
+                trigger: trigger,
+                refreshLocal: refreshLocal,
+                previousPhase: previousPhase,
+                startedEnabled: startedEnabled
+            )
         }
+        activePushTask = pushTask
+        return await withTaskCancellationHandler {
+            await pushTask.value
+        } onCancel: {
+            pushTask.cancel()
+        }
+    }
+
+    private func executePush(
+        trigger: RemoteSyncTrigger,
+        refreshLocal: Bool,
+        previousPhase: RemoteSyncPhase,
+        startedEnabled: Bool
+    ) async -> Bool {
 
         if trigger == .manual || trigger == .test {
             consecutiveFailures = 0
@@ -287,8 +544,9 @@ final class RemoteSyncManager {
                 now: now
             )
             consecutiveFailures = 0
+            lastFailureKind = .transient
             lastSuccessAt = result.sentAt
-            lastPushCompletedAt = nowProvider()
+            lastPushCompletedAt = ContinuousClock.now
             phase = .succeeded(at: result.sentAt, statusCode: result.statusCode)
             let prevSuggested = latestPolicy?.suggestedSyncIntervalSeconds
             if let policy = result.policy, shouldAcceptIncomingPolicy(policy) {
@@ -312,19 +570,19 @@ final class RemoteSyncManager {
             phase = previousPhase == .pushing ? .idle : previousPhase
             return false
         } catch let error as RemoteSyncError {
-            consecutiveFailures += 1
-            phase = .failed(
+            handlePushFailure(
                 message: error.localizedDescription,
-                at: nowProvider(),
-                isAuthError: error.isAuthError
+                isAuthError: error.isAuthError,
+                failureKind: error.failureKind,
+                trigger: trigger
             )
             return false
         } catch {
-            consecutiveFailures += 1
-            phase = .failed(
+            handlePushFailure(
                 message: error.localizedDescription,
-                at: nowProvider(),
-                isAuthError: false
+                isAuthError: false,
+                failureKind: .transient,
+                trigger: trigger
             )
             return false
         }
@@ -480,36 +738,263 @@ final class RemoteSyncManager {
     }
 
     private func launchPushTask(trigger: RemoteSyncTrigger, refreshLocal: Bool) {
-        guard !isPushInFlight else { return }
-        activePushTask = Task { [weak self] in
-            await self?.performPush(trigger: trigger, refreshLocal: refreshLocal)
+        guard !isPushInFlight, activePushTask == nil else { return }
+        activePushTask = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            return await self.performPush(trigger: trigger, refreshLocal: refreshLocal)
+        }
+    }
+
+    private func triggerDeferredStartupPushIfNeeded() {
+        guard isStarted, config.enabled, canPush, !hasCompletedStartupPush, hasLocalSnapshot, !isPushInFlight else {
+            return
+        }
+        if isEffectiveNetworkReachable {
+            hasCompletedStartupPush = true
+            launchPushTask(trigger: .startup, refreshLocal: false)
+        } else {
+            phase = .waitingForNetwork(lastError: preservedErrorFromCurrentPhase(), since: nowProvider())
+        }
+    }
+
+    private var effectiveNormalIntervalSeconds: TimeInterval {
+        let userSeconds = TimeInterval(config.effectiveIntervalMinutes * 60)
+        let now = nowProvider()
+        if let policy = latestPolicy,
+           !policy.isExpired(at: now),
+           let suggested = policy.suggestedSyncIntervalSeconds {
+            return min(userSeconds, TimeInterval(max(15, suggested)))
+        }
+        return userSeconds
+    }
+
+    private func preservedErrorFromCurrentPhase() -> String? {
+        switch phase {
+        case .failed(let message, _, _):
+            return message
+        case .waitingForNetwork(let lastError, _):
+            return lastError
+        case .idle, .pushing, .succeeded:
+            return nil
+        }
+    }
+
+    private func handlePushFailure(
+        message: String,
+        isAuthError: Bool,
+        failureKind: RemoteSyncFailureKind,
+        trigger: RemoteSyncTrigger
+    ) {
+        if !isEffectiveNetworkReachable && trigger != .manual && trigger != .test {
+            scheduleGeneration &+= 1
+            scheduleTask?.cancel()
+            scheduleTask = nil
+            nextRetryAt = nil
+            phase = .waitingForNetwork(lastError: message, since: nowProvider())
+            return
+        }
+
+        lastFailureKind = failureKind
+        consecutiveFailures += 1
+        phase = .failed(
+            message: message,
+            at: nowProvider(),
+            isAuthError: isAuthError
+        )
+        if trigger != .scheduled, isStarted, config.enabled, canPush {
+            restartScheduler()
         }
     }
 
     private func restartScheduler() {
+        scheduleGeneration &+= 1
         scheduleTask?.cancel()
         scheduleTask = nil
-        guard config.enabled, canPush else { return }
+        nextRetryAt = nil
+        guard isStarted, config.enabled, canPush else { return }
 
+        if !isEffectiveNetworkReachable {
+            if !isPushInFlight {
+                if case .waitingForNetwork = phase {
+                    // Preserve existing waiting state and timestamp
+                } else {
+                    phase = .waitingForNetwork(lastError: preservedErrorFromCurrentPhase(), since: nowProvider())
+                }
+            }
+            return
+        }
+
+        let gen = scheduleGeneration
         scheduleTask = Task { [weak self] in
+            defer {
+                if let self, self.scheduleGeneration == gen {
+                    self.nextRetryAt = nil
+                }
+            }
             while let self, !Task.isCancelled {
-                let now = self.nowProvider()
+                guard self.scheduleGeneration == gen, self.isStarted, self.config.enabled, self.canPush else { break }
                 let delay: TimeInterval
-                if self.consecutiveFailures == 0,
-                   let policy = self.latestPolicy,
-                   !policy.isExpired(at: now),
-                   let suggested = policy.suggestedSyncIntervalSeconds {
-                    let userSeconds = TimeInterval(self.config.effectiveIntervalMinutes * 60)
-                    delay = min(userSeconds, TimeInterval(max(15, suggested)))
+                if self.consecutiveFailures == 0 {
+                    delay = self.effectiveNormalIntervalSeconds
                 } else {
                     delay = RemoteSyncBackoff.delaySeconds(
                         intervalMinutes: self.config.effectiveIntervalMinutes,
-                        consecutiveFailures: self.consecutiveFailures
+                        consecutiveFailures: self.consecutiveFailures,
+                        failureKind: self.lastFailureKind
                     )
                 }
+                self.nextRetryAt = self.nowProvider().addingTimeInterval(delay)
                 try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, self.config.enabled, self.canPush else { break }
+                guard !Task.isCancelled, self.scheduleGeneration == gen, self.isStarted, self.config.enabled, self.canPush else { break }
+                self.nextRetryAt = nil
+                if !self.isEffectiveNetworkReachable {
+                    if !self.isPushInFlight {
+                        self.phase = .waitingForNetwork(lastError: self.preservedErrorFromCurrentPhase(), since: self.nowProvider())
+                    }
+                    break
+                }
                 await self.performPush(trigger: .scheduled, refreshLocal: true)
+            }
+        }
+    }
+
+    private func handleNetworkChange(_ next: RemoteSyncNetworkSnapshot) {
+        let previous = networkSnapshot
+        let isInitialSnapshot = !hasReceivedInitialNetworkSnapshot
+        hasReceivedInitialNetworkSnapshot = true
+        initialNetworkFallbackTask?.cancel()
+        initialNetworkFallbackTask = nil
+        networkSnapshot = next
+
+        guard isStarted, config.enabled, canPush else { return }
+
+        if !isEffectiveNetworkReachable {
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            scheduleGeneration &+= 1
+            scheduleTask?.cancel()
+            scheduleTask = nil
+            nextRetryAt = nil
+            if !isPushInFlight {
+                if case .waitingForNetwork = phase {
+                    // Already waiting
+                } else {
+                    phase = .waitingForNetwork(lastError: preservedErrorFromCurrentPhase(), since: nowProvider())
+                }
+            }
+            return
+        }
+
+        if previous?.isReachable == false {
+            scheduleRecoveryPush(
+                delay: networkRecoveryDebounce,
+                resetTransientFailures: true,
+                forceIfOverdue: true
+            )
+        } else if let previous, previous.isReachable, previous.fingerprint != next.fingerprint {
+            scheduleRecoveryPush(
+                delay: networkRecoveryDebounce,
+                resetTransientFailures: true,
+                forceIfOverdue: true
+            )
+        } else {
+            if scheduleTask == nil {
+                if case .waitingForNetwork = phase {
+                    phase = .idle
+                }
+                restartScheduler()
+            }
+            if isInitialSnapshot {
+                triggerDeferredStartupPushIfNeeded()
+            }
+        }
+    }
+
+    private func handleSystemWake() {
+        guard isStarted, config.enabled, canPush else { return }
+        scheduleRecoveryPush(
+            delay: wakeRecoveryDelay,
+            resetTransientFailures: true,
+            forceIfOverdue: true
+        )
+    }
+
+    private func scheduleRecoveryPush(
+        delay: Duration,
+        resetTransientFailures: Bool,
+        forceIfOverdue: Bool
+    ) {
+        let eventAt = ContinuousClock.now
+        recoveryTask?.cancel()
+        recoveryTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.isStarted, self.config.enabled, self.canPush, self.isEffectiveNetworkReachable else { return }
+
+            let isWaiting: Bool
+            if case .waitingForNetwork = self.phase {
+                isWaiting = true
+            } else {
+                isWaiting = false
+            }
+            let isFailed: Bool
+            if case .failed = self.phase {
+                isFailed = true
+            } else {
+                isFailed = false
+            }
+            let needsStartup = !self.hasCompletedStartupPush && self.hasLocalSnapshot
+            let isOverdue: Bool
+            if forceIfOverdue {
+                if let lastSuccessAt = self.lastSuccessAt {
+                    isOverdue = self.nowProvider().timeIntervalSince(lastSuccessAt) >= self.effectiveNormalIntervalSeconds
+                } else {
+                    isOverdue = true
+                }
+            } else {
+                isOverdue = false
+            }
+
+            let blockedByPermanentBackoff = self.lastFailureKind == .permanent
+                && self.consecutiveFailures > 0
+                && !isWaiting
+            let shouldPushNow = !blockedByPermanentBackoff
+                && (isWaiting || isFailed || self.consecutiveFailures > 0 || needsStartup || isOverdue)
+            if shouldPushNow {
+                if self.isPushInFlight,
+                   let startedAt = self.activePushStartedAt,
+                   startedAt < eventAt {
+                    let staleTask = self.activePushTask
+                    staleTask?.cancel()
+                    _ = await staleTask?.value
+                    let waitDeadline = ContinuousClock.now + .milliseconds(500)
+                    while self.isPushInFlight && ContinuousClock.now < waitDeadline && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    guard !Task.isCancelled, self.isStarted, self.config.enabled, self.canPush, self.isEffectiveNetworkReachable else {
+                        return
+                    }
+                }
+                if resetTransientFailures && self.lastFailureKind == .transient {
+                    self.consecutiveFailures = 0
+                }
+                self.scheduleGeneration &+= 1
+                self.scheduleTask?.cancel()
+                self.scheduleTask = nil
+                self.nextRetryAt = nil
+                await self.client.resetConnections()
+                guard !Task.isCancelled, self.isStarted, self.config.enabled, self.canPush, self.isEffectiveNetworkReachable else { return }
+                if !self.isPushInFlight {
+                    let trigger: RemoteSyncTrigger = self.hasCompletedStartupPush ? .scheduled : .startup
+                    await self.performPush(trigger: trigger, refreshLocal: true)
+                }
+                if self.isStarted, self.config.enabled, self.canPush, self.isEffectiveNetworkReachable {
+                    self.restartScheduler()
+                }
+            } else if self.scheduleTask == nil {
+                self.restartScheduler()
             }
         }
     }
@@ -529,40 +1014,49 @@ final class RemoteSyncManager {
         triggerWatchTask?.cancel()
         let triggerURL = guardInstaller.paths.triggerFileURL
         triggerWatchTask = Task { [weak self] in
-            guard let self else { return }
-            self.lastHandledTriggerDate = await Task.detached(priority: .utility) {
-                Self.triggerModificationDate(at: triggerURL)
+            let initialStamp = await Task.detached(priority: .utility) {
+                Self.triggerFileStamp(at: triggerURL)
             }.value
+            self?.lastHandledTriggerStamp = initialStamp
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { break }
+                guard let self else { break }
                 guard self.config.enabled,
                       self.canPush,
+                      self.isEffectiveNetworkReachable,
                       self.guardStatus.isActive,
                       self.consecutiveFailures == 0,
                       !self.isPushInFlight else { continue }
-                let modDate = await Task.detached(priority: .utility) {
-                    Self.triggerModificationDate(at: triggerURL)
+                let stamp = await Task.detached(priority: .utility) {
+                    Self.triggerFileStamp(at: triggerURL)
                 }.value
-                guard let modDate else { continue }
-                if let prev = self.lastHandledTriggerDate, modDate <= prev {
+                guard let stamp else { continue }
+                if let prev = self.lastHandledTriggerStamp, stamp <= prev {
                     continue
                 }
-                let now = self.nowProvider()
-                if let lastDone = self.lastPushCompletedAt, now.timeIntervalSince(lastDone) < 10 {
+                let monotonicNow = ContinuousClock.now
+                if let lastDone = self.lastPushCompletedAt, lastDone.duration(to: monotonicNow) < .seconds(10) {
                     continue
                 }
-                self.lastHandledTriggerDate = modDate
+                self.lastHandledTriggerStamp = stamp
                 await self.performPush(trigger: .scheduled, refreshLocal: true)
             }
         }
     }
 
-    nonisolated private static func triggerModificationDate(at url: URL) -> Date? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+    nonisolated private static func triggerFileStamp(at url: URL) -> TriggerFileStamp? {
+        var info = stat()
+        let status = url.withUnsafeFileSystemRepresentation { path in
+            path.map { lstat($0, &info) } ?? -1
+        }
+        guard status == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             return nil
         }
-        return attrs[.modificationDate] as? Date
+        return TriggerFileStamp(
+            seconds: info.st_mtimespec.tv_sec,
+            nanoseconds: info.st_mtimespec.tv_nsec
+        )
     }
 
     private func shouldAcceptIncomingPolicy(_ incoming: RemoteQuotaPolicy) -> Bool {

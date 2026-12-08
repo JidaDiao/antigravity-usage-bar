@@ -168,9 +168,16 @@ struct PanelFooter: View {
         let failing = (store.snapshot?.readFailures ?? 0) > 0
         HStack(spacing: 7) {
             LiveDot(tick: store.snapshotTick, color: failing ? palette.amber : palette.green)
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(statusText(now: context.date, failing: failing))
-                    .monospacedDigit()
+            Group {
+                if state.isPresented {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(statusText(now: context.date, failing: failing))
+                            .monospacedDigit()
+                    }
+                } else {
+                    Text(statusText(now: .now, failing: failing))
+                        .monospacedDigit()
+                }
             }
             .font(.system(size: 12))
             .foregroundStyle(palette.faint)
@@ -393,7 +400,7 @@ struct SettingsPane: View {
                     RemoteSyncSettingsSection(
                         remoteSync: remoteSync,
                         accounts: accounts,
-                        isSettingsVisible: state.showSettings
+                        isSettingsVisible: state.isPresented && state.showSettings
                     )
                     .id("remote-sync")
 

@@ -72,7 +72,7 @@ struct ModelDisplayName: Equatable, Sendable {
         }
 
         let name = words.isEmpty ? raw : words.joined(separator: " ")
-        self.init(name: name, variant: variant, family: Self.family(of: lower))
+        self.init(name: name, variant: variant, family: Self.family(for: base))
     }
 
     private static func capitalized(_ token: String) -> String {
@@ -80,10 +80,19 @@ struct ModelDisplayName: Equatable, Sendable {
         return first.uppercased() + token.dropFirst()
     }
 
-    private static func family(of id: String) -> ModelFamily {
-        if id.contains("gemini") { return .gemini }
+    private static func family(for id: String) -> ModelFamily {
+        if id.contains("gemini")
+            || id.contains("argon")
+            || id.contains("carbon")
+            || id.contains("neon")
+            || id.contains("hydrogen")
+            || id.contains("orchestrator") {
+            return .gemini
+        }
         if id.contains("claude") { return .claude }
-        if id.contains("gpt") || id.contains("codex") || id.hasPrefix("o1") || id.hasPrefix("o3") || id.hasPrefix("o4") {
+        if id.contains("gpt")
+            || id.contains("codex")
+            || id.range(of: #"(?<![a-z0-9])o[134](?![a-z0-9])"#, options: .regularExpression) != nil {
             return .gpt
         }
         return .other

@@ -21,11 +21,14 @@ EVENTS_FILENAME = "guard-events.ndjson"
 TRIGGER_FILENAME = "sync-now.trigger"
 LOCK_FILENAME = "guard.lock"
 MAX_EVENT_LINES = 200
+MAX_EVENT_BYTES = 64 * 1024
 MAX_JSON_BYTES = 1024 * 1024
+MAX_STDIN_BYTES = 262144
 LOOP_WINDOW_SECONDS = 10.0
 LOOP_THRESHOLD = 5
 FAST_TRIGGER_RATIO = 0.85
 LOCK_WAIT_BUDGET_SECONDS = 0.1
+STEADY_ALLOW_SKIP_SECONDS = 60.0
 
 
 def _parse_cli_args(args: list[str]) -> tuple[str, str | None]:
@@ -138,18 +141,33 @@ def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
 
 def _append_event(events_path: Path, event: dict) -> None:
     try:
-        lines: list[str] = []
+        events_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            fd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            os.chmod(events_path.parent, 0o700)
+        except OSError:
+            pass
+        line_bytes = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        size = 0
+        with os.fdopen(fd, "ab") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(line_bytes)
+            fh.flush()
+            size = os.fstat(fh.fileno()).st_size
+        if size > MAX_EVENT_BYTES:
+            rfd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as fh:
                 if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                     lines = fh.read().splitlines()
-        except OSError:
-            lines = []
-        lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
-        if len(lines) > MAX_EVENT_LINES:
-            lines = lines[-MAX_EVENT_LINES:]
-        _atomic_write_text(events_path, "\n".join(lines) + "\n")
+                    if len(lines) > MAX_EVENT_LINES:
+                        lines = lines[-MAX_EVENT_LINES:]
+                    _atomic_write_text(events_path, "\n".join(lines) + "\n")
     except OSError:
         pass
 
@@ -181,6 +199,15 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     policy, policy_err = _read_json_dict(guard_dir / POLICY_FILENAME)
+
+    if policy_err is None and isinstance(policy, dict) and (
+        policy.get("guard_enabled") is False or policy.get("decision") == "disabled"
+    ):
+        return {}, {
+            "decision": "allow",
+            "reason": "panel_guard_disabled",
+            "stale_warning": None,
+        }
 
     cfg_fail = config.get("fail_mode")
     pol_fail = policy.get("fail_mode") if isinstance(policy, dict) else None
@@ -215,12 +242,6 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     assert policy is not None
-    if policy.get("guard_enabled") is False:
-        return {}, {
-            "decision": "allow",
-            "reason": "panel_guard_disabled",
-            "stale_warning": None,
-        }
 
     if policy.get("allowed") is False or policy.get("decision") == "block":
         msg = str(
@@ -243,13 +264,45 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
     }
 
 
+def _should_skip_steady_allow_write(state_path: Path, reason: str, now_mono: float) -> bool:
+    try:
+        st = os.lstat(state_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    prev_state, err = _read_json_dict(state_path)
+    if err is not None or prev_state is None:
+        return False
+    if prev_state.get("last_decision") != "allow":
+        return False
+    if prev_state.get("last_reason") != reason:
+        return False
+    if prev_state.get("stale_warning") is not None or prev_state.get("loop_warning") is not None:
+        return False
+    prev_mono = prev_state.get("updated_at_mono")
+    if isinstance(prev_mono, (int, float)) and not isinstance(prev_mono, bool):
+        elapsed = now_mono - float(prev_mono)
+        return 0.0 <= elapsed < STEADY_ALLOW_SKIP_SECONDS
+    elapsed_wall = time.time() - st.st_mtime
+    return 0.0 <= elapsed_wall < STEADY_ALLOW_SKIP_SECONDS
+
+
 def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: dict) -> None:
     conv_id = str(hook_payload.get("conversationId") or "").strip()
-    now_mono = time.time()
-    now_iso = _now_iso()
+    now_mono = time.monotonic()
     decision = meta.get("decision", "allow")
     reason = meta.get("reason", "")
 
+    if (
+        decision == "allow"
+        and not meta.get("stale_warning")
+        and not meta.get("loop_warning")
+        and _should_skip_steady_allow_write(guard_dir / STATE_FILENAME, reason, now_mono)
+    ):
+        return
+
+    now_iso = _now_iso()
     lock_path = guard_dir / LOCK_FILENAME
     try:
         guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -281,11 +334,16 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
                 if decision == "block" and conv_id:
                     rate_data, _ = _read_json_dict(guard_dir / RATE_FILENAME)
                     rate_data = rate_data if isinstance(rate_data, dict) else {}
-                    cutoff = now_mono - LOOP_WINDOW_SECONDS
                     cleaned_rates: dict[str, list[float]] = {}
                     for k, ts_list in rate_data.items():
                         if isinstance(ts_list, list):
-                            kept = [float(t) for t in ts_list if isinstance(t, (int, float)) and float(t) >= cutoff]
+                            kept = [
+                                float(t)
+                                for t in ts_list
+                                if isinstance(t, (int, float))
+                                and not isinstance(t, bool)
+                                and 0.0 <= (now_mono - float(t)) <= LOOP_WINDOW_SECONDS
+                            ]
                             if kept:
                                 cleaned_rates[str(k)] = kept[-200:]
                     conv_list = cleaned_rates.get(conv_id, [])
@@ -309,6 +367,7 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
 
                 state_payload = {
                     "updated_at": now_iso,
+                    "updated_at_mono": now_mono,
                     "last_decision": decision,
                     "last_reason": reason,
                     "last_conversation_id": conv_id or None,
@@ -387,7 +446,7 @@ def _read_stdin_json() -> dict:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(MAX_STDIN_BYTES)
         if not raw.strip():
             return {}
         parsed = json.loads(raw)

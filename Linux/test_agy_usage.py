@@ -2484,6 +2484,754 @@ class QuotaGuardTests(unittest.TestCase):
                 stopped.set()
                 worker.join(timeout=2.0)
 
+    def test_loopback_and_transient_backoff_schedule(self):
+        self.assertTrue(usage.is_loopback_endpoint("http://localhost:8080/push"))
+        self.assertTrue(usage.is_loopback_endpoint("http://127.0.0.1:8080/push"))
+        self.assertTrue(usage.is_loopback_endpoint("http://127.2.3.4/push"))
+        self.assertTrue(usage.is_loopback_endpoint("http://[::1]:8080/push"))
+        self.assertTrue(usage.is_loopback_endpoint("http://panel.localhost/push"))
+        self.assertFalse(usage.is_loopback_endpoint("https://panel.example.com/push"))
+
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 1, is_transient=True), 15)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 2, is_transient=True), 30)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 3, is_transient=True), 60)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 4, is_transient=True), 120)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 5, is_transient=True), 300)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 6, is_transient=True), 600)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 7, is_transient=True), 900)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 20, is_transient=True), 900)
+        self.assertEqual(usage.remote_sync_backoff_seconds(5, 2, is_transient=False), 1200)
+
+    def test_probe_network_state_proc_routes_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            route_file = root / "route"
+            v6_file = root / "ipv6_route"
+            sys_net = root / "sys_net"
+            resolv = root / "resolv.conf"
+
+            (sys_net / "wlan0").mkdir(parents=True)
+            (sys_net / "wlan0" / "operstate").write_text("up\n", encoding="utf-8")
+            (sys_net / "wlan0" / "carrier").write_text("1\n", encoding="utf-8")
+            (sys_net / "lo").mkdir(parents=True)
+            (sys_net / "lo" / "operstate").write_text("unknown\n", encoding="utf-8")
+            resolv.write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+
+            # Active route on wlan0 -> reachable
+            route_file.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            v6_file.write_text("", encoding="utf-8")
+            with patch.object(usage, "_udp_local_source_ip", return_value=(True, "192.168.1.10")):
+                st1 = usage.probe_network_state(
+                    "https://panel.example.com/api/v1/usage/push",
+                    proc_route_path=route_file,
+                    proc_ipv6_route_path=v6_file,
+                    sys_net_path=sys_net,
+                    resolv_paths=(resolv,),
+                )
+            self.assertTrue(st1.is_reachable)
+
+            # Route / gateway / DNS change changes fingerprint
+            route_file.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                "wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            with patch.object(usage, "_udp_local_source_ip", return_value=(True, "192.168.2.10")):
+                st2 = usage.probe_network_state(
+                    "https://panel.example.com/api/v1/usage/push",
+                    proc_route_path=route_file,
+                    proc_ipv6_route_path=v6_file,
+                    sys_net_path=sys_net,
+                    resolv_paths=(resolv,),
+                )
+            self.assertTrue(st2.is_reachable)
+            self.assertNotEqual(st1.fingerprint, st2.fingerprint)
+
+            # Interface goes down -> offline
+            (sys_net / "wlan0" / "operstate").write_text("down\n", encoding="utf-8")
+            st3 = usage.probe_network_state(
+                "https://panel.example.com/api/v1/usage/push",
+                proc_route_path=route_file,
+                proc_ipv6_route_path=v6_file,
+                sys_net_path=sys_net,
+                resolv_paths=(resolv,),
+            )
+            self.assertFalse(st3.is_reachable)
+
+            # Loopback bypasses offline state
+            st_loop = usage.probe_network_state(
+                "http://127.0.0.1:8080/api/v1/usage/push",
+                proc_route_path=route_file,
+                proc_ipv6_route_path=v6_file,
+                sys_net_path=sys_net,
+                resolv_paths=(resolv,),
+            )
+            self.assertTrue(st_loop.is_reachable)
+            self.assertEqual(st_loop.fingerprint, "loopback")
+
+    def test_worker_offline_pause_route_switch_and_wake_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gemini = root / "gemini"
+            gemini.mkdir()
+            cfg_path = root / "remote-sync.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "endpoint_url": "https://panel.example.com/api/v1/usage/push",
+                    "token": "tok-test",
+                    "interval_minutes": 15,
+                    "device_id": "dev-net-1",
+                }),
+                encoding="utf-8",
+            )
+
+            class _Resp:
+                def __init__(self, status=200, body=b'{"ok":true}'):
+                    self.status = status
+                    self._body = body
+                def getcode(self): return self.status
+                def read(self, _n=-1): return self._body
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            calls = []
+            mode = {"value": "ok"}
+
+            class _Opener:
+                def open(self, req, timeout=10):
+                    calls.append(mode["value"])
+                    if mode["value"] == "net_fail":
+                        raise usage.urllib_error.URLError("network down")
+                    if mode["value"] == "auth_fail":
+                        raise usage.urllib_error.HTTPError(
+                            req.full_url, 401, "Unauthorized", None, io.BytesIO(b'{"error":"bad token"}')
+                        )
+                    return _Resp()
+
+            net_state = {"state": usage.NetworkState(is_reachable=False, fingerprint="offline")}
+            clock = {"mono": 100.0, "boot": 100.0}
+            stopped = usage.Event()
+
+            def clock_fn():
+                return time.monotonic(), time.monotonic() + (clock["boot"] - clock["mono"])
+
+            with patch.object(usage, "current_accounts", return_value=[]):
+                worker = usage.RemoteSyncWorker(
+                    gemini,
+                    ZoneInfo("Asia/Shanghai"),
+                    stopped,
+                    config_path=cfg_path,
+                    opener=_Opener(),
+                    network_probe=lambda _url: net_state["state"],
+                    recovery_debounce=0.05,
+                    wake_recovery_delay=0.05,
+                    clock_source=clock_fn,
+                )
+                worker.start()
+                worker.update_cache({}, 0)
+
+                # 1. Offline: records status="offline", does not push
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    st = usage.load_remote_sync_state(cfg_path)
+                    if st.get("status") == "offline":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(usage.load_remote_sync_state(cfg_path).get("status"), "offline")
+                self.assertEqual(len(calls), 0)
+
+                # 2. Online transition -> debounced automatic push -> status="ok"
+                net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint="wifi-1")
+                deadline = time.monotonic() + 3.0
+                while len(calls) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(len(calls), 1)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    st = usage.load_remote_sync_state(cfg_path)
+                    if st.get("status") == "ok":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(usage.load_remote_sync_state(cfg_path).get("status"), "ok")
+
+                # 3. Suspend / wake jump (boot advances +1200s while monotonic doesn't) -> recovery push
+                before_wake = len(calls)
+                clock["boot"] += 1200.0
+                deadline = time.monotonic() + 3.0
+                while len(calls) <= before_wake and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreater(len(calls), before_wake)
+
+                # 4. Transient failure enters backoff with next_retry_at; route switch recovers immediately
+                import io
+                mode["value"] = "net_fail"
+                clock["boot"] += 1200.0
+                net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint="wifi-2")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st = usage.load_remote_sync_state(cfg_path)
+                    if st.get("status") == "error" and st.get("next_retry_at"):
+                        break
+                    time.sleep(0.02)
+                err_state = usage.load_remote_sync_state(cfg_path)
+                self.assertEqual(err_state.get("status"), "error")
+                self.assertTrue(err_state.get("is_transient_error"))
+                self.assertIsNotNone(err_state.get("next_retry_at"))
+
+                mode["value"] = "ok"
+                net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint="vpn-3")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st = usage.load_remote_sync_state(cfg_path)
+                    if st.get("status") == "ok":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(usage.load_remote_sync_state(cfg_path).get("status"), "ok")
+
+                stopped.set()
+                worker.join(timeout=2.0)
+
+    def test_sync_status_cli_displays_offline_and_next_retry(self):
+        script = Path(__file__).resolve().parent / "agy_usage.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "status-cfg" / "remote-sync.json"
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text(json.dumps({
+                "enabled": True,
+                "endpoint_url": "https://panel.example.com/api/v1/usage/push",
+                "token": "",
+                "interval_minutes": 5,
+                "device_id": "dev-status-1",
+            }), encoding="utf-8")
+            state_path = usage.remote_sync_state_path(cfg_path)
+
+            state_path.write_text(json.dumps({
+                "status": "offline",
+                "last_attempt_at": "2026-12-08T09:00:00+08:00",
+                "last_success_at": "2026-12-08T08:55:00+08:00",
+                "last_error": "网络连接不可用",
+            }), encoding="utf-8")
+            res_offline = subprocess.run(
+                [sys.executable, str(script), "sync", "status", "--config", str(cfg_path)],
+                capture_output=True, text=True, env={**os.environ, "HOME": str(root)},
+            )
+            self.assertEqual(res_offline.returncode, 0, res_offline.stderr)
+            self.assertIn("等待网络恢复（离线）", res_offline.stdout)
+            self.assertIn("上次成功  2026-12-08T08:55:00+08:00", res_offline.stdout)
+
+            state_path.write_text(json.dumps({
+                "status": "error",
+                "last_attempt_at": "2026-12-08T09:00:00+08:00",
+                "last_error": "连接超时",
+                "next_retry_at": "2026-12-08T09:00:15+08:00",
+            }), encoding="utf-8")
+            res_error = subprocess.run(
+                [sys.executable, str(script), "sync", "status", "--config", str(cfg_path)],
+                capture_output=True, text=True, env={**os.environ, "HOME": str(root)},
+            )
+            self.assertEqual(res_error.returncode, 0, res_error.stderr)
+            self.assertIn("下次重试  2026-12-08T09:00:15+08:00", res_error.stdout)
+
+
+class LinuxHardeningAndReliabilityTests(unittest.TestCase):
+    @staticmethod
+    def _response_line(input_tokens, timestamp="2026-01-01T16:30:00Z", model="MODEL"):
+        return json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "created_at": timestamp,
+            "model": model,
+            "input_tokens": input_tokens,
+        })
+
+    def test_remote_sync_worker_offset_clock_source_stays_in_clock_domain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gemini = root / "gemini"
+            gemini.mkdir()
+            cfg_path = root / "remote-sync.json"
+            cfg_path.write_text(json.dumps({
+                "enabled": True,
+                "endpoint_url": "https://panel.example.com/api/v1/usage/push",
+                "token": "tok-clock",
+                "interval_minutes": 15,
+                "device_id": "dev-clock-1",
+            }), encoding="utf-8")
+
+            calls = []
+
+            class _Resp:
+                status = 200
+                def getcode(self): return 200
+                def read(self, _n=-1): return b'{"ok":true}'
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            class _Opener:
+                def open(self, req, timeout=10):
+                    calls.append(time.monotonic())
+                    return _Resp()
+
+            # Offset monotonic clock by +100000s relative to real time.monotonic().
+            # Before the fix, `next_push_at = monotonic() + delay` fell far behind `now_mono`
+            # and triggered an immediate tight push loop on every tick.
+            offset = 100000.0
+            stopped = usage.Event()
+            with patch.object(usage, "current_accounts", return_value=[]):
+                worker = usage.RemoteSyncWorker(
+                    gemini,
+                    ZoneInfo("Asia/Shanghai"),
+                    stopped,
+                    config_path=cfg_path,
+                    opener=_Opener(),
+                    clock_source=lambda: (time.monotonic() + offset, time.monotonic() + offset),
+                )
+                worker.start()
+                worker.update_cache({}, 0)
+                deadline = time.monotonic() + 2.0
+                while len(calls) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(calls), 1)
+                time.sleep(0.25)
+                self.assertEqual(len(calls), 1)
+                stopped.set()
+                worker.join(timeout=2.0)
+
+    def test_probe_network_state_filters_virtual_interfaces_for_reachability_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            route_file = root / "route"
+            v6_file = root / "ipv6_route"
+            sys_net = root / "sys_net"
+            resolv = root / "resolv.conf"
+            resolv.write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+
+            for iface in ("docker0", "veth1234", "br-net0", "virbr0", "cni0", "flannel.1", "podman0", "kube-ipvs0"):
+                (sys_net / iface).mkdir(parents=True)
+                (sys_net / iface / "operstate").write_text("up\n", encoding="utf-8")
+                (sys_net / iface / "carrier").write_text("1\n", encoding="utf-8")
+
+            route_file.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                "docker0\t000011AC\t00000000\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                "br-net0\t000012AC\t00000000\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                "veth1234\t000013AC\t00000000\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                "virbr0\t007AA8C0\t00000000\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            v6_file.write_text(
+                "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 0 0 00000001 docker0\n",
+                encoding="utf-8",
+            )
+
+            st_docker_only = usage.probe_network_state(
+                "https://panel.example.com/api/v1/usage/push",
+                proc_route_path=route_file,
+                proc_ipv6_route_path=v6_file,
+                sys_net_path=sys_net,
+                resolv_paths=(resolv,),
+            )
+            self.assertFalse(st_docker_only.is_reachable)
+
+            # Adding an active physical interface makes it reachable; virtual iface churn does not change fingerprint.
+            (sys_net / "wlan0").mkdir(parents=True)
+            (sys_net / "wlan0" / "operstate").write_text("up\n", encoding="utf-8")
+            (sys_net / "wlan0" / "carrier").write_text("1\n", encoding="utf-8")
+            route_file.write_text(
+                route_file.read_text(encoding="utf-8")
+                + "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            with patch.object(usage, "_udp_local_source_ip", return_value=(True, "192.168.1.10")):
+                st_with_docker = usage.probe_network_state(
+                    "https://panel.example.com/api/v1/usage/push",
+                    proc_route_path=route_file,
+                    proc_ipv6_route_path=v6_file,
+                    sys_net_path=sys_net,
+                    resolv_paths=(resolv,),
+                )
+                (sys_net / "veth9999").mkdir(parents=True)
+                (sys_net / "veth9999" / "operstate").write_text("up\n", encoding="utf-8")
+                (sys_net / "veth9999" / "carrier").write_text("1\n", encoding="utf-8")
+                st_after_veth_flap = usage.probe_network_state(
+                    "https://panel.example.com/api/v1/usage/push",
+                    proc_route_path=route_file,
+                    proc_ipv6_route_path=v6_file,
+                    sys_net_path=sys_net,
+                    resolv_paths=(resolv,),
+                )
+            self.assertTrue(st_with_docker.is_reachable)
+            self.assertEqual(st_with_docker.fingerprint, st_after_veth_flap.fingerprint)
+
+    def test_worker_permanent_error_backoff_and_anti_starvation_and_dns_timeout(self):
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gemini = root / "gemini"
+            gemini.mkdir()
+            cfg_path = root / "remote-sync.json"
+            cfg_path.write_text(json.dumps({
+                "enabled": True,
+                "endpoint_url": "https://panel.example.com/api/v1/usage/push",
+                "token": "tok-perm",
+                "interval_minutes": 15,
+                "device_id": "dev-perm-1",
+            }), encoding="utf-8")
+
+            calls = []
+            mode = {"value": "auth_fail"}
+
+            class _Resp:
+                status = 200
+                def getcode(self): return 200
+                def read(self, _n=-1): return b'{"ok":true}'
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            class _Opener:
+                def open(self, req, timeout=10):
+                    calls.append(mode["value"])
+                    if mode["value"] == "auth_fail":
+                        raise usage.urllib_error.HTTPError(
+                            req.full_url, 401, "Unauthorized", None, io.BytesIO(b'{"error":"bad token"}')
+                        )
+                    if mode["value"] == "dns_hang":
+                        time.sleep(0.5)
+                    return _Resp()
+
+            net_state = {"state": usage.NetworkState(is_reachable=True, fingerprint="wifi-a")}
+            clock = {"mono": 100.0, "boot": 100.0}
+
+            class _VirtualStopped:
+                def __init__(self):
+                    self._flag = False
+                def is_set(self):
+                    return self._flag
+                def set(self):
+                    self._flag = True
+                def wait(self, timeout=None):
+                    if not self._flag and timeout is not None and timeout > 0:
+                        clock["mono"] += timeout
+                        clock["boot"] += timeout
+                    time.sleep(0.002)
+                    return self._flag
+
+            stopped = _VirtualStopped()
+            flaps = {"remaining": 0, "idx": 1}
+
+            def probe_fn(_url):
+                if flaps["remaining"] > 0:
+                    flaps["remaining"] -= 1
+                    flaps["idx"] += 1
+                    net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint=f"flap-{flaps['idx']}")
+                return net_state["state"]
+
+            with patch.object(usage, "current_accounts", return_value=[]):
+                worker = usage.RemoteSyncWorker(
+                    gemini,
+                    ZoneInfo("Asia/Shanghai"),
+                    stopped,
+                    config_path=cfg_path,
+                    opener=_Opener(),
+                    network_probe=probe_fn,
+                    recovery_debounce=4.0,
+                    wake_recovery_delay=4.0,
+                    clock_source=lambda: (clock["mono"], clock["boot"]),
+                    push_timeout=0.08,
+                )
+                worker.start()
+                worker.update_cache({}, 0)
+
+                deadline = time.monotonic() + 2.0
+                while len(calls) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(calls), 1)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    st = usage.load_remote_sync_state(cfg_path)
+                    if st.get("status") == "error" and st.get("consecutive_failures") == 1:
+                        break
+                    time.sleep(0.01)
+                self.assertFalse(usage.load_remote_sync_state(cfg_path).get("is_transient_error"))
+
+                # Route switch and wake jump MUST NOT bypass permanent (401) backoff.
+                net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint="wifi-b")
+                clock["boot"] += 1200.0
+                time.sleep(0.05)
+                self.assertEqual(len(calls), 1)
+
+                # Coming back online from offline DOES trigger recovery, and continuous 2s flaps
+                # cannot starve pending recovery past the max(debounce*3, 10s) = 12s cap.
+                mode["value"] = "ok"
+                net_state["state"] = usage.NetworkState(is_reachable=False, fingerprint="offline")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if usage.load_remote_sync_state(cfg_path).get("status") == "offline":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(usage.load_remote_sync_state(cfg_path).get("status"), "offline")
+
+                flaps["remaining"] = 10
+                online_start_mono = clock["mono"]
+                net_state["state"] = usage.NetworkState(is_reachable=True, fingerprint="flap-1")
+                deadline = time.monotonic() + 3.0
+                while len(calls) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(len(calls), 2)
+                self.assertLessEqual(clock["mono"] - online_start_mono, 15.0)
+
+                # DNS / connect hang exceeding push_timeout raises transient timeout error promptly.
+                mode["value"] = "dns_hang"
+                with self.assertRaises(usage.RemoteSyncError) as ctx:
+                    worker._push_with_deadline(
+                        {"schema_version": 1, "event_id": "e1", "device": {"device_id": "dev-1", "client_version": "1.0", "platform": "linux"}},
+                        "https://panel.example.com/api/v1/usage/push",
+                        "tok-perm",
+                    )
+                self.assertTrue(ctx.exception.is_transient)
+                self.assertIn("超时", ctx.exception.message)
+
+                stopped.set()
+                worker.join(timeout=2.0)
+
+    def test_incremental_transcript_tailing_partial_writes_and_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini = Path(tmp) / ".gemini"
+            cli_path = gemini / "antigravity-cli/brain/sess-1/.system_generated/logs/transcript_full.jsonl"
+            cli_path.parent.mkdir(parents=True, exist_ok=True)
+            now = datetime(2026, 1, 2, 8, tzinfo=ZoneInfo("Asia/Shanghai"))
+            scanner = usage.Scanner(gemini)
+
+            line1 = self._response_line(10) + "\n"
+            cli_path.write_text(line1, encoding="utf-8")
+            rep1 = scanner.scan(now)["reports"]["all"]["today"]
+            self.assertEqual(rep1["overall"]["total_tokens"], 10)
+
+            # Active partial line write without newline must NOT advance offset past line1.
+            line2 = self._response_line(25) + "\n"
+            half = len(line2) // 2
+            with cli_path.open("a", encoding="utf-8") as fh:
+                fh.write(line2[:half])
+            rep2 = scanner.scan(now)["reports"]["all"]["today"]
+            self.assertEqual(rep2["overall"]["total_tokens"], 10)
+            key = (cli_path, "cli", "sess-1")
+            self.assertEqual(scanner._tail_cache[key].offset, len(line1.encode("utf-8")))
+
+            # Finishing line2 reads incrementally from line1's end offset via os.lseek.
+            with cli_path.open("a", encoding="utf-8") as fh:
+                fh.write(line2[half:])
+            lseek_offsets = []
+            orig_lseek = os.lseek
+            def spy_lseek(fd, pos, how):
+                lseek_offsets.append(pos)
+                return orig_lseek(fd, pos, how)
+
+            with patch.object(usage.os, "lseek", side_effect=spy_lseek):
+                rep3 = scanner.scan(now)["reports"]["all"]["today"]
+            self.assertEqual(rep3["overall"]["total_tokens"], 35)
+            self.assertEqual(lseek_offsets, [len(line1.encode("utf-8"))])
+
+            # Truncation with smaller size resets offset to 0 and reloads new contents.
+            line3 = self._response_line(7) + "\n"
+            with cli_path.open("w", encoding="utf-8") as fh:
+                fh.write(line3)
+            rep4 = scanner.scan(now)["reports"]["all"]["today"]
+            self.assertEqual(rep4["overall"]["total_tokens"], 7)
+
+    def test_serve_resilient_to_enospc_and_unexpected_errors(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gemini = root / ".gemini"
+            gemini.mkdir()
+            runtime = root / "run"
+            runtime.mkdir(mode=0o700)
+
+            attempts = {"count": 0}
+            seen_cache = []
+
+            class _FakeWorker:
+                def __init__(self, *args, **kwargs):
+                    self.stopped = args[2]
+                def start(self):
+                    pass
+                def update_cache(self, cache, failures):
+                    seen_cache.append((cache, failures))
+                def join(self, timeout=None):
+                    pass
+
+            def fake_write_snapshot(_dir, _snap):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                if attempts["count"] == 2:
+                    raise RuntimeError("transient serializer boom")
+
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}, clear=False), \
+                 patch.object(usage, "RemoteSyncWorker", _FakeWorker), \
+                 patch.object(usage, "write_snapshot", side_effect=fake_write_snapshot), \
+                 patch.object(usage, "INTERVAL", 0.02):
+                def _stop_soon():
+                    deadline = time.monotonic() + 2.0
+                    while attempts["count"] < 3 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    signal.raise_signal(signal.SIGTERM)
+                stopper = usage.Thread(target=_stop_soon, daemon=True)
+                stopper.start()
+                usage.serve(gemini, ZoneInfo("Asia/Shanghai"))
+                stopper.join(timeout=1.0)
+            self.assertGreaterEqual(attempts["count"], 3)
+            self.assertGreaterEqual(len(seen_cache), 3)
+
+    def test_dashboard_idle_redraw_skipped_and_main_broken_pipe_and_account_pool(self):
+        # 1. Dashboard.run skips window.erase() during idle ticks.
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini = Path(tmp) / ".gemini"
+            gemini.mkdir()
+
+            class _CountingWindow(FakeWindow):
+                def __init__(self, rows, cols):
+                    self.erase_calls = 0
+                    self.getch_calls = 0
+                    super().__init__(rows, cols)
+                def erase(self):
+                    self.erase_calls += 1
+                    super().erase()
+                def timeout(self, _ms):
+                    pass
+                def getch(self):
+                    self.getch_calls += 1
+                    return ord("q") if self.getch_calls >= 6 else -1
+
+            win = _CountingWindow(26, 100)
+            ticks = iter([100.0 + i * 0.001 for i in range(40)])
+            with patch.object(usage.curses, "has_colors", lambda: False), \
+                 patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True), \
+                 patch.object(usage, "monotonic", side_effect=lambda: next(ticks, 100.5)), \
+                 patch.object(usage, "_tui_guard_badge", return_value=None), \
+                 patch.object(usage.curses, "doupdate", lambda: None):
+                board = usage.Dashboard(win, gemini, ZoneInfo("Asia/Shanghai"), "today", "all")
+                board.snapshot = usage.Scanner(gemini).scan(datetime(2026, 1, 2, 8, tzinfo=ZoneInfo("Asia/Shanghai")))
+                board.accounts = []
+                board.pending_accounts = False
+                board.pending_usage = False
+                board.auto_update_started = True
+                board.next_refresh = 1e12
+                board.next_accounts = 1e12
+                board.retarget(usage.monotonic(), "switch")
+                board.meter_at = -1e9
+                # Advance past tween durations first so board is completely idle.
+                board.total = usage.Tween(0, 0, 90.0, 0.1)
+                board.scale = usage.Tween(0, 0, 90.0, 0.1)
+                board.bars = [usage.Tween(0, 0, 90.0, 0.1)]
+                board.composition = [usage.Tween(0, 0, 90.0, 0.1) for _ in range(3)]
+                board.underline = (usage.Tween(0, 0, 90.0, 0.1), usage.Tween(0, 0, 90.0, 0.1))
+                board.hero_text = board.fmt(0)
+                board.flash.clear()
+                win.erase_calls = 0
+                board.run()
+            self.assertEqual(win.getch_calls, 6)
+            self.assertLessEqual(win.erase_calls, 1)
+
+        # 2. main() handles BrokenPipeError cleanly and exits 0.
+        with patch.object(usage, "_main_impl", side_effect=BrokenPipeError("broken pipe")):
+            self.assertEqual(usage.main(), 0)
+
+        # 3. current_accounts reuses bounded module-level pool.
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini = Path(tmp) / ".gemini"
+            daemon_dir = gemini / "antigravity" / "daemon"
+            daemon_dir.mkdir(parents=True)
+            (daemon_dir / "ls_aaaaaaaa.json").write_text("{}")
+            (daemon_dir / "ls_bbbbbbbb.json").write_text("{}")
+            with patch.object(usage, "_query_account_endpoint", return_value=None):
+                self.assertEqual(usage.current_accounts(gemini), [])
+                pool1 = usage._ACCOUNT_PROBE_POOL
+                self.assertEqual(usage.current_accounts(gemini), [])
+                pool2 = usage._ACCOUNT_PROBE_POOL
+            self.assertIsNotNone(pool1)
+            self.assertIs(pool1, pool2)
+            self.assertEqual(pool1._max_workers, 4)
+
+    def test_guard_script_disabled_expired_allow_steady_allow_skip_and_reboot_monotonic(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        canonical = (repo_root / "scripts" / "agy_quota_guard.py").read_text(encoding="utf-8")
+        self.assertEqual(usage.QUOTA_GUARD_SCRIPT_SOURCE, canonical)
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agy_quota_guard_mod", repo_root / "scripts" / "agy_quota_guard.py")
+        guard_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guard_dir = Path(tmp) / "guard"
+            guard_dir.mkdir(mode=0o700)
+            past = (datetime.now(usage.dt_timezone.utc) - timedelta(hours=1)).isoformat()
+
+            # 1. Expired policy with fail_mode=closed MUST allow when guard_enabled=False or decision=disabled.
+            (guard_dir / "guard-config.json").write_text(json.dumps({"enabled": True, "fail_mode": "closed"}))
+            for disabled_policy in (
+                {"guard_enabled": False, "decision": "allow", "expires_at": past},
+                {"guard_enabled": True, "decision": "disabled", "expires_at": past},
+            ):
+                (guard_dir / "quota-policy.json").write_text(json.dumps(disabled_policy))
+                reply, meta = guard_mod._evaluate_pre_invocation(guard_dir, {})
+                self.assertEqual(reply, {})
+                self.assertEqual(meta["decision"], "allow")
+                self.assertEqual(meta["reason"], "panel_guard_disabled")
+
+            # 2. Steady allow skips lock & guard-state.json write within 60s.
+            future = (datetime.now(usage.dt_timezone.utc) + timedelta(minutes=10)).isoformat()
+            (guard_dir / "quota-policy.json").write_text(json.dumps({
+                "guard_enabled": True, "allowed": True, "decision": "allow", "expires_at": future,
+            }))
+            reply1, meta1 = guard_mod._evaluate_pre_invocation(guard_dir, {})
+            self.assertEqual(reply1, {})
+            guard_mod._record_pre_invocation_outcome(guard_dir, {"conversationId": "c1"}, meta1)
+            state_path = guard_dir / "guard-state.json"
+            lock_path = guard_dir / "guard.lock"
+            self.assertTrue(state_path.exists())
+            first_stat = state_path.stat()
+            lock_path.unlink(missing_ok=True)
+
+            reply2, meta2 = guard_mod._evaluate_pre_invocation(guard_dir, {})
+            guard_mod._record_pre_invocation_outcome(guard_dir, {"conversationId": "c2"}, meta2)
+            second_stat = state_path.stat()
+            self.assertEqual((first_stat.st_ino, first_stat.st_mtime_ns), (second_stat.st_ino, second_stat.st_mtime_ns))
+            self.assertFalse(lock_path.exists())
+
+            # 3. Monotonic loop window resets stale pre-reboot timestamps (> now_mono).
+            (guard_dir / "guard-rate.json").write_text(json.dumps({
+                "c-reboot": [time.monotonic() + 50000.0] * 10,
+            }))
+            guard_mod._record_pre_invocation_outcome(
+                guard_dir,
+                {"conversationId": "c-reboot"},
+                {"decision": "block", "reason": "quota_exceeded", "message": "stop"},
+            )
+            rates = json.loads((guard_dir / "guard-rate.json").read_text())
+            self.assertEqual(len(rates["c-reboot"]), 1)
+
+            # 4. _append_event appends via O_APPEND below 64KB and trims when exceeding 64KB.
+            events_path = guard_dir / "guard-events.ndjson"
+            events_path.unlink(missing_ok=True)
+            guard_mod._append_event(events_path, {"event": "e1"})
+            self.assertEqual(len(events_path.read_text().splitlines()), 1)
+            # Pre-seed >64KB of lines and append one more -> compacts to MAX_EVENT_LINES.
+            big_lines = "\n".join(json.dumps({"i": i, "pad": "x" * 200}) for i in range(350)) + "\n"
+            events_path.write_text(big_lines, encoding="utf-8")
+            self.assertGreater(events_path.stat().st_size, 64 * 1024)
+            guard_mod._append_event(events_path, {"event": "final"})
+            final_lines = events_path.read_text().splitlines()
+            self.assertEqual(len(final_lines), guard_mod.MAX_EVENT_LINES)
+            self.assertEqual(json.loads(final_lines[-1])["event"], "final")
+
+
 
 
 

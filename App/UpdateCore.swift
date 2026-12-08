@@ -556,6 +556,7 @@ final class UpdateNetworkClient: Sendable {
             config.httpShouldSetCookies = false
             config.timeoutIntervalForRequest = 20
             config.timeoutIntervalForResource = 300
+            config.tlsMinimumSupportedProtocolVersion = .TLSv12
             self.sessionConfiguration = config
         }
     }
@@ -1196,8 +1197,13 @@ enum UpdateInstaller {
     RELAUNCH_MODE="${7:-open}"
     BACKUP_APP="$WORK_DIR/backup.app"
 
-    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
-    exec >>"$LOG_FILE" 2>&1
+    LOG_DIR="$(dirname "$LOG_FILE")"
+    if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ ! -L "$LOG_DIR" ]; then
+      mkdir -p "$LOG_DIR" 2>/dev/null || true
+      if [ ! -L "$LOG_FILE" ]; then
+        exec >>"$LOG_FILE" 2>&1
+      fi
+    fi
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Starting update install pid=$OLD_PID target=$TARGET_APP"
 
     relaunch() {
@@ -1233,7 +1239,8 @@ enum UpdateInstaller {
 
     if ! mv "$STAGED_APP" "$TARGET_APP"; then
       echo "Swap failed; attempting rollback."
-      if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
+      if [ -e "$BACKUP_APP" ]; then
+        rm -rf "$TARGET_APP"
         mv "$BACKUP_APP" "$TARGET_APP" || true
       fi
       relaunch
@@ -1245,6 +1252,86 @@ enum UpdateInstaller {
 
     echo "Update swap succeeded; removing staging work directory."
     rm -rf "$WORK_DIR"
+    """
+
+    static let elevatedHelperScriptBody = """
+    set -eu
+
+    OLD_PID="$1"
+    STAGED_APP="$2"
+    TARGET_APP="$3"
+    WORK_DIR="$4"
+    TARGET_UID="$5"
+    RELAUNCH_MODE="${6:-open}"
+
+    ROOT_WORK="$(mktemp -d /tmp/agy-update.XXXXXX)"
+    chmod 700 "$ROOT_WORK"
+    chown 0:0 "$ROOT_WORK" 2>/dev/null || true
+    cleanup_root() {
+      rm -rf "$ROOT_WORK"
+    }
+    trap cleanup_root EXIT
+
+    if [ ! -d "$STAGED_APP" ] || [ -L "$STAGED_APP" ]; then
+      exit 1
+    fi
+
+    ROOT_STAGED_APP="$ROOT_WORK/staged.app"
+    BACKUP_APP="$ROOT_WORK/backup.app"
+    /usr/bin/ditto --noextattr --norsrc "$STAGED_APP" "$ROOT_STAGED_APP"
+
+    if [ ! -f "$ROOT_STAGED_APP/Contents/Info.plist" ] || ! /usr/bin/codesign --verify --deep --strict "$ROOT_STAGED_APP" >/dev/null 2>&1; then
+      exit 1
+    fi
+
+    relaunch() {
+      if [ "$RELAUNCH_MODE" != "open" ]; then
+        return 0
+      fi
+      if [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_UID" ]; then
+        launchctl asuser "$TARGET_UID" open "$TARGET_APP" >/dev/null 2>&1 || true
+      else
+        open "$TARGET_APP" >/dev/null 2>&1 || true
+      fi
+    }
+
+    # Wait up to 15s for the old process to exit cleanly before replacing the bundle.
+    i=0
+    while [ "$OLD_PID" -gt 1 ] 2>/dev/null && kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if [ "$OLD_PID" -gt 1 ] 2>/dev/null && kill -0 "$OLD_PID" 2>/dev/null; then
+      kill -TERM "$OLD_PID" 2>/dev/null || true
+      sleep 0.5
+    fi
+
+    if [ -e "$TARGET_APP" ]; then
+      if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+        relaunch
+        exit 1
+      fi
+    fi
+
+    if ! mv "$ROOT_STAGED_APP" "$TARGET_APP"; then
+      if [ -e "$BACKUP_APP" ]; then
+        rm -rf "$TARGET_APP"
+        mv "$BACKUP_APP" "$TARGET_APP" || true
+      fi
+      relaunch
+      exit 1
+    fi
+
+    xattr -cr "$TARGET_APP" 2>/dev/null || true
+    relaunch
+
+    if [ -n "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ]; then
+      if [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_UID" ]; then
+        launchctl asuser "$TARGET_UID" /bin/rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+      else
+        rm -rf "$WORK_DIR"
+      fi
+    fi
     """
 
     static func writeHelperScript(in workDir: URL) throws -> URL {
@@ -1313,25 +1400,24 @@ enum UpdateInstaller {
             throw UpdateError.notEligible(reason)
         }
 
-        let scriptURL = try writeHelperScript(in: workDir)
-        let helperArgs = [
-            scriptURL.path(percentEncoded: false),
-            String(currentPID),
-            stagedApp.path(percentEncoded: false),
-            targetApp.path(percentEncoded: false),
-            workDir.path(percentEncoded: false),
-            String(currentUID),
-            logFile.path(percentEncoded: false),
-            "open",
-        ]
-
         if needsElevation {
-            // Pass paths as raw AppleScript argv and quote each with `quoted form of` to avoid injection.
+            // Pass a self-contained inline script and arguments as AppleScript argv so root never executes
+            // a mutable script from the user-writable cache directory or writes to user-owned log paths.
+            let elevatedArgs = [
+                elevatedHelperScriptBody,
+                String(currentPID),
+                stagedApp.path(percentEncoded: false),
+                targetApp.path(percentEncoded: false),
+                workDir.path(percentEncoded: false),
+                String(currentUID),
+                "open",
+            ]
             let appleScript = """
             on run argv
-                set cmd to "/usr/bin/nohup /bin/sh"
-                repeat with arg in argv
-                    set cmd to cmd & " " & quoted form of (arg as text)
+                set inlineScript to item 1 of argv
+                set cmd to "/usr/bin/nohup /bin/sh -c " & quoted form of inlineScript & " agy-update-installer"
+                repeat with idx from 2 to count of argv
+                    set cmd to cmd & " " & quoted form of ((item idx of argv) as text)
                 end repeat
                 set cmd to cmd & " >/dev/null 2>&1 &"
                 do shell script cmd with administrator privileges
@@ -1339,7 +1425,7 @@ enum UpdateInstaller {
             """
             let result = try await SubprocessRunner.run(
                 executable: "/usr/bin/osascript",
-                arguments: ["-e", appleScript, "--"] + helperArgs
+                arguments: ["-e", appleScript, "--"] + elevatedArgs
             )
             guard result.status == 0 else {
                 let stderr = result.stderrString
@@ -1349,6 +1435,17 @@ enum UpdateInstaller {
                 throw UpdateError.installFailed(stderr.isEmpty ? "管理员授权失败" : stderr)
             }
         } else {
+            let scriptURL = try writeHelperScript(in: workDir)
+            let helperArgs = [
+                scriptURL.path(percentEncoded: false),
+                String(currentPID),
+                stagedApp.path(percentEncoded: false),
+                targetApp.path(percentEncoded: false),
+                workDir.path(percentEncoded: false),
+                String(currentUID),
+                logFile.path(percentEncoded: false),
+                "open",
+            ]
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
             process.arguments = ["/bin/sh"] + helperArgs

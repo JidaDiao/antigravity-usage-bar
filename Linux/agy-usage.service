@@ -10,6 +10,8 @@ Restart=on-failure
 RestartSec=5s
 UMask=0077
 NoNewPrivileges=yes
+MemoryMax=256M
+CPUQuota=50%
 
 [Install]
 WantedBy=default.target

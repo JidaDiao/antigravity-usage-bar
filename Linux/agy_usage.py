@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
@@ -11,6 +11,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import locale
 import math
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event, Lock, Thread
+import time
 from time import monotonic, time as wall_time
 from unicodedata import category as unicode_category, combining, east_asian_width
 from urllib import error as urllib_error, request as urllib_request
@@ -99,6 +101,9 @@ REMOTE_SYNC_TIMEOUT = 10
 REMOTE_SYNC_MAX_ERROR_BYTES = 16 * 1024
 REMOTE_SYNC_MAX_ERROR_LEN = 200
 REMOTE_SYNC_MAX_BACKOFF_MINUTES = 60
+REMOTE_SYNC_TRANSIENT_RETRY_DELAYS = (15, 30, 60, 120, 300, 600, 900)
+REMOTE_SYNC_RECOVERY_DEBOUNCE = 2.0
+REMOTE_SYNC_WAKE_RECOVERY_DELAY = 3.0
 REMOTE_SYNC_DEFAULT_INTERVAL = 5
 REMOTE_SYNC_CONFIG_FILENAME = "remote-sync.json"
 REMOTE_SYNC_STATE_FILENAME = "remote-sync-state.json"
@@ -285,24 +290,59 @@ def regular_stamp(path):
     return stamp(info)
 
 
-def read_transcript(path, expected_stamp, session_id=""):
+def _read_boundary_sig(descriptor, offset):
+    if offset <= 0:
+        return (b"", b"")
+    head_len = min(64, offset)
+    tail_start = max(0, offset - 64)
+    tail_len = offset - tail_start
+    return (
+        os.pread(descriptor, head_len, 0),
+        os.pread(descriptor, tail_len, tail_start),
+    )
+
+
+def read_transcript(path, expected_stamp, session_id="", start_offset=0, return_offset=False, expected_boundary=None):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or stamp(info) != expected_stamp:
+        expected_dev, expected_ino, _, _ = expected_stamp
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != expected_dev or info.st_ino != expected_ino:
             raise OSError("Transcript changed before reading")
+        was_reset = False
+        effective_offset = start_offset
+        if effective_offset < 0 or info.st_size < effective_offset:
+            effective_offset = 0
+            was_reset = True
+        elif effective_offset > 0 and expected_boundary is not None:
+            # Detect in-place truncation+rewrite (e.g. O_TRUNC) on the same inode.
+            if _read_boundary_sig(descriptor, effective_offset) != expected_boundary:
+                effective_offset = 0
+                was_reset = True
+        if effective_offset > 0:
+            os.lseek(descriptor, effective_offset, os.SEEK_SET)
         responses, user_inputs = [], []
-        for line in stream:
-            # The writer commits a JSONL record by appending its newline.
-            if line.endswith(b"\n"):
-                parsed = parse_line(line, session_id)
-                if isinstance(parsed, Response):
-                    responses.append(parsed)
-                elif isinstance(parsed, UserInput):
-                    user_inputs.append(parsed)
-        if stamp(os.fstat(descriptor)) != expected_stamp:
-            raise OSError("Transcript changed during reading")
-    return responses, user_inputs
+        consumed = 0
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            for line in stream:
+                # The writer commits a JSONL record by appending its newline.
+                if line.endswith(b"\n"):
+                    consumed += len(line)
+                    parsed = parse_line(line, session_id)
+                    if isinstance(parsed, Response):
+                        responses.append(parsed)
+                    elif isinstance(parsed, UserInput):
+                        user_inputs.append(parsed)
+                else:
+                    # Leave any unterminated trailing line unconsumed for the next poll.
+                    break
+        next_offset = effective_offset + consumed
+        if return_offset:
+            next_boundary = _read_boundary_sig(descriptor, next_offset)
+            return responses, user_inputs, next_offset, next_boundary, was_reset
+        return responses, user_inputs
+    finally:
+        os.close(descriptor)
 
 
 class SessionMetadataReader:
@@ -687,10 +727,22 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
     }
 
 
+@dataclass(frozen=True)
+class TranscriptEntry:
+    dev: int
+    ino: int
+    offset: int
+    responses: list
+    user_inputs: list
+    stamp: tuple
+    boundary: tuple | None = None
+
+
 class Scanner:
     def __init__(self, root):
         self.root = root
         self.cache = {}
+        self._tail_cache = {}
         self.metadata_reader = SessionMetadataReader(root)
         self.previous_day = None
         self.previous_hour = None
@@ -742,27 +794,89 @@ class Scanner:
             failures["cli"] += 1
 
     def scan(self, now):
-        failures, next_cache = Counter(), {}
+        failures, next_cache, next_tail = Counter(), {}, {}
         session_metadata, metadata_changed = self.metadata_reader.refresh()
         changed = metadata_changed
         for path, source, session_id in self.discover(failures):
             key = (path, source, session_id)
+            previous_tail = self._tail_cache.get(key)
             previous = self.cache.get(key)
             try:
                 info = metadata(path)
                 if info is None or not stat.S_ISREG(info.st_mode):
                     continue
                 current_stamp = stamp(info)
-                if previous is not None and previous[0] == current_stamp:
-                    next_cache[key] = previous
+                if previous_tail is not None and previous_tail.stamp == current_stamp:
+                    next_tail[key] = previous_tail
+                    next_cache[key] = (previous_tail.stamp, (previous_tail.responses, previous_tail.user_inputs))
                     continue
-                next_cache[key] = current_stamp, read_transcript(path, current_stamp, session_id)
-                changed = True
+                if (
+                    previous_tail is not None
+                    and previous_tail.dev == info.st_dev
+                    and previous_tail.ino == info.st_ino
+                    and info.st_size >= previous_tail.offset
+                ):
+                    result = read_transcript(
+                        path,
+                        current_stamp,
+                        session_id,
+                        start_offset=previous_tail.offset,
+                        return_offset=True,
+                        expected_boundary=previous_tail.boundary,
+                    )
+                    if len(result) == 5:
+                        delta_responses, delta_inputs, next_offset, next_boundary, was_reset = result
+                    elif len(result) == 3:
+                        delta_responses, delta_inputs, next_offset = result
+                        next_boundary = None
+                        was_reset = False
+                    else:
+                        delta_responses, delta_inputs = result
+                        next_offset = info.st_size
+                        next_boundary = None
+                        was_reset = False
+                    if was_reset:
+                        responses = delta_responses
+                        user_inputs = delta_inputs
+                        changed = True
+                    else:
+                        # Build fresh lists so shallow-copied cache snapshots remain immutable for RemoteSyncWorker.
+                        responses = previous_tail.responses + delta_responses
+                        user_inputs = previous_tail.user_inputs + delta_inputs
+                        if delta_responses or delta_inputs:
+                            changed = True
+                else:
+                    result = read_transcript(
+                        path,
+                        current_stamp,
+                        session_id,
+                        start_offset=0,
+                        return_offset=True,
+                    )
+                    if len(result) == 5:
+                        responses, user_inputs, next_offset, next_boundary, _ = result
+                    elif len(result) == 3:
+                        responses, user_inputs, next_offset = result
+                        next_boundary = None
+                    else:
+                        responses, user_inputs = result
+                        next_offset = info.st_size
+                        next_boundary = None
+                    changed = True
+                entry = TranscriptEntry(
+                    info.st_dev, info.st_ino, next_offset, responses, user_inputs, current_stamp, next_boundary
+                )
+                next_tail[key] = entry
+                next_cache[key] = (current_stamp, (responses, user_inputs))
             except OSError:
                 failures[source] += 1
-                if previous is not None:
+                if previous_tail is not None:
+                    next_tail[key] = previous_tail
+                    next_cache[key] = (previous_tail.stamp, (previous_tail.responses, previous_tail.user_inputs))
+                elif previous is not None:
                     next_cache[key] = previous
         changed = changed or self.cache.keys() != next_cache.keys()
+        self._tail_cache = next_tail
         self.cache = next_cache
         self.last_failures = Counter(failures)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -825,7 +939,7 @@ def _write_json_atomic(directory, filename, payload):
     with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as scratch:
         temporary = Path(scratch.name)
         try:
-            json.dump(payload, scratch, ensure_ascii=False)
+            json.dump(payload, scratch, ensure_ascii=False, separators=(",", ":"))
             scratch.close()
             temporary.replace(directory / filename)
         finally:
@@ -913,6 +1027,9 @@ def serve(root, timezone, sync_config_path=None):
         stopped = Event()
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         signal.signal(signal.SIGINT, lambda *_: stopped.set())
+        if hasattr(signal, "SIGPIPE"):
+            # Daemon HTTP connections must receive BrokenPipeError rather than terminating on SIGPIPE.
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN)
         scanner = Scanner(root)
         sync_worker = RemoteSyncWorker(root, timezone, stopped, config_path=sync_config_path)
         sync_worker.start()
@@ -922,17 +1039,17 @@ def serve(root, timezone, sync_config_path=None):
                 try:
                     now = datetime.now(timezone)
                     snapshot = scanner.scan(now)
+                    sync_worker.update_cache(
+                        dict(scanner.cache),
+                        sum(scanner.last_failures.values()),
+                    )
                     if not snapshot_written or scanner.last_changed or not (directory / "usage.json").exists():
                         write_snapshot(directory, snapshot)
                         snapshot_written = True
                     else:
                         # Avoid re-serializing multi-megabyte snapshots when nothing changed.
                         write_heartbeat(directory, root, now)
-                    sync_worker.update_cache(
-                        dict(scanner.cache),
-                        sum(scanner.last_failures.values()),
-                    )
-                except OSError as error:
+                except Exception as error:
                     print(f"agy-usage serve: {error}", file=sys.stderr)
                 stopped.wait(INTERVAL)
         finally:
@@ -1517,6 +1634,21 @@ def _query_account_endpoint(path):
     return None
 
 
+_ACCOUNT_PROBE_POOL = None
+_ACCOUNT_PROBE_POOL_LOCK = Lock()
+
+
+def _get_account_probe_pool():
+    global _ACCOUNT_PROBE_POOL
+    with _ACCOUNT_PROBE_POOL_LOCK:
+        if _ACCOUNT_PROBE_POOL is None:
+            _ACCOUNT_PROBE_POOL = ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="agy-account-probe",
+            )
+        return _ACCOUNT_PROBE_POOL
+
+
 def current_accounts(root):
     directory = root / "antigravity" / "daemon"
     try:
@@ -1531,19 +1663,17 @@ def current_accounts(root):
         results = [_query_account_endpoint(candidates[0])]
     else:
         results = []
-        pool = ThreadPoolExecutor(max_workers=min(8, len(candidates)))
+        pool = _get_account_probe_pool()
+        futures = [pool.submit(_query_account_endpoint, path) for path in candidates]
         try:
-            futures = [pool.submit(_query_account_endpoint, path) for path in candidates]
-            try:
-                for future in as_completed(futures, timeout=3.0):
-                    try:
-                        results.append(future.result())
-                    except Exception:
-                        continue
-            except TimeoutError:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            for future in as_completed(futures, timeout=4.0):
+                try:
+                    results.append(future.result())
+                except Exception:
+                    continue
+        except (TimeoutError, FuturesTimeoutError):
+            for future in futures:
+                future.cancel()
     # Sort before case-insensitive deduplication so concurrent probe order stays deterministic.
     deduped = []
     by_email = {}
@@ -1583,11 +1713,12 @@ def display_accounts(accounts):
 
 
 class RemoteSyncError(Exception):
-    def __init__(self, message, status_code=None, is_auth_error=False):
+    def __init__(self, message, status_code=None, is_auth_error=False, is_transient=False):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.is_auth_error = is_auth_error
+        self.is_transient = bool(is_transient)
 
 
 def format_model_display_name(model_id):
@@ -2258,14 +2389,250 @@ def build_remote_sync_payload(
     }
 
 
-def remote_sync_backoff_seconds(interval_minutes, consecutive_failures):
+def remote_sync_backoff_seconds(interval_minutes, consecutive_failures, is_transient=False):
     base_minutes = min(max(int(interval_minutes), 1), 1440)
     if consecutive_failures <= 0:
         return base_minutes * 60
+    if is_transient:
+        idx = min(consecutive_failures - 1, len(REMOTE_SYNC_TRANSIENT_RETRY_DELAYS) - 1)
+        return REMOTE_SYNC_TRANSIENT_RETRY_DELAYS[idx]
     shift = min(consecutive_failures, 6)
     multiplied = base_minutes * (1 << shift)
     capped = max(base_minutes, min(multiplied, REMOTE_SYNC_MAX_BACKOFF_MINUTES))
     return capped * 60
+
+
+@dataclass(frozen=True)
+class NetworkState:
+    is_reachable: bool
+    fingerprint: str
+
+
+def is_loopback_endpoint(endpoint_url):
+    if not endpoint_url:
+        return False
+    try:
+        host = (urlsplit(endpoint_url.strip()).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _udp_local_source_ip(ip_text, port=80):
+    try:
+        addr_obj = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False, ""
+    family = socket.AF_INET6 if addr_obj.version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.connect((ip_text, int(port or 80)))
+        sockname = sock.getsockname()
+        return True, (sockname[0] if sockname else "")
+    except OSError:
+        return False, ""
+    finally:
+        sock.close()
+
+
+_VIRTUAL_IFACE_PREFIXES = (
+    "veth",
+    "docker",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "podman",
+    "kube-ipvs",
+)
+
+
+def _is_virtual_iface(name):
+    if not name:
+        return False
+    lowered = name.strip().lower()
+    return lowered == "lo" or lowered.startswith(_VIRTUAL_IFACE_PREFIXES)
+
+
+def _read_iface_states(sys_net_path):
+    states = {}
+    if not sys_net_path or not sys_net_path.exists():
+        return states
+    try:
+        entries = list(sys_net_path.iterdir())
+    except OSError:
+        return states
+    for entry in entries:
+        name = entry.name
+        if not name or _is_virtual_iface(name):
+            continue
+        operstate = ""
+        carrier = ""
+        try:
+            operstate = (entry / "operstate").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            pass
+        try:
+            carrier = (entry / "carrier").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+        states[name] = (operstate, carrier)
+    return states
+
+
+def _iface_is_down(iface_states, iface):
+    info = iface_states.get(iface)
+    if not info:
+        return False
+    operstate, carrier = info
+    if operstate == "down":
+        return True
+    if carrier == "0" and operstate not in ("up", "unknown"):
+        return True
+    return False
+
+
+def _parse_proc_ipv4_routes(proc_route_path, iface_states):
+    routes = []
+    try:
+        lines = proc_route_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return routes
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface, dest, gw, flags_hex = parts[0], parts[1], parts[2], parts[3]
+        if _is_virtual_iface(iface):
+            continue
+        try:
+            flags = int(flags_hex, 16)
+        except ValueError:
+            continue
+        if not (flags & 0x1):
+            continue
+        if _iface_is_down(iface_states, iface):
+            continue
+        routes.append(f"v4:{iface}:{dest}:{gw}:{flags_hex}")
+    return routes
+
+
+def _parse_proc_ipv6_routes(proc_ipv6_route_path, iface_states):
+    routes = []
+    try:
+        lines = proc_ipv6_route_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return routes
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        dest, prefix_len, next_hop, flags_hex, iface = parts[0], parts[1], parts[4], parts[8], parts[9]
+        if _is_virtual_iface(iface):
+            continue
+        try:
+            flags = int(flags_hex, 16)
+        except ValueError:
+            continue
+        if not (flags & 0x1):
+            continue
+        if _iface_is_down(iface_states, iface):
+            continue
+        routes.append(f"v6:{iface}:{dest}/{prefix_len}:{next_hop}:{flags_hex}")
+    return routes
+
+
+def probe_network_state(
+    endpoint_url="",
+    proc_route_path=Path("/proc/net/route"),
+    proc_ipv6_route_path=Path("/proc/net/ipv6_route"),
+    sys_net_path=Path("/sys/class/net"),
+    resolv_paths=(Path("/etc/resolv.conf"), Path("/run/systemd/resolve/resolv.conf")),
+):
+    if endpoint_url and is_loopback_endpoint(endpoint_url):
+        return NetworkState(is_reachable=True, fingerprint="loopback")
+
+    target_ip = None
+    target_port = 80
+    if endpoint_url:
+        try:
+            parsed = urlsplit(endpoint_url.strip())
+            host = (parsed.hostname or "").strip()
+            target_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            if host:
+                try:
+                    ipaddress.ip_address(host)
+                    target_ip = host
+                except ValueError:
+                    target_ip = None
+        except ValueError:
+            target_ip = None
+
+    resolv_meta = []
+    for rpath in resolv_paths:
+        try:
+            st = rpath.stat()
+            resolv_meta.append(f"{rpath}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            continue
+
+    has_proc_route = proc_route_path is not None and proc_route_path.exists()
+    has_proc_v6 = proc_ipv6_route_path is not None and proc_ipv6_route_path.exists()
+
+    if has_proc_route or has_proc_v6:
+        iface_states = _read_iface_states(sys_net_path)
+        routes = []
+        if has_proc_route:
+            routes.extend(_parse_proc_ipv4_routes(proc_route_path, iface_states))
+        if has_proc_v6:
+            routes.extend(_parse_proc_ipv6_routes(proc_ipv6_route_path, iface_states))
+        has_route = bool(routes)
+        local_src = ""
+        if target_ip is not None:
+            udp_ok, local_src = _udp_local_source_ip(target_ip, target_port)
+            is_reachable = has_route and udp_ok
+        else:
+            is_reachable = has_route
+            if has_route:
+                _, local_src = _udp_local_source_ip("1.1.1.1", 80)
+
+        iface_summary = [f"{name}:{st[0]}:{st[1]}" for name, st in sorted(iface_states.items())]
+        digest_input = "\n".join([
+            f"reachable={int(is_reachable)}",
+            "routes=" + ",".join(sorted(routes)),
+            "ifaces=" + ",".join(iface_summary),
+            "resolv=" + ",".join(resolv_meta),
+            f"src={local_src}",
+        ])
+        fp = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+        return NetworkState(is_reachable=is_reachable, fingerprint=fp)
+
+    probe_ip = target_ip or "1.1.1.1"
+    probe_port = target_port if target_ip else 80
+    _, local_src = _udp_local_source_ip(probe_ip, probe_port)
+    digest_input = "\n".join([
+        "fallback",
+        "resolv=" + ",".join(resolv_meta),
+        f"src={local_src}",
+    ])
+    fp = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+    return NetworkState(is_reachable=True, fingerprint=fp)
+
+
+def _monotonic_boottime_or_wall():
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
+        except OSError:
+            pass
+    return wall_time()
 
 
 class _SyncNoRedirectHandler(urllib_request.HTTPRedirectHandler):
@@ -2365,7 +2732,12 @@ def push_remote_sync_payload(payload, endpoint_url, token="", opener=None):
                 suffix = f"：{detail}" if detail else "，请检查 Token"
                 raise RemoteSyncError(f"鉴权失败（HTTP {status}）{suffix}", status_code=status, is_auth_error=True)
             suffix = f"：{detail}" if detail else ""
-            raise RemoteSyncError(f"服务端返回异常（HTTP {status}）{suffix}", status_code=status)
+            is_transient = status >= 500 or status in (408, 429)
+            raise RemoteSyncError(
+                f"服务端返回异常（HTTP {status}）{suffix}",
+                status_code=status,
+                is_transient=is_transient,
+            )
     except urllib_error.HTTPError as error:
         status = error.code
         try:
@@ -2379,20 +2751,25 @@ def push_remote_sync_payload(payload, endpoint_url, token="", opener=None):
             suffix = f"：{detail}" if detail else "，请检查 Token"
             raise RemoteSyncError(f"鉴权失败（HTTP {status}）{suffix}", status_code=status, is_auth_error=True) from None
         suffix = f"：{detail}" if detail else ""
-        raise RemoteSyncError(f"服务端拒绝（HTTP {status}）{suffix}", status_code=status) from None
+        is_transient = status >= 500 or status in (408, 429)
+        raise RemoteSyncError(
+            f"服务端拒绝（HTTP {status}）{suffix}",
+            status_code=status,
+            is_transient=is_transient,
+        ) from None
     except urllib_error.URLError as error:
         reason = error.reason
         if isinstance(reason, TimeoutError) or isinstance(reason, socket.timeout):
-            raise RemoteSyncError("连接超时（超过 10 秒）") from None
+            raise RemoteSyncError("连接超时（超过 10 秒）", is_transient=True) from None
         if isinstance(reason, ssl.SSLError):
-            raise RemoteSyncError(f"TLS 证书校验失败：{reason}") from None
-        raise RemoteSyncError(f"无法连接到服务器：{reason}") from None
+            raise RemoteSyncError(f"TLS 证书校验失败：{reason}", is_transient=True) from None
+        raise RemoteSyncError(f"无法连接到服务器：{reason}", is_transient=True) from None
     except (TimeoutError, socket.timeout):
-        raise RemoteSyncError("连接超时（超过 10 秒）") from None
+        raise RemoteSyncError("连接超时（超过 10 秒）", is_transient=True) from None
     except (http.client.HTTPException, ValueError) as error:
-        raise RemoteSyncError(f"HTTP 协议或请求异常：{error}") from None
+        raise RemoteSyncError(f"HTTP 协议或请求异常：{error}", is_transient=True) from None
     except OSError as error:
-        raise RemoteSyncError(f"网络错误：{error}") from None
+        raise RemoteSyncError(f"网络错误：{error}", is_transient=True) from None
 
 
 def _persist_account_cache_if_needed(
@@ -2443,17 +2820,77 @@ def _persist_account_cache_if_needed(
 class RemoteSyncWorker(Thread):
     """Background pusher owned by `agy-usage serve`, decoupled from the 5s local scan loop."""
 
-    def __init__(self, root, timezone, stopped, config_path=None, opener=None):
+    def __init__(
+        self,
+        root,
+        timezone,
+        stopped,
+        config_path=None,
+        opener=None,
+        network_probe=None,
+        recovery_debounce=REMOTE_SYNC_RECOVERY_DEBOUNCE,
+        wake_recovery_delay=REMOTE_SYNC_WAKE_RECOVERY_DELAY,
+        clock_source=None,
+        push_timeout=None,
+    ):
         super().__init__(name="agy-remote-sync", daemon=True)
         self.root = root
         self.timezone = timezone
         self.stopped = stopped
         self.config_path = remote_sync_config_path(config_path)
         self.opener = opener
+        if network_probe is not None:
+            self.network_probe = network_probe
+        elif opener is not None:
+            self.network_probe = lambda _url: NetworkState(is_reachable=True, fingerprint="mock-online")
+        else:
+            self.network_probe = probe_network_state
+        self.recovery_debounce = float(recovery_debounce)
+        self.wake_recovery_delay = float(wake_recovery_delay)
+        self.clock_source = clock_source or (lambda: (monotonic(), _monotonic_boottime_or_wall()))
+        self.push_timeout = push_timeout
         self._lock = Lock()
         self._cache = None
         self._read_failures = 0
         self._has_data = Event()
+
+    def _push_with_deadline(self, payload, endpoint_url, token):
+        deadline_seconds = float(
+            (REMOTE_SYNC_TIMEOUT + 5) if self.push_timeout is None else self.push_timeout
+        )
+        outcome = {}
+        done = Event()
+
+        def _run_push():
+            try:
+                outcome["result"] = push_remote_sync_payload(
+                    payload,
+                    endpoint_url,
+                    token,
+                    opener=self.opener,
+                )
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        helper = Thread(target=_run_push, name="agy-remote-sync-push", daemon=True)
+        helper.start()
+        deadline = monotonic() + max(0.0, deadline_seconds)
+        while not done.is_set():
+            if self.stopped.is_set():
+                return None
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            done.wait(min(0.25, remaining))
+        if not done.is_set():
+            if self.stopped.is_set():
+                return None
+            raise RemoteSyncError("连接超时（网络或 DNS 响应超时）", is_transient=True)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
 
     def update_cache(self, cache_copy, read_failures):
         with self._lock:
@@ -2489,14 +2926,21 @@ class RemoteSyncWorker(Thread):
 
     def run(self):
         consecutive_failures = 0
+        last_error_is_transient = False
         last_mtime = object()
         cached_base_config = None
         config_load_error = None
         tried_persist_missing = False
         has_sent_startup = False
         next_push_at = 0.0
+        pending_recovery_at = None
+        pending_recovery_since = None
         suggested_sync_interval = None
         last_push_done_mono = None
+        last_success_boot = None
+        prev_net_state = None
+        recorded_offline = False
+        prev_mono, prev_boot = self.clock_source()
         trigger_path = quota_guard_dir() / QUOTA_GUARD_TRIGGER_FILENAME
         try:
             last_trigger_mtime = trigger_path.stat().st_mtime_ns if trigger_path.exists() else None
@@ -2526,7 +2970,11 @@ class RemoteSyncWorker(Thread):
                             config_load_error = None
                     if last_mtime is not None or current_mtime is not None:
                         consecutive_failures = 0
+                        last_error_is_transient = False
                         next_push_at = 0.0
+                        pending_recovery_at = None
+                        pending_recovery_since = None
+                        recorded_offline = False
                     last_mtime = current_mtime
 
                 effective = resolve_effective_sync_config(cached_base_config)
@@ -2534,6 +2982,10 @@ class RemoteSyncWorker(Thread):
                 if not effective["enabled"] or valid_url is None or config_load_error is not None:
                     has_sent_startup = False
                     next_push_at = 0.0
+                    pending_recovery_at = None
+                    pending_recovery_since = None
+                    recorded_offline = False
+                    prev_net_state = None
                     self.stopped.wait(2.0)
                     continue
 
@@ -2548,10 +3000,75 @@ class RemoteSyncWorker(Thread):
                     self.stopped.wait(1.0)
                     continue
 
-                now_mono = monotonic()
+                now_mono, now_boot = self.clock_source()
+                sleep_gap = (now_boot - prev_boot) - (now_mono - prev_mono)
+                wake_threshold = 10.0 if hasattr(time, "CLOCK_BOOTTIME") else 30.0
+                woke_from_sleep = sleep_gap >= wake_threshold
+                prev_mono, prev_boot = now_mono, now_boot
+
+                net_state = self.network_probe(effective["endpoint_url"])
+                if not net_state.is_reachable:
+                    prev_net_state = net_state
+                    pending_recovery_at = None
+                    pending_recovery_since = None
+                    if not recorded_offline:
+                        previous = load_remote_sync_state(self.config_path)
+                        save_remote_sync_state({
+                            "status": "offline",
+                            "last_attempt_at": previous.get("last_attempt_at"),
+                            "last_success_at": previous.get("last_success_at"),
+                            "last_status_code": previous.get("last_status_code"),
+                            "last_error": previous.get("last_error"),
+                            "consecutive_failures": consecutive_failures,
+                            "network_online": False,
+                            "next_retry_at": None,
+                            "trigger": previous.get("trigger"),
+                        }, self.config_path)
+                        recorded_offline = True
+                    self.stopped.wait(2.0)
+                    continue
+
+                recorded_offline = False
+                came_online = prev_net_state is not None and not prev_net_state.is_reachable
+                route_changed = (
+                    prev_net_state is not None
+                    and prev_net_state.is_reachable
+                    and prev_net_state.fingerprint != net_state.fingerprint
+                )
+                prev_net_state = net_state
+
+                normal_interval_seconds = remote_sync_backoff_seconds(effective["interval_minutes"], 0)
+                if consecutive_failures == 0 and suggested_sync_interval is not None:
+                    normal_interval_seconds = min(normal_interval_seconds, max(15, suggested_sync_interval))
+                is_overdue = (last_success_boot is None) or ((now_boot - last_success_boot) >= normal_interval_seconds)
+
+                in_permanent_backoff = consecutive_failures > 0 and not last_error_is_transient
+                recovery_event = came_online or (
+                    (route_changed or woke_from_sleep) and not in_permanent_backoff
+                )
+                if recovery_event:
+                    needs_recovery = (
+                        came_online
+                        or consecutive_failures > 0
+                        or (not has_sent_startup)
+                        or is_overdue
+                    )
+                    if needs_recovery:
+                        if last_error_is_transient:
+                            consecutive_failures = 0
+                        debounce = self.wake_recovery_delay if woke_from_sleep else self.recovery_debounce
+                        if pending_recovery_since is None:
+                            pending_recovery_since = now_mono
+                        max_wait = max(debounce * 3.0, 10.0)
+                        pending_recovery_at = min(now_mono + debounce, pending_recovery_since + max_wait)
+                        if pending_recovery_at > now_mono:
+                            next_push_at = pending_recovery_at
+                        elif next_push_at > 0:
+                            next_push_at = min(next_push_at, pending_recovery_at)
+
                 if next_push_at > now_mono:
                     triggered = False
-                    if consecutive_failures == 0:
+                    if consecutive_failures == 0 and pending_recovery_at is None:
                         try:
                             if trigger_path.exists():
                                 trig_mtime = trigger_path.stat().st_mtime_ns
@@ -2567,6 +3084,8 @@ class RemoteSyncWorker(Thread):
                         self.stopped.wait(min(2.0, next_push_at - now_mono))
                         continue
 
+                pending_recovery_at = None
+                pending_recovery_since = None
                 cache_copy, read_failures = self._snapshot_cache()
                 if cache_copy is None:
                     self.stopped.wait(1.0)
@@ -2603,15 +3122,17 @@ class RemoteSyncWorker(Thread):
                 )
 
                 try:
-                    result = push_remote_sync_payload(
+                    result = self._push_with_deadline(
                         payload,
                         effective["endpoint_url"],
                         effective["token"],
-                        opener=self.opener,
                     )
+                    if result is None:
+                        break
                     has_sent_startup = True
                     consecutive_failures = 0
-                    last_push_done_mono = monotonic()
+                    last_error_is_transient = False
+                    last_push_done_mono, last_success_boot = self.clock_source()
                     try:
                         if trigger_path.exists():
                             last_trigger_mtime = trigger_path.stat().st_mtime_ns
@@ -2638,12 +3159,49 @@ class RemoteSyncWorker(Thread):
                         "last_status_code": result["status_code"],
                         "last_error": None,
                         "consecutive_failures": 0,
+                        "network_online": True,
+                        "next_retry_at": None,
                         "trigger": trigger,
                     }, self.config_path)
+                    if suggested_sync_interval is not None:
+                        delay = min(
+                            remote_sync_backoff_seconds(effective["interval_minutes"], 0),
+                            max(15, suggested_sync_interval),
+                        )
+                    else:
+                        delay = remote_sync_backoff_seconds(effective["interval_minutes"], 0)
+                    next_push_at = last_push_done_mono + delay
                 except RemoteSyncError as error:
                     has_sent_startup = True
+                    last_push_done_mono = self.clock_source()[0]
+                    post_net = self.network_probe(effective["endpoint_url"])
+                    if not post_net.is_reachable:
+                        prev_net_state = post_net
+                        recorded_offline = True
+                        previous = load_remote_sync_state(self.config_path)
+                        save_remote_sync_state({
+                            "status": "offline",
+                            "last_attempt_at": payload["sent_at"],
+                            "last_success_at": previous.get("last_success_at"),
+                            "last_status_code": error.status_code,
+                            "last_error": error.message,
+                            "consecutive_failures": consecutive_failures,
+                            "network_online": False,
+                            "next_retry_at": None,
+                            "trigger": trigger,
+                        }, self.config_path)
+                        print(f"agy-usage serve sync offline: {error.message}", file=sys.stderr)
+                        self.stopped.wait(2.0)
+                        continue
+
                     consecutive_failures += 1
-                    last_push_done_mono = monotonic()
+                    last_error_is_transient = error.is_transient
+                    delay = remote_sync_backoff_seconds(
+                        effective["interval_minutes"],
+                        consecutive_failures,
+                        is_transient=error.is_transient,
+                    )
+                    next_retry_dt = datetime.now(self.timezone) + timedelta(seconds=delay)
                     previous = load_remote_sync_state(self.config_path)
                     save_remote_sync_state({
                         "status": "error",
@@ -2652,28 +3210,28 @@ class RemoteSyncWorker(Thread):
                         "last_status_code": error.status_code,
                         "last_error": error.message,
                         "consecutive_failures": consecutive_failures,
+                        "network_online": True,
+                        "is_transient_error": error.is_transient,
+                        "next_retry_at": format_iso_shanghai(next_retry_dt, self.timezone),
                         "trigger": trigger,
                     }, self.config_path)
                     print(f"agy-usage serve sync: {error.message}", file=sys.stderr)
-
-                if consecutive_failures == 0 and suggested_sync_interval is not None:
-                    delay = min(
-                        remote_sync_backoff_seconds(effective["interval_minutes"], 0),
-                        max(15, suggested_sync_interval),
-                    )
-                else:
-                    delay = remote_sync_backoff_seconds(effective["interval_minutes"], consecutive_failures)
-                next_push_at = monotonic() + delay
+                    next_push_at = self.clock_source()[0] + delay
             except Exception as error:
                 # Never let an unexpected error terminate the background sync thread.
                 consecutive_failures += 1
+                last_error_is_transient = True
                 interval = (
                     cached_base_config.get("interval_minutes", REMOTE_SYNC_DEFAULT_INTERVAL)
                     if isinstance(cached_base_config, dict)
                     else REMOTE_SYNC_DEFAULT_INTERVAL
                 )
                 print(f"agy-usage serve sync unexpected error: {error}", file=sys.stderr)
-                next_push_at = monotonic() + remote_sync_backoff_seconds(interval, consecutive_failures)
+                next_push_at = self.clock_source()[0] + remote_sync_backoff_seconds(
+                    interval,
+                    consecutive_failures,
+                    is_transient=True,
+                )
                 self.stopped.wait(2.0)
 
 
@@ -3056,12 +3614,22 @@ def run_sync_command(argv):
             if effective["member_display_name"]:
                 print(f'成员备注  {effective["member_display_name"]}')
             if state:
-                status_label = "成功" if state.get("status") == "ok" else "失败"
+                state_status = state.get("status")
+                if state_status == "ok":
+                    status_label = "成功"
+                elif state_status == "offline":
+                    status_label = "等待网络恢复（离线）"
+                else:
+                    status_label = "失败"
                 code = state.get("last_status_code")
                 code_text = f" · HTTP {code}" if code is not None else ""
                 print(f'最近同步  {status_label}{code_text} · {state.get("last_attempt_at") or "—"}')
+                if state_status == "offline" and state.get("last_success_at"):
+                    print(f'上次成功  {state["last_success_at"]}')
                 if state.get("last_error"):
                     print(f'失败原因  {state["last_error"]}')
+                if state_status == "error" and state.get("next_retry_at"):
+                    print(f'下次重试  {state["next_retry_at"]}')
             else:
                 print("最近同步  尚未推送")
         return 1 if load_error else 0
@@ -3416,11 +3984,14 @@ EVENTS_FILENAME = "guard-events.ndjson"
 TRIGGER_FILENAME = "sync-now.trigger"
 LOCK_FILENAME = "guard.lock"
 MAX_EVENT_LINES = 200
+MAX_EVENT_BYTES = 64 * 1024
 MAX_JSON_BYTES = 1024 * 1024
+MAX_STDIN_BYTES = 262144
 LOOP_WINDOW_SECONDS = 10.0
 LOOP_THRESHOLD = 5
 FAST_TRIGGER_RATIO = 0.85
 LOCK_WAIT_BUDGET_SECONDS = 0.1
+STEADY_ALLOW_SKIP_SECONDS = 60.0
 
 
 def _parse_cli_args(args: list[str]) -> tuple[str, str | None]:
@@ -3533,18 +4104,33 @@ def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
 
 def _append_event(events_path: Path, event: dict) -> None:
     try:
-        lines: list[str] = []
+        events_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            fd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            os.chmod(events_path.parent, 0o700)
+        except OSError:
+            pass
+        line_bytes = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        size = 0
+        with os.fdopen(fd, "ab") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(line_bytes)
+            fh.flush()
+            size = os.fstat(fh.fileno()).st_size
+        if size > MAX_EVENT_BYTES:
+            rfd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as fh:
                 if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                     lines = fh.read().splitlines()
-        except OSError:
-            lines = []
-        lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
-        if len(lines) > MAX_EVENT_LINES:
-            lines = lines[-MAX_EVENT_LINES:]
-        _atomic_write_text(events_path, "\n".join(lines) + "\n")
+                    if len(lines) > MAX_EVENT_LINES:
+                        lines = lines[-MAX_EVENT_LINES:]
+                    _atomic_write_text(events_path, "\n".join(lines) + "\n")
     except OSError:
         pass
 
@@ -3576,6 +4162,15 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     policy, policy_err = _read_json_dict(guard_dir / POLICY_FILENAME)
+
+    if policy_err is None and isinstance(policy, dict) and (
+        policy.get("guard_enabled") is False or policy.get("decision") == "disabled"
+    ):
+        return {}, {
+            "decision": "allow",
+            "reason": "panel_guard_disabled",
+            "stale_warning": None,
+        }
 
     cfg_fail = config.get("fail_mode")
     pol_fail = policy.get("fail_mode") if isinstance(policy, dict) else None
@@ -3610,12 +4205,6 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     assert policy is not None
-    if policy.get("guard_enabled") is False:
-        return {}, {
-            "decision": "allow",
-            "reason": "panel_guard_disabled",
-            "stale_warning": None,
-        }
 
     if policy.get("allowed") is False or policy.get("decision") == "block":
         msg = str(
@@ -3638,13 +4227,45 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
     }
 
 
+def _should_skip_steady_allow_write(state_path: Path, reason: str, now_mono: float) -> bool:
+    try:
+        st = os.lstat(state_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    prev_state, err = _read_json_dict(state_path)
+    if err is not None or prev_state is None:
+        return False
+    if prev_state.get("last_decision") != "allow":
+        return False
+    if prev_state.get("last_reason") != reason:
+        return False
+    if prev_state.get("stale_warning") is not None or prev_state.get("loop_warning") is not None:
+        return False
+    prev_mono = prev_state.get("updated_at_mono")
+    if isinstance(prev_mono, (int, float)) and not isinstance(prev_mono, bool):
+        elapsed = now_mono - float(prev_mono)
+        return 0.0 <= elapsed < STEADY_ALLOW_SKIP_SECONDS
+    elapsed_wall = time.time() - st.st_mtime
+    return 0.0 <= elapsed_wall < STEADY_ALLOW_SKIP_SECONDS
+
+
 def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: dict) -> None:
     conv_id = str(hook_payload.get("conversationId") or "").strip()
-    now_mono = time.time()
-    now_iso = _now_iso()
+    now_mono = time.monotonic()
     decision = meta.get("decision", "allow")
     reason = meta.get("reason", "")
 
+    if (
+        decision == "allow"
+        and not meta.get("stale_warning")
+        and not meta.get("loop_warning")
+        and _should_skip_steady_allow_write(guard_dir / STATE_FILENAME, reason, now_mono)
+    ):
+        return
+
+    now_iso = _now_iso()
     lock_path = guard_dir / LOCK_FILENAME
     try:
         guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3676,11 +4297,16 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
                 if decision == "block" and conv_id:
                     rate_data, _ = _read_json_dict(guard_dir / RATE_FILENAME)
                     rate_data = rate_data if isinstance(rate_data, dict) else {}
-                    cutoff = now_mono - LOOP_WINDOW_SECONDS
                     cleaned_rates: dict[str, list[float]] = {}
                     for k, ts_list in rate_data.items():
                         if isinstance(ts_list, list):
-                            kept = [float(t) for t in ts_list if isinstance(t, (int, float)) and float(t) >= cutoff]
+                            kept = [
+                                float(t)
+                                for t in ts_list
+                                if isinstance(t, (int, float))
+                                and not isinstance(t, bool)
+                                and 0.0 <= (now_mono - float(t)) <= LOOP_WINDOW_SECONDS
+                            ]
                             if kept:
                                 cleaned_rates[str(k)] = kept[-200:]
                     conv_list = cleaned_rates.get(conv_id, [])
@@ -3704,6 +4330,7 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
 
                 state_payload = {
                     "updated_at": now_iso,
+                    "updated_at_mono": now_mono,
                     "last_decision": decision,
                     "last_reason": reason,
                     "last_conversation_id": conv_id or None,
@@ -3782,7 +4409,7 @@ def _read_stdin_json() -> dict:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(MAX_STDIN_BYTES)
         if not raw.strip():
             return {}
         parsed = json.loads(raw)
@@ -5309,6 +5936,10 @@ class Dashboard:
         self.delta = 0
         self.delta_at = -1e9
         self.live_at = -1e9
+        self._data_revision = 0
+        self._dirty = True
+        self._was_animating = False
+        self._last_visual_state = None
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(25)
 
@@ -5434,6 +6065,7 @@ class Dashboard:
                 kind, result = self.work.get_nowait()
             except Empty:
                 break
+            self._data_revision += 1
             if kind == "account":
                 self.pending_accounts = False
                 if result is not None:
@@ -6387,16 +7019,57 @@ class Dashboard:
         window.noutrefresh()
         curses.doupdate()
 
+    def _idle_visual_state(self, now):
+        height, columns = self.screen.window.getmaxyx()
+        live_dot = None if (self.refresh_error or self.snapshot is None or self.spinning) else (
+            157 if now - self.live_at < 0.6 else stepped(now, LIVE_STEPS, 2.4)
+        )
+        pulse_step = (
+            stepped(now, PULSE_STEPS, 1.6)
+            if (self.chart_visible and not self.showing_trace() and self.range in ("today", "24h"))
+            else None
+        )
+        delta_step = (
+            next((limit for limit, _ in DELTA_STEPS if (now - self.delta_at) < limit), None)
+            if self.delta > 0
+            else None
+        )
+        notice_visible = self.update_state in ("up_to_date", "error") and now < self.update_notice_until
+        return (
+            height,
+            columns,
+            self._data_revision,
+            live_dot,
+            pulse_step,
+            delta_step,
+            notice_visible,
+            _tui_guard_badge(),
+        )
+
     def run(self):
         while True:
             now = monotonic()
             self.update(now)
             if self.relaunch_target is not None:
                 return self.relaunch_target
-            self.render(now)
+            animating = self.animating(now)
+            visual_state = self._idle_visual_state(now)
+            if (
+                self._dirty
+                or animating
+                or self._was_animating
+                or visual_state != self._last_visual_state
+            ):
+                self.render(now)
+                self._dirty = False
+                self._was_animating = animating
+                self._last_visual_state = visual_state
             self.screen.window.timeout(33 if self.animating(monotonic()) else 200)
-            if not self.handle_key(self.screen.window.getch(), monotonic()):
+            key = self.screen.window.getch()
+            if not self.handle_key(key, monotonic()):
                 return None
+            if key != -1:
+                self._dirty = True
 
 
 def show_dashboard(root, timezone, usage_range, source):
@@ -6419,7 +7092,7 @@ def show_dashboard(root, timezone, usage_range, source):
         return False
 
 
-def main():
+def _main_impl():
     if len(sys.argv) >= 2 and sys.argv[1] == "sync":
         return run_sync_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "guard":
@@ -6487,6 +7160,23 @@ def main():
     else:
         display_usage(report, args.range, args.source, exact=args.exact)
     return 0
+
+
+def main():
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        return _main_impl()
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except Exception:
+            pass
+        return 0
 
 
 if __name__ == "__main__":

@@ -806,6 +806,9 @@ final class UsageTests: XCTestCase {
             ("claude-opus-5-5-high", "Claude Opus 5.5", "high", .claude),
             ("claude-3-5-sonnet-20241022", "Claude 3.5 Sonnet", nil, .claude),
             ("models/gemini-2.5-pro", "Gemini 2.5 Pro", nil, .gemini),
+            ("openai/o3-mini", "O3 Mini", nil, .gpt),
+            ("argon-1", "Argon 1", nil, .gemini),
+            ("neon-preview", "Neon", "preview", .gemini),
             ("gpt-5.1-codex", "GPT 5.1 Codex", nil, .gpt),
             ("custom", "Custom", nil, .other),
             (nil, "未知模型", nil, .other),
@@ -898,6 +901,74 @@ final class UsageTests: XCTestCase {
         let nextHour = await scanner.refresh(now: now.addingTimeInterval(3600))
         let snapAt09 = try XCTUnwrap(nextHour)
         XCTAssertEqual(snapAt09.reports[.last24Hours]?.overall.tokens.total, 0)
+    }
+
+    func testIncrementalTailingHandlesActiveMidLineWritesAndTruncation() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let path = "antigravity-cli/logs/transcript_full.jsonl"
+        let fileURL = root.appending(path: path)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let line1 = response("2026-01-01T16:30:00Z", fields: #","input_tokens":10"#) + "\n"
+        let line2Full = response("2026-01-01T16:31:00Z", fields: #","input_tokens":25"#) + "\n"
+        let splitIndex = line2Full.index(line2Full.startIndex, offsetBy: line2Full.count / 2)
+        let line2FirstHalf = String(line2Full[..<splitIndex])
+        let line2SecondHalf = String(line2Full[splitIndex...])
+
+        // Initial write: complete line1 + incomplete first half of line2.
+        try Data((line1 + line2FirstHalf).utf8).write(to: fileURL)
+        let firstRefresh = await scanner.refresh(now: now)
+        let firstSnap = try XCTUnwrap(firstRefresh)
+        XCTAssertEqual(firstSnap.readFailures, 0)
+        XCTAssertEqual(firstSnap.reports[.all]?.overall.responses, 1)
+        XCTAssertEqual(firstSnap.reports[.all]?.overall.tokens.total, 10)
+
+        // Append second half + newline -> incremental tail must pick up line2 without duplicating line1.
+        let handle = try FileHandle(forWritingTo: fileURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line2SecondHalf.utf8))
+        try handle.close()
+
+        let tailedRefresh = await scanner.refresh(now: now)
+        let tailedSnap = try XCTUnwrap(tailedRefresh)
+        XCTAssertEqual(tailedSnap.readFailures, 0)
+        XCTAssertEqual(tailedSnap.reports[.all]?.overall.responses, 2)
+        XCTAssertEqual(tailedSnap.reports[.all]?.overall.tokens.total, 35)
+
+        // Truncate file to a smaller single record -> scanner must re-read from offset 0.
+        let line3 = response("2026-01-01T16:32:00Z", fields: #","input_tokens":7"#) + "\n"
+        try Data(line3.utf8).write(to: fileURL)
+        let truncatedRefresh = await scanner.refresh(now: now)
+        let truncatedSnap = try XCTUnwrap(truncatedRefresh)
+        XCTAssertEqual(truncatedSnap.readFailures, 0)
+        XCTAssertEqual(truncatedSnap.reports[.all]?.overall.responses, 1)
+        XCTAssertEqual(truncatedSnap.reports[.all]?.overall.tokens.total, 7)
+    }
+
+    func testShapeBPreserves5hWindowWhenResetTimeIsInThePast() throws {
+        let pastShapeB = #"""
+        {
+          "name": "Expired Window User",
+          "email": "expired@example.com",
+          "cascadeModelConfigData": {
+            "clientModelConfigs": [
+              {
+                "label": "Gemini 3.1 Pro (High)",
+                "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_3_1_PRO_HIGH" },
+                "quotaInfo": { "remainingFraction": 0.0, "resetTime": "2000-01-01T00:00:00Z" }
+              }
+            ]
+          }
+        }
+        """#
+        let parsed = try JSONDecoder().decode(AppAccountIdentity.self, from: Data(pastShapeB.utf8))
+        let bucket = try XCTUnwrap(parsed.quota?.buckets.first)
+        XCTAssertEqual(bucket.label, "Gemini Models")
+        XCTAssertEqual(bucket.window, "5h")
+        XCTAssertEqual(bucket.remainingFraction, 0.0)
     }
 
     private func response(_ timestamp: String, fields: String) -> String {

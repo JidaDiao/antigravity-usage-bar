@@ -161,12 +161,20 @@ enum TranscriptParser {
     }
 
     static func parseTranscript(_ data: Data, source: UsageSource, sessionID: String = "") -> ParsedTranscript {
+        parseTranscriptWithConsumedBytes(data, source: source, sessionID: sessionID).parsed
+    }
+
+    static func parseTranscriptWithConsumedBytes(
+        _ data: Data,
+        source: UsageSource,
+        sessionID: String = ""
+    ) -> (parsed: ParsedTranscript, consumedBytes: Int) {
         let decoder = JSONDecoder()
         var responses: [UsageResponse] = []
         var userInputs: [UsageUserInput] = []
         var start = data.startIndex
 
-        // A writer may have appended a valid JSON object without committing its newline yet.
+        // Only consume complete newline-terminated lines so half-written streaming lines wait for the next poll.
         while let newline = data[start...].firstIndex(of: 0x0A) {
             if newline > start {
                 let lineData = data[start..<newline]
@@ -193,6 +201,9 @@ enum TranscriptParser {
             }
             start = data.index(after: newline)
         }
-        return ParsedTranscript(responses: responses, userInputs: userInputs)
+        return (
+            ParsedTranscript(responses: responses, userInputs: userInputs),
+            start - data.startIndex
+        )
     }
 }

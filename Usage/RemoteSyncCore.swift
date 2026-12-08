@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import SystemConfiguration
 
 // MARK: - Protocol Constants & Enums
@@ -759,6 +760,25 @@ enum RemoteSyncURLValidator {
             return .invalid("服务器地址格式无效")
         }
         return .valid(url)
+    }
+
+    static func isLoopbackEndpoint(_ raw: String) -> Bool {
+        guard let url = validate(raw).url,
+              let rawHost = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host ?? url.host() else {
+            return false
+        }
+        var host = rawHost.lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".localhost") {
+            return true
+        }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4, octets.allSatisfy({ UInt8($0) != nil }), octets[0] == "127" {
+            return true
+        }
+        return false
     }
 }
 
@@ -1693,11 +1713,26 @@ struct RemoteSyncPayload: Equatable, Sendable, Encodable {
 
 // MARK: - Backoff & HTTP Push Client
 
+enum RemoteSyncFailureKind: Equatable, Sendable {
+    case transient
+    case permanent
+}
+
 enum RemoteSyncBackoff {
-    static func delaySeconds(intervalMinutes: Int, consecutiveFailures: Int) -> TimeInterval {
+    static let transientRetryDelaysSeconds: [TimeInterval] = [15, 30, 60, 120, 300, 600, 900]
+
+    static func delaySeconds(
+        intervalMinutes: Int,
+        consecutiveFailures: Int,
+        failureKind: RemoteSyncFailureKind = .permanent
+    ) -> TimeInterval {
         let baseMinutes = min(max(intervalMinutes, 1), 1440)
         guard consecutiveFailures > 0 else {
             return TimeInterval(baseMinutes * 60)
+        }
+        if failureKind == .transient {
+            let index = min(consecutiveFailures - 1, transientRetryDelaysSeconds.count - 1)
+            return transientRetryDelaysSeconds[index]
         }
         let shift = min(consecutiveFailures, 6)
         let multiplied = baseMinutes * (1 << shift)
@@ -2219,11 +2254,14 @@ EVENTS_FILENAME = "guard-events.ndjson"
 TRIGGER_FILENAME = "sync-now.trigger"
 LOCK_FILENAME = "guard.lock"
 MAX_EVENT_LINES = 200
+MAX_EVENT_BYTES = 64 * 1024
 MAX_JSON_BYTES = 1024 * 1024
+MAX_STDIN_BYTES = 262144
 LOOP_WINDOW_SECONDS = 10.0
 LOOP_THRESHOLD = 5
 FAST_TRIGGER_RATIO = 0.85
 LOCK_WAIT_BUDGET_SECONDS = 0.1
+STEADY_ALLOW_SKIP_SECONDS = 60.0
 
 
 def _parse_cli_args(args: list[str]) -> tuple[str, str | None]:
@@ -2336,18 +2374,33 @@ def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
 
 def _append_event(events_path: Path, event: dict) -> None:
     try:
-        lines: list[str] = []
+        events_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            fd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            os.chmod(events_path.parent, 0o700)
+        except OSError:
+            pass
+        line_bytes = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        size = 0
+        with os.fdopen(fd, "ab") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(line_bytes)
+            fh.flush()
+            size = os.fstat(fh.fileno()).st_size
+        if size > MAX_EVENT_BYTES:
+            rfd = os.open(events_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as fh:
                 if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                     lines = fh.read().splitlines()
-        except OSError:
-            lines = []
-        lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
-        if len(lines) > MAX_EVENT_LINES:
-            lines = lines[-MAX_EVENT_LINES:]
-        _atomic_write_text(events_path, "\n".join(lines) + "\n")
+                    if len(lines) > MAX_EVENT_LINES:
+                        lines = lines[-MAX_EVENT_LINES:]
+                    _atomic_write_text(events_path, "\n".join(lines) + "\n")
     except OSError:
         pass
 
@@ -2379,6 +2432,15 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     policy, policy_err = _read_json_dict(guard_dir / POLICY_FILENAME)
+
+    if policy_err is None and isinstance(policy, dict) and (
+        policy.get("guard_enabled") is False or policy.get("decision") == "disabled"
+    ):
+        return {}, {
+            "decision": "allow",
+            "reason": "panel_guard_disabled",
+            "stale_warning": None,
+        }
 
     cfg_fail = config.get("fail_mode")
     pol_fail = policy.get("fail_mode") if isinstance(policy, dict) else None
@@ -2413,12 +2475,6 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
         }
 
     assert policy is not None
-    if policy.get("guard_enabled") is False:
-        return {}, {
-            "decision": "allow",
-            "reason": "panel_guard_disabled",
-            "stale_warning": None,
-        }
 
     if policy.get("allowed") is False or policy.get("decision") == "block":
         msg = str(
@@ -2441,13 +2497,45 @@ def _evaluate_pre_invocation(guard_dir: Path, hook_payload: dict, now_utc: datet
     }
 
 
+def _should_skip_steady_allow_write(state_path: Path, reason: str, now_mono: float) -> bool:
+    try:
+        st = os.lstat(state_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    prev_state, err = _read_json_dict(state_path)
+    if err is not None or prev_state is None:
+        return False
+    if prev_state.get("last_decision") != "allow":
+        return False
+    if prev_state.get("last_reason") != reason:
+        return False
+    if prev_state.get("stale_warning") is not None or prev_state.get("loop_warning") is not None:
+        return False
+    prev_mono = prev_state.get("updated_at_mono")
+    if isinstance(prev_mono, (int, float)) and not isinstance(prev_mono, bool):
+        elapsed = now_mono - float(prev_mono)
+        return 0.0 <= elapsed < STEADY_ALLOW_SKIP_SECONDS
+    elapsed_wall = time.time() - st.st_mtime
+    return 0.0 <= elapsed_wall < STEADY_ALLOW_SKIP_SECONDS
+
+
 def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: dict) -> None:
     conv_id = str(hook_payload.get("conversationId") or "").strip()
-    now_mono = time.time()
-    now_iso = _now_iso()
+    now_mono = time.monotonic()
     decision = meta.get("decision", "allow")
     reason = meta.get("reason", "")
 
+    if (
+        decision == "allow"
+        and not meta.get("stale_warning")
+        and not meta.get("loop_warning")
+        and _should_skip_steady_allow_write(guard_dir / STATE_FILENAME, reason, now_mono)
+    ):
+        return
+
+    now_iso = _now_iso()
     lock_path = guard_dir / LOCK_FILENAME
     try:
         guard_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2479,11 +2567,16 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
                 if decision == "block" and conv_id:
                     rate_data, _ = _read_json_dict(guard_dir / RATE_FILENAME)
                     rate_data = rate_data if isinstance(rate_data, dict) else {}
-                    cutoff = now_mono - LOOP_WINDOW_SECONDS
                     cleaned_rates: dict[str, list[float]] = {}
                     for k, ts_list in rate_data.items():
                         if isinstance(ts_list, list):
-                            kept = [float(t) for t in ts_list if isinstance(t, (int, float)) and float(t) >= cutoff]
+                            kept = [
+                                float(t)
+                                for t in ts_list
+                                if isinstance(t, (int, float))
+                                and not isinstance(t, bool)
+                                and 0.0 <= (now_mono - float(t)) <= LOOP_WINDOW_SECONDS
+                            ]
                             if kept:
                                 cleaned_rates[str(k)] = kept[-200:]
                     conv_list = cleaned_rates.get(conv_id, [])
@@ -2507,6 +2600,7 @@ def _record_pre_invocation_outcome(guard_dir: Path, hook_payload: dict, meta: di
 
                 state_payload = {
                     "updated_at": now_iso,
+                    "updated_at_mono": now_mono,
                     "last_decision": decision,
                     "last_reason": reason,
                     "last_conversation_id": conv_id or None,
@@ -2585,7 +2679,7 @@ def _read_stdin_json() -> dict:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(MAX_STDIN_BYTES)
         if not raw.strip():
             return {}
         parsed = json.loads(raw)
@@ -2673,9 +2767,7 @@ if __name__ == "__main__":
     }
 
     func loadStatus() -> QuotaGuardStatus {
-        let scriptExists = !Self.isSymlink(at: paths.scriptFileURL)
-            && (FileManager.default.isExecutableFile(atPath: paths.scriptFileURL.path)
-                || FileManager.default.fileExists(atPath: paths.scriptFileURL.path))
+        let scriptExists = FileSystemProbe.regularFileStamp(at: paths.scriptFileURL) != nil
 
         var hookInstalled = false
         var hooksError: String?
@@ -2729,90 +2821,126 @@ if __name__ == "__main__":
     }
 
     func install(failMode: QuotaGuardFailMode = .open, pythonPath: String? = nil) throws -> QuotaGuardStatus {
-        guard !Self.isSymlink(at: paths.hooksFileURL) else {
-            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝覆写")
-        }
-        var hooksObject = try loadHooksDictionary()
-        guard let scriptData = Self.scriptSource.data(using: .utf8) else {
-            throw RemoteSyncError.encoding("无法编码 Guard 脚本")
-        }
+        try withHooksLock {
+            guard !Self.isSymlink(at: paths.hooksFileURL) else {
+                throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝覆写")
+            }
+            var hooksObject = try loadHooksDictionary()
+            guard let scriptData = Self.scriptSource.data(using: .utf8) else {
+                throw RemoteSyncError.encoding("无法编码 Guard 脚本")
+            }
 
-        try backupHooksIfNeeded()
-        try PrivateAtomicFileWriter.write(
-            data: scriptData,
-            to: paths.scriptFileURL,
-            fileMode: 0o700,
-            restrictDirectoryPermissions: true
-        )
-        try saveConfig(QuotaGuardConfig(enabled: true, failMode: failMode))
+            try backupHooksIfNeeded()
+            try PrivateAtomicFileWriter.write(
+                data: scriptData,
+                to: paths.scriptFileURL,
+                fileMode: 0o700,
+                restrictDirectoryPermissions: true
+            )
+            try saveConfig(QuotaGuardConfig(enabled: true, failMode: failMode))
 
-        let resolvedPython = pythonPath ?? Self.resolvePython3Path()
-        let qPython = Self.shellQuote(resolvedPython)
-        let qScript = Self.shellQuote(paths.scriptFileURL.path)
-        let qGuardDir = Self.shellQuote(paths.guardDir.path)
-        hooksObject[Self.hookNamespace] = [
-            "PreInvocation": [
-                [
-                    "type": "command",
-                    "command": "\(qPython) \(qScript) PreInvocation --guard-dir \(qGuardDir)",
-                    "timeout": 2,
-                ]
-            ],
-            "Stop": [
-                [
-                    "type": "command",
-                    "command": "\(qPython) \(qScript) Stop --guard-dir \(qGuardDir)",
-                    "timeout": 2,
-                ]
-            ],
-        ]
-        try writeHooksDictionary(hooksObject)
-        return loadStatus()
+            let resolvedPython = pythonPath ?? Self.resolvePython3Path()
+            let qPython = Self.shellQuote(resolvedPython)
+            let qScript = Self.shellQuote(paths.scriptFileURL.path)
+            let qGuardDir = Self.shellQuote(paths.guardDir.path)
+            hooksObject[Self.hookNamespace] = [
+                "PreInvocation": [
+                    [
+                        "type": "command",
+                        "command": "\(qPython) \(qScript) PreInvocation --guard-dir \(qGuardDir)",
+                        "timeout": 2,
+                    ]
+                ],
+                "Stop": [
+                    [
+                        "type": "command",
+                        "command": "\(qPython) \(qScript) Stop --guard-dir \(qGuardDir)",
+                        "timeout": 2,
+                    ]
+                ],
+            ]
+            try writeHooksDictionary(hooksObject)
+            return loadStatus()
+        }
     }
 
     func updateFailMode(_ failMode: QuotaGuardFailMode) throws -> QuotaGuardStatus {
-        let current = loadStatus()
-        try saveConfig(QuotaGuardConfig(enabled: current.localEnabled, failMode: failMode))
-        return loadStatus()
+        try withHooksLock {
+            let current = loadStatus()
+            try saveConfig(QuotaGuardConfig(enabled: current.localEnabled, failMode: failMode))
+            return loadStatus()
+        }
     }
 
     func uninstall() throws -> QuotaGuardStatus {
-        guard !Self.isSymlink(at: paths.hooksFileURL) else {
-            throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝修改")
-        }
-        if Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) {
-            var hooksObject = try loadHooksDictionary()
-            if hooksObject[Self.hookNamespace] != nil {
-                try backupHooksIfNeeded()
-                hooksObject.removeValue(forKey: Self.hookNamespace)
-                try writeHooksDictionary(hooksObject)
+        try withHooksLock {
+            guard !Self.isSymlink(at: paths.hooksFileURL) else {
+                throw RemoteSyncError.network("hooks.json 是符号链接，已拒绝修改")
             }
-        }
-
-        let current = loadStatus()
-        if Self.pathExistsIncludingSymlink(at: paths.configFileURL) {
-            try saveConfig(QuotaGuardConfig(enabled: false, failMode: current.failMode))
-        }
-
-        if Self.pathExistsIncludingSymlink(at: paths.stateFileURL),
-           let stateData = try? PrivateAtomicFileWriter.readRegularFile(at: paths.stateFileURL),
-           var stateObj = (try? JSONSerialization.jsonObject(with: stateData)) as? [String: Any] {
-            if stateObj["loop_warning"] != nil || stateObj["stale_warning"] != nil {
-                stateObj["loop_warning"] = NSNull()
-                stateObj["stale_warning"] = NSNull()
-                if var cleaned = try? JSONSerialization.data(withJSONObject: stateObj, options: [.sortedKeys, .withoutEscapingSlashes]) {
-                    cleaned.append(0x0A)
-                    try? PrivateAtomicFileWriter.write(
-                        data: cleaned,
-                        to: paths.stateFileURL,
-                        fileMode: 0o600,
-                        restrictDirectoryPermissions: true
-                    )
+            if Self.pathExistsIncludingSymlink(at: paths.hooksFileURL) {
+                var hooksObject = try loadHooksDictionary()
+                if hooksObject[Self.hookNamespace] != nil {
+                    try backupHooksIfNeeded()
+                    hooksObject.removeValue(forKey: Self.hookNamespace)
+                    try writeHooksDictionary(hooksObject)
                 }
             }
+
+            let current = loadStatus()
+            if Self.pathExistsIncludingSymlink(at: paths.configFileURL) {
+                try saveConfig(QuotaGuardConfig(enabled: false, failMode: current.failMode))
+            }
+
+            if Self.pathExistsIncludingSymlink(at: paths.stateFileURL),
+               let stateData = try? PrivateAtomicFileWriter.readRegularFile(at: paths.stateFileURL),
+               var stateObj = (try? JSONSerialization.jsonObject(with: stateData)) as? [String: Any] {
+                if stateObj["loop_warning"] != nil || stateObj["stale_warning"] != nil {
+                    stateObj["loop_warning"] = NSNull()
+                    stateObj["stale_warning"] = NSNull()
+                    if var cleaned = try? JSONSerialization.data(withJSONObject: stateObj, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                        cleaned.append(0x0A)
+                        try? PrivateAtomicFileWriter.write(
+                            data: cleaned,
+                            to: paths.stateFileURL,
+                            fileMode: 0o600,
+                            restrictDirectoryPermissions: true
+                        )
+                    }
+                }
+            }
+            try? FileManager.default.removeItem(at: paths.triggerFileURL)
+            return loadStatus()
         }
-        try? FileManager.default.removeItem(at: paths.triggerFileURL)
-        return loadStatus()
+    }
+
+    private func withHooksLock<T>(_ body: () throws -> T) throws -> T {
+        let lockDir = paths.hooksFileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        let lockURL = lockDir.appending(path: ".hooks.json.lock")
+        var openErrno: Int32 = 0
+        let fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                openErrno = EINVAL
+                return -1
+            }
+            let descriptor = open(path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+            if descriptor < 0 {
+                openErrno = errno
+            }
+            return descriptor
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO)
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try body()
     }
 
     private func saveConfig(_ config: QuotaGuardConfig) throws {
@@ -2919,6 +3047,17 @@ enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
         return false
     }
 
+    var failureKind: RemoteSyncFailureKind {
+        switch self {
+        case .network:
+            return .transient
+        case .httpError(let statusCode, _):
+            return (statusCode >= 500 || statusCode == 408 || statusCode == 429) ? .transient : .permanent
+        case .invalidEndpoint, .invalidToken, .redirectBlocked, .unauthorized, .encoding:
+            return .permanent
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint(let message):
@@ -2946,6 +3085,188 @@ enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
 }
 
 final class RemoteSyncClient: Sendable {
+    private final class LimitedResponseDelegate: NSObject, URLSessionDataDelegate, Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<(HTTPURLResponse, Data), Error>?
+            var task: URLSessionDataTask?
+            var httpResponse: HTTPURLResponse?
+            var maxBytes = 0
+            var buffer = Data()
+            var truncatedByLimit = false
+            var cancelledByCaller = false
+            var completed = false
+        }
+
+        private let maxBytesForStatus: @Sendable (Int) -> Int
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(maxBytesForStatus: @escaping @Sendable (Int) -> Int) {
+            self.maxBytesForStatus = maxBytesForStatus
+        }
+
+        func start(task: URLSessionDataTask, continuation: CheckedContinuation<(HTTPURLResponse, Data), Error>) {
+            let shouldCancel = state.withLock { state -> Bool in
+                if state.completed {
+                    return true
+                }
+                state.task = task
+                state.continuation = continuation
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+                continuation.resume(throwing: CancellationError())
+            } else {
+                task.resume()
+            }
+        }
+
+        func cancelByCaller() {
+            let (task, continuation) = state.withLock { state -> (URLSessionDataTask?, CheckedContinuation<(HTTPURLResponse, Data), Error>?) in
+                guard !state.completed else { return (nil, nil) }
+                state.completed = true
+                state.cancelledByCaller = true
+                let t = state.task
+                let c = state.continuation
+                state.task = nil
+                state.continuation = nil
+                state.buffer.removeAll(keepingCapacity: false)
+                return (t, c)
+            }
+            task?.cancel()
+            continuation?.resume(throwing: CancellationError())
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // Never forward Bearer tokens across redirects.
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                let continuation = state.withLock { state -> CheckedContinuation<(HTTPURLResponse, Data), Error>? in
+                    guard !state.completed else { return nil }
+                    state.completed = true
+                    let c = state.continuation
+                    state.continuation = nil
+                    state.task = nil
+                    return c
+                }
+                completionHandler(.cancel)
+                continuation?.resume(throwing: RemoteSyncError.network("未收到有效的 HTTP 响应"))
+                return
+            }
+
+            let limit = maxBytesForStatus(http.statusCode)
+            if (300...399).contains(http.statusCode) || limit <= 0 {
+                let continuation = state.withLock { state -> CheckedContinuation<(HTTPURLResponse, Data), Error>? in
+                    guard !state.completed else { return nil }
+                    state.completed = true
+                    state.httpResponse = http
+                    let c = state.continuation
+                    state.continuation = nil
+                    state.task = nil
+                    return c
+                }
+                completionHandler(.cancel)
+                continuation?.resume(returning: (http, Data()))
+                return
+            }
+
+            state.withLock { state in
+                state.httpResponse = http
+                state.maxBytes = limit
+                state.buffer.reserveCapacity(min(limit, 4096))
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel = state.withLock { state -> Bool in
+                guard !state.completed, !state.truncatedByLimit else { return false }
+                let remaining = state.maxBytes - state.buffer.count
+                if remaining > 0 {
+                    state.buffer.append(contentsOf: data.prefix(remaining))
+                }
+                if state.buffer.count >= state.maxBytes {
+                    state.truncatedByLimit = true
+                    return true
+                }
+                return false
+            }
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let outcome = state.withLock { state -> (CheckedContinuation<(HTTPURLResponse, Data), Error>?, Result<(HTTPURLResponse, Data), Error>) in
+                guard !state.completed else { return (nil, .failure(CancellationError())) }
+                state.completed = true
+                let c = state.continuation
+                state.continuation = nil
+                state.task = nil
+
+                if state.cancelledByCaller || Task.isCancelled {
+                    state.buffer.removeAll(keepingCapacity: false)
+                    return (c, .failure(CancellationError()))
+                }
+                if let http = state.httpResponse {
+                    let data = state.buffer
+                    state.buffer.removeAll(keepingCapacity: false)
+                    return (c, .success((http, data)))
+                }
+                state.buffer.removeAll(keepingCapacity: false)
+                if let urlError = error as? URLError {
+                    return (c, .failure(RemoteSyncError.network(RemoteSyncClient.describe(urlError))))
+                }
+                if let error {
+                    return (c, .failure(RemoteSyncError.network("网络请求失败：\(error.localizedDescription)")))
+                }
+                return (c, .failure(RemoteSyncError.network("未收到有效的 HTTP 响应")))
+            }
+            outcome.0?.resume(with: outcome.1)
+        }
+    }
+
+    private func performLimitedRequest(
+        _ request: URLRequest,
+        maxBytesForStatus: @escaping @Sendable (Int) -> Int
+    ) async throws -> (HTTPURLResponse, Data) {
+        let task = session.dataTask(with: request)
+        let delegate = LimitedResponseDelegate(maxBytesForStatus: maxBytesForStatus)
+        task.delegate = delegate
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancelByCaller()
+        }
+    }
+
+    private static func maxBodyBytes(forStatus statusCode: Int) -> Int {
+        switch statusCode {
+        case 200...299:
+            return RemoteSyncProtocol.maxSuccessBodyBytes
+        case 300...399:
+            return 0
+        default:
+            return RemoteSyncProtocol.maxErrorBodyBytes
+        }
+    }
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(
             _ session: URLSession,
@@ -2986,6 +3307,11 @@ final class RemoteSyncClient: Sendable {
         if ownsSession {
             session.invalidateAndCancel()
         }
+    }
+
+    func resetConnections() async {
+        guard ownsSession else { return }
+        await session.reset()
     }
 
     func push(
@@ -3032,28 +3358,13 @@ final class RemoteSyncClient: Sendable {
             request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         }
 
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request, delegate: redirectDelegate)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
-            throw CancellationError()
-        } catch let urlError as URLError {
-            throw RemoteSyncError.network(Self.describe(urlError))
-        } catch {
-            throw RemoteSyncError.network("网络请求失败：\(error.localizedDescription)")
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            bytes.task.cancel()
-            throw RemoteSyncError.network("未收到有效的 HTTP 响应")
-        }
+        let (http, responseData) = try await performLimitedRequest(
+            request,
+            maxBytesForStatus: Self.maxBodyBytes(forStatus:)
+        )
 
         switch http.statusCode {
         case 200...299:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxSuccessBodyBytes)
             let parsed = Self.parsePushResponseBody(responseData)
             return RemoteSyncPushResult(
                 statusCode: http.statusCode,
@@ -3064,13 +3375,10 @@ final class RemoteSyncClient: Sendable {
                 policyDecodeWarning: parsed.policyDecodeWarning
             )
         case 300...399:
-            bytes.task.cancel()
             throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
         case 401, 403:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
             throw RemoteSyncError.unauthorized(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
         default:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
             throw RemoteSyncError.httpError(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
         }
     }
@@ -3106,41 +3414,23 @@ final class RemoteSyncClient: Sendable {
             request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         }
 
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request, delegate: redirectDelegate)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
-            throw CancellationError()
-        } catch let urlError as URLError {
-            throw RemoteSyncError.network(Self.describe(urlError))
-        } catch {
-            throw RemoteSyncError.network("网络请求失败：\(error.localizedDescription)")
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            bytes.task.cancel()
-            throw RemoteSyncError.network("未收到有效的 HTTP 响应")
-        }
+        let (http, responseData) = try await performLimitedRequest(
+            request,
+            maxBytesForStatus: Self.maxBodyBytes(forStatus:)
+        )
 
         switch http.statusCode {
         case 200...299:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxSuccessBodyBytes)
             let parsed = Self.parsePushResponseBody(responseData)
             guard let policy = parsed.policy else {
                 throw RemoteSyncError.network(parsed.policyDecodeWarning ?? "服务端未返回有效策略")
             }
             return policy
         case 300...399:
-            bytes.task.cancel()
             throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
         case 401, 403:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
             throw RemoteSyncError.unauthorized(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
         default:
-            let responseData = try await Self.readLimitedBody(from: bytes, maxBytes: RemoteSyncProtocol.maxErrorBodyBytes)
             throw RemoteSyncError.httpError(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
         }
     }
@@ -3170,27 +3460,6 @@ final class RemoteSyncClient: Sendable {
         } catch {
             return (stale, nil, "服务端策略解码失败：\(error.localizedDescription)")
         }
-    }
-
-    private static func readLimitedBody(from bytes: URLSession.AsyncBytes, maxBytes: Int) async throws -> Data {
-        var data = Data()
-        data.reserveCapacity(min(maxBytes, 4096))
-        do {
-            for try await byte in bytes {
-                if data.count >= maxBytes {
-                    bytes.task.cancel()
-                    break
-                }
-                data.append(byte)
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
-            throw CancellationError()
-        } catch {
-            // Preserve partial diagnostic bytes if the stream closes early.
-        }
-        return data
     }
 
     static func extractErrorDetail(from data: Data) -> String? {

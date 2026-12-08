@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 struct AppAccountQuotaBucket: Codable, Hashable, Sendable {
     let bucketID: String
@@ -319,9 +320,7 @@ struct AppAccountIdentity: Decodable, Hashable, Sendable {
             if remaining > 6 * 3600 {
                 return "daily"
             }
-            if remaining > 0 {
-                return "5h"
-            }
+            return "5h"
         }
         if let firstHint = hints.first, let firstRaw = cleanString(firstHint, maxLength: 64)?.lowercased() {
             return String(firstRaw.prefix(32))
@@ -697,6 +696,7 @@ actor AppAccountReader {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.httpBody = body
+            request.timeoutInterval = 2.0
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
             request.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
@@ -735,8 +735,8 @@ actor AppAccountReader {
                 "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
             ]
             configuration.httpShouldSetCookies = false
-            configuration.timeoutIntervalForRequest = 2
-            configuration.timeoutIntervalForResource = 3
+            configuration.timeoutIntervalForRequest = 2.0
+            configuration.timeoutIntervalForResource = 2.0
             self.session = URLSession(configuration: configuration, delegate: LocalSessionDelegate(), delegateQueue: nil)
             ownsSession = true
         }
@@ -745,6 +745,137 @@ actor AppAccountReader {
     deinit {
         if ownsSession {
             session.invalidateAndCancel()
+        }
+    }
+
+    private enum ProbeEvent: Sendable {
+        case account(AppAccountIdentity?)
+        case timedOut
+    }
+
+    private final class AccountFetchDelegate: NSObject, URLSessionDataDelegate, Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<Data?, Never>?
+            var task: URLSessionDataTask?
+            var buffer = Data()
+            var rejected = false
+            var completed = false
+        }
+
+        private let maxBytes: Int
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func start(task: URLSessionDataTask, continuation: CheckedContinuation<Data?, Never>) {
+            let shouldCancel = state.withLock { state -> Bool in
+                if state.completed {
+                    return true
+                }
+                state.task = task
+                state.continuation = continuation
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+                continuation.resume(returning: nil)
+            } else {
+                task.resume()
+            }
+        }
+
+        func cancel() {
+            let (task, continuation) = state.withLock { state -> (URLSessionDataTask?, CheckedContinuation<Data?, Never>?) in
+                guard !state.completed else { return (nil, nil) }
+                state.completed = true
+                state.rejected = true
+                let t = state.task
+                let c = state.continuation
+                state.task = nil
+                state.continuation = nil
+                state.buffer.removeAll(keepingCapacity: false)
+                return (t, c)
+            }
+            task?.cancel()
+            continuation?.resume(returning: nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // Never forward the daemon's temporary request token across redirects.
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  response.expectedContentLength <= Int64(maxBytes) else {
+                let continuation = state.withLock { state -> CheckedContinuation<Data?, Never>? in
+                    guard !state.completed else { return nil }
+                    state.completed = true
+                    state.rejected = true
+                    let c = state.continuation
+                    state.continuation = nil
+                    state.task = nil
+                    state.buffer.removeAll(keepingCapacity: false)
+                    return c
+                }
+                completionHandler(.cancel)
+                continuation?.resume(returning: nil)
+                return
+            }
+            if response.expectedContentLength > 0 {
+                state.withLock {
+                    $0.buffer.reserveCapacity(min(maxBytes, Int(response.expectedContentLength)))
+                }
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let exceeded = state.withLock { state -> Bool in
+                guard !state.completed, !state.rejected else { return false }
+                if state.buffer.count + data.count > maxBytes {
+                    state.rejected = true
+                    state.buffer.removeAll(keepingCapacity: false)
+                    return true
+                }
+                state.buffer.append(data)
+                return false
+            }
+            if exceeded {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let (continuation, result) = state.withLock { state -> (CheckedContinuation<Data?, Never>?, Data?) in
+                guard !state.completed else { return (nil, nil) }
+                state.completed = true
+                let c = state.continuation
+                state.continuation = nil
+                state.task = nil
+                if error != nil || state.rejected {
+                    state.buffer.removeAll(keepingCapacity: false)
+                    return (c, nil)
+                }
+                let data = state.buffer
+                state.buffer.removeAll(keepingCapacity: false)
+                return (c, data)
+            }
+            continuation?.resume(returning: result)
         }
     }
 
@@ -757,14 +888,35 @@ actor AppAccountReader {
         let endpoints = paths.filter {
             $0.lastPathComponent.wholeMatch(of: /(?:hub|ls)_[a-f0-9-]+\.json/) != nil
         }.compactMap { readEndpoint(at: $0) }.filter(\.isValid)
+        guard !endpoints.isEmpty else { return [] }
 
-        return await withTaskGroup(of: AppAccountIdentity?.self) { group in
+        return await withTaskGroup(of: ProbeEvent.self) { group in
             for endpoint in endpoints {
-                group.addTask { [session] in await Self.readAccount(endpoint, session: session) }
+                group.addTask { [session] in .account(await Self.readAccount(endpoint, session: session)) }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(4))
+                return .timedOut
             }
             var accounts: [AppAccountIdentity] = []
-            for await account in group {
-                if let account { accounts.append(account) }
+            var remainingEndpoints = endpoints.count
+            for await event in group {
+                switch event {
+                case .account(let account):
+                    if let account { accounts.append(account) }
+                    remainingEndpoints -= 1
+                    if remainingEndpoints <= 0 {
+                        group.cancelAll()
+                    }
+                case .timedOut:
+                    group.cancelAll()
+                }
+                if remainingEndpoints <= 0 {
+                    break
+                }
+                if case .timedOut = event {
+                    break
+                }
             }
             var deduped: [AppAccountIdentity] = []
             var indexByEmail: [String: Int] = [:]
@@ -796,23 +948,17 @@ actor AppAccountReader {
     }
 
     private static func fetchJSON(_ request: URLRequest, session: URLSession) async -> Data? {
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            let limit = 1_048_576
-            guard (response as? HTTPURLResponse)?.statusCode == 200, response.expectedContentLength <= limit else {
-                return nil
+        let limit = 1_048_576
+        let task = session.dataTask(with: request)
+        let delegate = AccountFetchDelegate(maxBytes: limit)
+        task.delegate = delegate
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                delegate.start(task: task, continuation: continuation)
             }
-            var data = Data()
-            if response.expectedContentLength > 0 {
-                data.reserveCapacity(Int(response.expectedContentLength))
-            }
-            for try await byte in bytes {
-                guard data.count < limit else { return nil }
-                data.append(byte)
-            }
-            return data
-        } catch {
-            return nil
+        } onCancel: {
+            delegate.cancel()
         }
     }
 

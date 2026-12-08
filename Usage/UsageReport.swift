@@ -143,6 +143,7 @@ struct UsageTask: Identifiable, Equatable, Sendable {
 struct UsageReport: Equatable, Sendable {
     static let maxStoredSteps = 200
 
+    let range: UsageRange
     let overall: UsageSubtotal
     let models: [UsageGroup]
     let sources: [UsageGroup]
@@ -151,6 +152,8 @@ struct UsageReport: Equatable, Sendable {
     let chartInterval: Range<Date>?
     /// Per-bucket subtotals keyed by bucket start (hour for today, day otherwise); drives chart hover details.
     let bucketSubtotals: [Date: UsageSubtotal]
+    let precomputedChart: UsageChart
+    private let precomputedChartHourInterval: Range<Date>?
 
     private struct SessionAccumulator {
         let key: SessionKey
@@ -223,22 +226,35 @@ struct UsageReport: Equatable, Sendable {
             sessions[key]?.subtotal.userPrompts = promptCount
         }
 
+        self.range = range
         self.overall = overall
         self.models = Self.sortedGroups(models)
         self.sources = Self.sortedGroups(sources)
         self.tasks = Self.buildTasks(sessions: sessions, metadata: sessionMetadata)
         bucketSubtotals = buckets
         series = buckets.map { UsagePoint(time: $0.key, total: $0.value.tokens.total) }.sorted { $0.time < $1.time }
+        let resolvedChartInterval: Range<Date>?
         if let interval {
-            chartInterval = interval
+            resolvedChartInterval = interval
         } else if let first = series.first,
                   let last = series.last,
                   let end = calendar.date(byAdding: .day, value: 1, to: last.time),
                   first.time < end {
-            chartInterval = first.time..<end
+            resolvedChartInterval = first.time..<end
         } else {
-            chartInterval = nil
+            resolvedChartInterval = nil
         }
+        chartInterval = resolvedChartInterval
+        precomputedChartHourInterval = calendar.dateInterval(of: .hour, for: now).flatMap { interval in
+            interval.start < interval.end ? (interval.start..<interval.end) : nil
+        }
+        precomputedChart = Self.buildChart(
+            range: range,
+            chartInterval: resolvedChartInterval,
+            bucketSubtotals: buckets,
+            now: now,
+            calendar: calendar
+        )
     }
 
     private static func sortedGroups(_ groups: [String?: UsageSubtotal]) -> [UsageGroup] {
@@ -412,6 +428,28 @@ extension UsageReport {
 
     /// Continuous buckets across the chart interval, including empty and future slots.
     func chart(range: UsageRange, now: Date, calendar: Calendar = UsageCalendar.shanghai) -> UsageChart {
+        if range == self.range,
+           calendar == UsageCalendar.shanghai,
+           let hourInterval = precomputedChartHourInterval,
+           hourInterval.contains(now) {
+            return precomputedChart
+        }
+        return Self.buildChart(
+            range: range,
+            chartInterval: chartInterval,
+            bucketSubtotals: bucketSubtotals,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    private static func buildChart(
+        range: UsageRange,
+        chartInterval: Range<Date>?,
+        bucketSubtotals: [Date: UsageSubtotal],
+        now: Date,
+        calendar: Calendar
+    ) -> UsageChart {
         guard let interval = chartInterval else { return .empty }
 
         var unit: UsageChartUnit = range.isHourly ? .hour : .day
@@ -432,6 +470,10 @@ extension UsageReport {
         }
 
         let entries = bucketSubtotals.sorted { $0.key < $1.key }
+        var entryIndex = 0
+        while entryIndex < entries.count, entries[entryIndex].key < lowerBound {
+            entryIndex += 1
+        }
         var buckets: [UsageChartBucket] = []
         var cursor = lowerBound
         while cursor < interval.upperBound,
@@ -439,8 +481,9 @@ extension UsageReport {
               let next = calendar.date(byAdding: component, value: 1, to: cursor),
               next > cursor {
             var subtotal = UsageSubtotal()
-            for entry in entries where entry.key >= cursor && entry.key < next {
-                subtotal.merge(entry.value)
+            while entryIndex < entries.count, entries[entryIndex].key < next {
+                subtotal.merge(entries[entryIndex].value)
+                entryIndex += 1
             }
             buckets.append(UsageChartBucket(
                 start: cursor,
