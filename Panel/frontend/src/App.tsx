@@ -303,7 +303,7 @@ export default function App() {
       role,
       viewer_user: viewerUser,
       group_name: groupName,
-      version: prev?.version ?? '1.4.1',
+      version: prev?.version ?? '1.5.0',
     }));
   };
 

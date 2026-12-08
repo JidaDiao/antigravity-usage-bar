@@ -45,7 +45,7 @@ except ImportError:
     curses = None
 
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 UPDATE_REPO = "JidaDiao/antigravity-usage-bar"
 UPDATE_CHECK_INTERVAL = 12 * 3600
 UPDATE_RELEASE_LIMIT = 2 * 1024 * 1024

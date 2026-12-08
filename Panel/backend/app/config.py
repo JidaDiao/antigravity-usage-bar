@@ -8,7 +8,7 @@ import secrets
 from zoneinfo import ZoneInfo
 
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1,testclient"
 
