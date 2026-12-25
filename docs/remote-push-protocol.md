@@ -635,3 +635,126 @@ agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&toke
   - 若使用绑定特定使用人的 Token（`bound_user_id` 非空）：仅允许查询归属该使用人的设备；**无论目标设备归属他人还是不存在，统一返回 `403 Forbidden`**（避免暴露设备是否存在）。
   - 若使用全组通用 Token（`bound_user_id` 为空）：可查询任意已建档设备；设备不存在时返回 `404 Not Found`。
 - **响应**：`{"ok": true, "policy": { ... }}`。
+
+---
+
+## 9. 本期周期汇总（GET /api/v1/cycle/summary）
+
+macOS App 可使用该接口拉取当前设备所属拼车池的「本期」用量。周期优先使用服务端观测到的 weekly 配额桶，缺少有效桶时使用上海时区自然周一 00:00 作为起点。接口只返回汇总与成员显示名，不返回邮箱、账号标识或其他设备明细。
+
+### 9.1 请求
+
+```http
+GET /api/v1/cycle/summary?device_id=7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12 HTTP/1.1
+Authorization: Bearer <token>
+X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
+```
+
+`device_id` 可放在 Query 或 `X-Device-Id` 请求头中。两者均缺失时返回 `400`。接口沿用远程推送的 Bearer Token、IP 限流和个人 Token `last_used_at` 节流更新。
+
+| 状态码 | 条件 |
+| --- | --- |
+| `200` | 返回本期周期汇总 |
+| `400` | 缺少 `device_id` |
+| `401` | 缺少或无效 Bearer Token |
+| `403` | 个人 Token 查询他人设备或不存在设备 |
+| `404` | 全组 Token 查询不存在设备 |
+| `429` | 超出接口限流，响应带 `Retry-After` |
+
+### 9.2 响应
+
+```json
+{
+  "ok": true,
+  "schema_version": 1,
+  "generated_at": "2026-12-25T17:00:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "group_name": "Antigravity 拼车看板",
+  "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
+  "current_user_id": 2,
+  "current_user_name": "小明",
+  "default_pool_id": 1,
+  "can_switch_pools": true,
+  "pools": [
+    {
+      "pool_id": 1,
+      "pool_name": "Ultra 主池",
+      "pool_color": "indigo",
+      "plan_type": "ultra",
+      "is_current_device_pool": true,
+      "has_weekly_quota": true,
+      "cycle_source": "live_quota",
+      "cycle_start": "2026-12-22T17:00:00+08:00",
+      "cycle_end": "2026-12-25T17:00:00+08:00",
+      "cycle_reset_at": "2026-12-29T17:00:00+08:00",
+      "reset_in_seconds": 345600,
+      "cycle_total_tokens": 1380000,
+      "overall_used_fraction": 0.345,
+      "overall_remaining_fraction": 0.655,
+      "observed_at": "2026-12-25T16:59:00+08:00",
+      "participant_count": 2,
+      "buckets": [
+        {
+          "bucket_id": "gemini:weekly",
+          "label": "Gemini Models",
+          "family": "gemini",
+          "remaining_fraction": 0.655,
+          "used_fraction": 0.345,
+          "reset_time": "2026-12-29T17:00:00+08:00",
+          "is_expired": false,
+          "reset_in_seconds": 345600,
+          "cycle_start": "2026-12-22T17:00:00+08:00",
+          "cycle_reset_at": "2026-12-29T17:00:00+08:00",
+          "cycle_source": "live_quota",
+          "cycle_tokens": 1380000,
+          "cycle_api_cost_usd": 0.0,
+          "estimated_full_week_tokens": 4000000,
+          "estimated_full_week_api_cost_usd": 0.0,
+          "low_confidence": false,
+          "unattributed_used_fraction": 0.0,
+          "segments": []
+        }
+      ],
+      "participants": [
+        {
+          "user_id": 2,
+          "user_name": "小明",
+          "user_color": "indigo",
+          "is_self": true,
+          "cycle_tokens": 660000,
+          "share_of_used": 0.478261,
+          "share_of_weekly_quota": 0.165
+        },
+        {
+          "user_id": 3,
+          "user_name": "小红",
+          "user_color": "emerald",
+          "is_self": false,
+          "cycle_tokens": 720000,
+          "share_of_used": 0.521739,
+          "share_of_weekly_quota": 0.18
+        }
+      ]
+    }
+  ],
+  "fallback_group": null
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `schema_version` | `integer` | 当前为 `1` |
+| `current_user_id` / `current_user_name` | `integer | null` / `string | null` | 当前设备归属的使用人。未分配时为空 |
+| `default_pool_id` | `integer | null` | 当前设备有效账号所属池。全组 Token 用它作为首屏池 |
+| `can_switch_pools` | `boolean` | `pools` 中可见池数量大于 1 时为 `true` |
+| `cycle_source` | `string` | `"live_quota"` 或 `"calendar_week"` |
+| `cycle_start` / `cycle_end` / `cycle_reset_at` | `string | null` | 周期起点、当前统计终点和预计重置时刻 |
+| `cycle_total_tokens` | `integer` | 池内本期所有可见成员合计，等于 `participants[].cycle_tokens` 之和 |
+| `overall_used_fraction` / `overall_remaining_fraction` | `number | null` | 有未过期周配额时提供。刚重置且尚无新快照时保持 `null` |
+| `buckets` | `array<object>` | 周配额桶明细，包含 `family`、`remaining_fraction`、`used_fraction`、`cycle_start`、`cycle_reset_at`、`cycle_source` 等字段 |
+| `participants` | `array<object>` | 池内成员排行，包含零用量但仍参与该池的成员 |
+| `share_of_used` | `number` | `cycle_tokens / cycle_total_tokens`，本池成员合计为 `1`（无用量时为 `0`） |
+| `share_of_weekly_quota` | `number | null` | `overall_used_fraction * share_of_used`，无有效周配额时为 `null` |
+| `fallback_group` | `object | null` | 面板没有可见订阅池且使用全组 Token 时的全组成员汇总。个人 Token 不会通过该字段暴露其他成员 |
+
+绑定个人 Token 时，`pools` 仅包含该使用人参与的可见池。全组 Token 可返回多个可见池，客户端使用 `default_pool_id` 作为默认选择。所有周期账本按 `(pool_id, model_family)` 过滤，边界日对每台设备优先采用 hourly 桶，缺失时回退 daily 桶，避免跨重置日串账或重复计数。

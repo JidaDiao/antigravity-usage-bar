@@ -10,6 +10,7 @@ from app.db import get_app_settings
 from app.deps import get_client_ip, get_runtime
 from app.ingest import DeviceOwnershipError, ingest_usage_payload
 from app.quota_policy import evaluate_device_quota_policy
+from app.queries import build_device_cycle_summary
 from app.schemas import RemoteUsagePushPayload
 from app.security import constant_time_equals, extract_bearer_token, hash_token
 
@@ -254,3 +255,90 @@ def check_quota_policy(
         "ok": True,
         "policy": policy,
     }
+
+
+@router.get("/cycle/summary")
+def check_cycle_summary(
+    request: Request,
+    device_id: str | None = Query(default=None),
+) -> dict[str, object]:
+    runtime = get_runtime(request)
+    client_ip = get_client_ip(request)
+    allowed, retry_after = runtime.ingest_limiter.allow(f"ip:{client_ip}")
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"too many requests, retry after {retry_after}s",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    target_device_id = (device_id or request.headers.get("x-device-id") or "").strip()
+    if not target_device_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="missing device_id",
+        )
+
+    bearer = extract_bearer_token(request.headers.get("authorization"))
+    tz = runtime.settings.timezone
+    now = datetime.now(tz)
+    now_iso = now.isoformat(timespec="seconds")
+    token_id: int | None = None
+    prev_last_used: str | None = None
+
+    with runtime.db.read_connection() as conn:
+        _, bound_user_id, token_id, prev_last_used = _authenticate_ingest_token(
+            conn,
+            bearer=bearer,
+            now_iso=now_iso,
+            update_last_used=False,
+        )
+        dev_row = conn.execute(
+            "SELECT device_id, user_id FROM devices WHERE device_id = ?",
+            (target_device_id,),
+        ).fetchone()
+        if bound_user_id is not None:
+            if dev_row is None or dev_row["user_id"] is None or int(dev_row["user_id"]) != bound_user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="token is not authorized for this device",
+                )
+        elif dev_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="device not found",
+            )
+        payload = build_device_cycle_summary(
+            conn,
+            device_id=target_device_id,
+            bound_user_id=bound_user_id,
+            tz=tz,
+            now=now,
+        )
+
+        token_last_used_stale = False
+        if token_id is not None:
+            if not prev_last_used:
+                token_last_used_stale = True
+            else:
+                try:
+                    prev_dt = datetime.fromisoformat(prev_last_used.replace("Z", "+00:00"))
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=tz)
+                    token_last_used_stale = (now - prev_dt.astimezone(tz)) > timedelta(minutes=5)
+                except ValueError:
+                    token_last_used_stale = True
+
+    if token_last_used_stale and token_id is not None:
+        with runtime.db.write_connection() as conn:
+            conn.execute(
+                "UPDATE push_tokens SET last_used_at = ? WHERE id = ?",
+                (now_iso, token_id),
+            )
+
+    if payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN if bound_user_id is not None else status.HTTP_404_NOT_FOUND,
+            detail="token is not authorized for this device" if bound_user_id is not None else "device not found",
+        )
+    return payload
