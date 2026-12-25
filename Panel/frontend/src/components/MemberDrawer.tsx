@@ -98,7 +98,7 @@ export function MemberDrawer({
                   )}
                 </div>
                 <p className="text-[12px] text-[var(--muted)] truncate">
-                  {detail.devices.length} 台设备 · {detail.user.account_count} 个账号 · {detail.range.from} ~ {detail.range.to}
+                  {detail.devices.length} 台设备 · {detail.user.account_count} 个账号 · {detail.range.key === 'cycle' ? '本期' : `${detail.range.from} ~ ${detail.range.to}`}
                 </p>
               </div>
             </div>
@@ -235,8 +235,8 @@ export function MemberDrawer({
                     </h4>
                     <span className="text-[11px] text-[var(--faint)]">
                       {detail.pools.some((p) => p.weekly_quota_share != null)
-                        ? '优先展示本周占整池额度 · 虚线为人均参考'
-                        : '百分比 = 本人 ÷ 该池本期已消耗'}
+                        ? '主显占总用量，附带占整周额度 · 虚线为人均参考'
+                        : '百分比 = 本人 ÷ 该池本期总用量'}
                     </span>
                   </div>
                   <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
@@ -284,15 +284,15 @@ export function MemberDrawer({
                               {hasWeeklyShare ? (
                                 <>
                                   <span className="text-[13.5px] font-semibold text-[var(--fg)]">
-                                    占整周 {formatQuotaPercent(p.weekly_quota_share)}
+                                    占总用量 {formatPercent(poolShare, 1)}
                                   </span>
                                   <span className="text-[11px] text-[var(--muted)]">
-                                    本期占已用 {formatPercent(poolShare)}
+                                    · 占整周 {formatQuotaPercent(p.weekly_quota_share)}
                                   </span>
                                 </>
                               ) : (
                                 <span className="text-[13.5px] font-semibold text-[var(--fg)]">
-                                  {p.pool_id !== null ? `占已用 ${formatPercent(poolShare)}` : '待归池'}
+                                  {p.pool_id !== null ? `占总用量 ${formatPercent(poolShare, 1)}` : '待归池'}
                                 </span>
                               )}
                               {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (

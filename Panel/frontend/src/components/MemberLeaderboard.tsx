@@ -104,7 +104,7 @@ export function MemberLeaderboard({
   useFlip(listRef, users.map((u) => u.id).join(','));
   const maxTotal = users.reduce((m, u) => Math.max(m, u.usage.total_tokens), 0);
   const hasFairShareBar =
-    range === 'week' &&
+    (range === 'week' || range === 'cycle') &&
     users.some((u) => {
       const assigned = u.pools.filter((p) => p.pool_id !== null);
       const hasUnassigned = u.pools.some((p) => p.pool_id === null && p.total_tokens > 0);
@@ -122,7 +122,7 @@ export function MemberLeaderboard({
         <div>
           <h2 className="section-title">谁用了多少</h2>
           <p className="text-[12px] text-[var(--faint)] mt-0.5">
-            按本期 Token 排序，点一行看个人明细{hasFairShareBar ? ' · 虚线为人均周额度参考' : ''}
+            按本期 Token 排序 · 百分比为占全组本期总用量，点一行看个人明细{hasFairShareBar ? ' · 虚线为人均周额度参考' : ''}
           </p>
         </div>
         <ViewModeToggle viewMode={viewMode} userCount={users.length} poolCount={poolCount} onChange={onViewModeChange} />
@@ -164,7 +164,7 @@ export function MemberLeaderboard({
             const assignedPools = user.pools.filter((p) => p.pool_id !== null);
             const hasUnassignedPoolUsage = user.pools.some((p) => p.pool_id === null && p.total_tokens > 0);
             const singleWeeklyPool =
-              range === 'week' &&
+              (range === 'week' || range === 'cycle') &&
               !hasUnassignedPoolUsage &&
               assignedPools.length === 1 &&
               assignedPools[0].weekly_quota_share != null
@@ -264,10 +264,11 @@ export function MemberLeaderboard({
                             {formatTokens(total, compact)}
                           </div>
                           <div className="text-[12px] text-[var(--muted)] mt-0.5">
-                            {formattedUserCost ? (
-                              <span title="各订阅池预计 AA 合计">{formattedUserCost}</span>
-                            ) : (
-                              `占本期已用 ${formatPercent(user.share)}`
+                            <span className="font-semibold text-[var(--fg)]">占总用量 {formatPercent(user.share, 1)}</span>
+                            {formattedUserCost && (
+                              <span className="ml-1.5 text-[var(--accent)]" title="各订阅池预计 AA 合计">
+                                · {formattedUserCost}
+                              </span>
                             )}
                           </div>
                         </div>
@@ -276,7 +277,17 @@ export function MemberLeaderboard({
                     </div>
 
                     {/* Full weekly quota bar (when user maps cleanly to one weekly pool) or trackless rank comparison bar */}
-                    {singleWeeklyPool !== null ? (
+                    {range === 'cycle' ? (
+                      <div
+                        className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden"
+                        title={`占总用量 ${formatPercent(user.share, 1)} · ${formatExact(total)} Token`}
+                      >
+                        <div
+                          className="h-full rounded-full fill-transition"
+                          style={{ width: `${Math.max(user.share * 100, total > 0 ? 1.5 : 0)}%`, backgroundColor: colorCss }}
+                        />
+                      </div>
+                    ) : singleWeeklyPool !== null ? (
                       (() => {
                         const userQuotaShare = singleWeeklyPool.weekly_quota_share!;
                         const poolUsedFrac = Math.max(0, Math.min(1, singleWeeklyPool.pool_weekly_used_fraction ?? 0));
@@ -328,8 +339,8 @@ export function MemberLeaderboard({
                           const title =
                             p.pool_id !== null
                               ? hasWeeklyShare
-                                ? `${p.pool_name}：本周占整周额度 ${formatQuotaPercent(p.weekly_quota_share)}（全池周已用 ${formatQuotaPercent(p.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${chipFairShare ? `，${chipFairShare.label}` : ''}）· 本期本人 ${formatExact(p.total_tokens)} / 全池已用 ${formatExact(p.pool_total_tokens)} Token（占已用 ${formatPercent(poolShare)}${showWeightedHint ? `，加权 AA 占 ${formatPercent(p.pool_cost_share)}` : ''}）`
-                                : `${p.pool_name}：本期本人 ${formatExact(p.total_tokens)} / 全池已用 ${formatExact(p.pool_total_tokens)} Token（占本期已用 ${formatPercent(poolShare)}${showWeightedHint ? `，加权 AA 占 ${formatPercent(p.pool_cost_share)}` : ''}）`
+                                ? `${p.pool_name}：池内 ${formatPercent(poolShare, 1)} · 占整周额度 ${formatQuotaPercent(p.weekly_quota_share)}（全池周已用 ${formatQuotaPercent(p.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${chipFairShare ? `，${chipFairShare.label}` : ''}）· ${formatExact(p.total_tokens)} Token${showWeightedHint ? ` · 加权 AA 占 ${formatPercent(p.pool_cost_share)}` : ''}`
+                                : `${p.pool_name}：池内 ${formatPercent(poolShare, 1)} · ${formatExact(p.total_tokens)} Token${showWeightedHint ? ` · 加权 AA 占 ${formatPercent(p.pool_cost_share)}` : ''}`
                               : `待归池账号消耗 ${formatExact(p.total_tokens)} Token`;
                           const cost =
                             p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0
@@ -344,17 +355,18 @@ export function MemberLeaderboard({
                               <span className="truncate max-w-[140px]">{p.pool_id !== null ? p.pool_name : '待归池账号'}</span>
                               {p.pool_id !== null ? (
                                 hasWeeklyShare ? (
-                                  range === 'week' ? (
-                                    <span className="font-semibold text-[var(--fg)]">
-                                      占整周 {formatQuotaPercent(p.weekly_quota_share, 0)}
-                                    </span>
+                                  range === 'week' || range === 'cycle' ? (
+                                    <>
+                                      <span className="font-semibold text-[var(--fg)]">池内 {formatPercent(poolShare, 1)}</span>
+                                      <span className="text-[var(--muted)]">· 占整周 {formatQuotaPercent(p.weekly_quota_share, 0)}</span>
+                                    </>
                                   ) : (
                                     <>
                                       <span className="font-semibold text-[var(--fg)]">
                                         {formatTokens(p.total_tokens, compact)}
                                       </span>
                                       <span className="text-[var(--muted)]">
-                                        · 周额 {formatQuotaPercent(p.weekly_quota_share, 0)}
+                                        · 池内 {formatPercent(poolShare, 1)}
                                       </span>
                                     </>
                                   )
@@ -364,7 +376,7 @@ export function MemberLeaderboard({
                                       {formatTokens(p.total_tokens, compact)}
                                     </span>
                                     <span className="text-[var(--muted)]">
-                                      占已用 {formatPercent(poolShare, 0)}
+                                      池内 {formatPercent(poolShare, 1)}
                                     </span>
                                   </>
                                 )
@@ -428,7 +440,7 @@ export function MemberLeaderboard({
                   <div className="text-[15px] font-semibold text-[var(--fg)]">
                     {formatTokens(unassignedDevices.usage.total_tokens, compact)}
                   </div>
-                  <div className="text-[12px] text-[var(--muted)]">占本期已用 {formatPercent(unassignedDevices.share)}</div>
+                  <div className="text-[12px] text-[var(--muted)]">占总用量 {formatPercent(unassignedDevices.share, 1)}</div>
                 </div>
                 <button
                   type="button"

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { AlertTriangle, Cpu, Layers, MonitorCheck, Users, Wallet } from 'lucide-react';
+import { AlertTriangle, Cpu, Info, Layers, MonitorCheck, Users, Wallet } from 'lucide-react';
 import type { OverviewResponse, SeriesBucket, ViewMode } from '../types/api';
 import {
   formatCurrency,
@@ -10,15 +10,19 @@ import {
 } from '../lib/format';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { AnimatedNumber } from './ui/AnimatedNumber';
+import { formatDurationZh } from '../lib/quota';
+import { formatCycleDateShanghai } from '../lib/cycle';
 
 interface OverviewHeroProps {
   data: OverviewResponse;
   viewMode: ViewMode;
   compact: boolean;
+  nowMs: number;
   onToggleCompact: () => void;
 }
 
 const RANGE_TITLE: Record<string, string> = {
+  cycle: '本期',
   '5h': '近 5 小时',
   '24h': '近 24 小时',
   today: '今天',
@@ -55,8 +59,51 @@ function StatTile({
   );
 }
 
-export function OverviewHero({ data, viewMode, compact, onToggleCompact }: OverviewHeroProps) {
+export function OverviewHero({ data, viewMode, compact, nowMs, onToggleCompact }: OverviewHeroProps) {
   const [scrubBucket, setScrubBucket] = useState<SeriesBucket | null>(null);
+
+  const cycleMeta = useMemo(() => {
+    if (data.range.key !== 'cycle') return null;
+    const start = formatCycleDateShanghai(data.range.cycle_start);
+    const resetAt = data.range.cycle_reset_at ? Date.parse(data.range.cycle_reset_at) : NaN;
+    const resetLabel = formatCycleDateShanghai(data.range.cycle_reset_at);
+    const futureResets = data.pools
+      .flatMap((pool) => {
+        const weekly = pool.weekly_quota;
+        const candidates = [weekly?.cycle_reset_at, ...(weekly?.buckets ?? []).map((bucket) => bucket.cycle_reset_at)];
+        return candidates
+          .filter((value): value is string => Boolean(value))
+          .map((value) => ({ pool: pool.name, value, time: Date.parse(value) }))
+          .filter((item) => Number.isFinite(item.time) && item.time > nowMs);
+      })
+      .sort((a, b) => a.time - b.time);
+    const effectiveReset = Number.isFinite(resetAt) && resetAt > nowMs ? resetAt : futureResets[0]?.time ?? NaN;
+    const duration = Number.isFinite(effectiveReset)
+      ? formatDurationZh(Math.max(0, Math.ceil((effectiveReset - nowMs) / 1000)))
+      : '';
+    const base = start ? `${start} 起` : '本期起点未知';
+    if (data.range.cycle_source === 'calendar_week') {
+      return { text: `${base} · 按自然周统计`, chip: '暂无实时周额度，按自然周一 00:00 起算', title: '' };
+    }
+    if (data.range.has_multiple_cycles) {
+      const poolLines = futureResets
+        .map((item) => `${item.pool}：${formatCycleDateShanghai(item.value) ?? item.value} 重置`)
+        .join('\n');
+      return {
+        text: `${base} · ${duration ? `${duration}后重置` : '等待新周期数据'}`,
+        chip: '各订阅池重置时间不同',
+        title: poolLines,
+      };
+    }
+    if (Number.isFinite(resetAt) && resetAt <= nowMs) {
+      return { text: `${base} · 已到重置时间，等待新周期数据`, chip: null, title: '' };
+    }
+    return {
+      text: `${base}${duration ? ` · ${duration}后重置${resetLabel ? `（${resetLabel}）` : ''}` : ''}`,
+      chip: null,
+      title: '',
+    };
+  }, [data, nowMs]);
 
   useEffect(() => {
     setScrubBucket(null);
@@ -137,8 +184,21 @@ export function OverviewHero({ data, viewMode, compact, onToggleCompact }: Overv
               <span className="text-[14px] text-[var(--muted)]">Token</span>
             </div>
             <p className="mt-1.5 text-[12.5px] text-[var(--faint)] tabular-nums">
-              {scrubBucket ? '在走势图上移开鼠标即可回到区间合计' : `${data.range.from} ~ ${data.range.to}`}
+              {scrubBucket
+                ? '在走势图上移开鼠标即可回到区间合计'
+                : data.range.key === 'cycle'
+                ? cycleMeta?.text
+                : `${data.range.from} ~ ${data.range.to}`}
             </p>
+            {!scrubBucket && cycleMeta?.chip && (
+              <span
+                className="mt-2 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--bg-tint)] text-[11.5px] text-[var(--muted)]"
+                title={cycleMeta.title || undefined}
+              >
+                <Info className="w-3 h-3 text-[var(--faint)]" aria-hidden="true" />
+                {cycleMeta.chip}
+              </span>
+            )}
           </div>
 
           {/* Input / Output / Cache composition */}

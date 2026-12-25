@@ -426,7 +426,7 @@ export function ViewerDashboard({
               const pColor = memberColorVar(sub.pool_color);
               const showMonthlyCost = sub.monthly_cost !== null && sub.monthly_cost > 0;
               const wk = sub.weekly_quota ?? null;
-              const useWeekly = Boolean(wk?.has_weekly_quota);
+                  const useWeekly = Boolean(wk?.has_weekly_quota && (data.range.key === 'week' || data.range.key === 'cycle'));
               const wkParticipants = useWeekly ? (wk?.participants ?? []) : [];
               const myWk = useWeekly ? (wkParticipants.find((p) => p.is_self) ?? null) : null;
               const myDisplayedShare = useWeekly && myWk ? myWk.share_of_used : sub.my_share;
@@ -466,7 +466,7 @@ export function ViewerDashboard({
                         </span>
                       </div>
                       <p className="text-[12px] text-[var(--muted)] tabular-nums">
-                        {useWeekly ? '本周' : '当期'} {formatTokens(poolDisplayedTokens, compact)}
+                        {useWeekly ? '本期' : '当期'} {formatTokens(poolDisplayedTokens, compact)}
                         {' · '}本月 {formatTokens(sub.tokens_month, compact)}
                         {showMonthlyCost &&
                           ` · 月费 ${formatCurrency(sub.monthly_cost, sub.cost_currency)}${
@@ -477,20 +477,18 @@ export function ViewerDashboard({
                       </p>
                     </div>
 
-                    {/* Highlight: My Share of Full Weekly Quota (primary) + Share of Used (secondary) */}
+                    {/* Highlight: total-usage share is primary, weekly quota share is secondary */}
                     <div className="flex items-center gap-4 sm:text-right tabular-nums shrink-0 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/35 px-3.5 py-2">
                       <div>
                         <div className="text-[11px] text-[var(--muted)]">
-                          {useWeekly && myQuotaShare !== null ? '本周我占整周额度' : '本期占已用'}
+                          本期我占总用量
                         </div>
                         <div className="text-[20px] leading-tight font-semibold text-[var(--accent)]">
-                          {useWeekly && myQuotaShare !== null
-                            ? formatQuotaPercent(myQuotaShare)
-                            : formatPercent(myDisplayedShare)}
+                          {formatPercent(myDisplayedShare, 1)}
                         </div>
                         {useWeekly && myQuotaShare !== null && (
                           <div className="text-[11px] text-[var(--muted)]">
-                            占已用 {formatPercent(myDisplayedShare)}
+                            {myQuotaShare !== null ? `占整周 ${formatQuotaPercent(myQuotaShare)}` : '本订阅本期合计'}
                             {fairShare ? ` · ${fairShare.label}` : ''}
                           </div>
                         )}
@@ -498,7 +496,7 @@ export function ViewerDashboard({
                       <div className="h-8 w-px bg-[var(--separator)]" />
                       <div>
                         <div className="text-[11px] text-[var(--muted)]">
-                          {useWeekly ? '本周我用了 / 本订阅' : '当期我用了 / 本订阅'}
+                          {useWeekly ? '本期我用了 / 本订阅' : '当期我用了 / 本订阅'}
                         </div>
                         <div
                           className="text-[13.5px] font-semibold text-[var(--fg)]"
@@ -594,10 +592,10 @@ export function ViewerDashboard({
                                                 : 'text-[var(--faint)]'
                                             }`}
                                           >
-                                            占整周 {formatQuotaPercent(p.share_of_weekly_quota)}
+                                            占总用量 {formatPercent(p.share_of_used, 1)}
                                           </span>
                                           <span className="text-[11px] text-[var(--muted)]">
-                                            占已用 {formatPercent(p.share_of_used)}
+                                            · 占整周 {formatQuotaPercent(p.share_of_weekly_quota)}
                                           </span>
                                         </>
                                       ) : (
@@ -610,7 +608,7 @@ export function ViewerDashboard({
                                               : 'text-[var(--faint)]'
                                           }`}
                                         >
-                                          占已用 {formatPercent(p.share_of_used)}
+                                          占总用量 {formatPercent(p.share_of_used, 1)}
                                         </span>
                                       )}
                                       {p.cycle_api_cost_usd > 0 && (
@@ -629,8 +627,8 @@ export function ViewerDashboard({
                                     className="relative py-[2px]"
                                     title={
                                       p.share_of_weekly_quota !== null
-                                        ? `${p.user_name}：占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)}（占已用 ${formatPercent(p.share_of_used)}${fairShare ? ` · ${fairShare.label}` : ''}）`
-                                        : `${p.user_name}：占本周已用 ${formatPercent(p.share_of_used)}`
+                                        ? `${p.user_name}：占总用量 ${formatPercent(p.share_of_used, 1)} · 占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)}${fairShare ? ` · ${fairShare.label}` : ''}`
+                                        : `${p.user_name}：占总用量 ${formatPercent(p.share_of_used, 1)}`
                                     }
                                   >
                                     <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
@@ -703,7 +701,7 @@ export function ViewerDashboard({
                                             : 'text-[var(--faint)]'
                                         }`}
                                       >
-                                        占已用 {formatPercent(p.share)}
+                                        占总用量 {formatPercent(p.share, 1)}
                                       </span>
                                       {showMonthlyCost && p.estimated_cost !== null && (
                                         <span className="text-[12px] font-medium text-[var(--secondary)]">

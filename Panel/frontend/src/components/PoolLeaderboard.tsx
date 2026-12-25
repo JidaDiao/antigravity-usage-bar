@@ -214,7 +214,7 @@ export function PoolLeaderboard({
             const hasCost = pool.monthly_cost !== null && pool.monthly_cost > 0;
             const wq = pool.weekly_quota ?? null;
             const useWeeklyBar =
-              range === 'week' && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+              (range === 'week' || range === 'cycle') && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
             const fairShare = computeFairShareReference(
               Math.max(pool.participant_count, wq?.participants.length ?? 0)
             );
@@ -288,11 +288,12 @@ export function PoolLeaderboard({
                               {formatTokens(total, compact)}
                             </div>
                             <div className="text-[12px] text-[var(--muted)] mt-0.5">
-                              {hasCost
-                                ? `${formatCurrency(pool.monthly_cost, pool.cost_currency)}/月 · ${
-                                    pool.active_participant_count > 0 ? `${pool.active_participant_count} 人分摊` : '当期闲置'
-                                  }`
-                                : `占本期已用 ${formatPercent(pool.share)}`}
+                              <span className="font-semibold text-[var(--fg)]">占总用量 {formatPercent(pool.share, 1)}</span>
+                              {hasCost && (
+                                <span className="ml-1.5 text-[var(--accent)]">
+                                  · {formatCurrency(pool.monthly_cost, pool.cost_currency)}/月 · {pool.active_participant_count > 0 ? `${pool.active_participant_count} 人分摊` : '当期闲置'}
+                                </span>
+                              )}
                             </div>
                           </div>
                           <ChevronRight className="w-4 h-4 mt-1 text-[var(--faint)] transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-[var(--fg)]" />
@@ -308,7 +309,7 @@ export function PoolLeaderboard({
                           return (
                             <div
                               className="relative py-[2px]"
-                              title={`本周全池已用 ${formatQuotaPercent(usedFrac)}，剩余 ${formatQuotaPercent(wq.overall_remaining_fraction)}${fairShare ? ` · ${fairShare.label}` : ''}`}
+                              title={`本期全池已用 ${formatQuotaPercent(usedFrac)}，剩余 ${formatQuotaPercent(wq.overall_remaining_fraction)}${fairShare ? ` · ${fairShare.label}` : ''}`}
                             >
                               <div className="h-2.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden flex">
                                 {usedPct > 0 && (
@@ -325,7 +326,7 @@ export function PoolLeaderboard({
                                             width: `${p.share_of_used * 100}%`,
                                             backgroundColor: memberColorVar(p.user_color),
                                           }}
-                                          title={`${p.user_name}：占整周 ${formatQuotaPercent(p.share_of_weekly_quota)}（占已用 ${formatPercent(p.share_of_used)} · ${formatExact(p.cycle_tokens)} Token）`}
+                                          title={`${p.user_name}：池内 ${formatPercent(p.share_of_used, 1)} · 占整周 ${formatQuotaPercent(p.share_of_weekly_quota)} · ${formatExact(p.cycle_tokens)} Token`}
                                         />
                                       ))
                                     ) : (
@@ -349,7 +350,7 @@ export function PoolLeaderboard({
                                   key={u.user_id ?? 'unassigned'}
                                   className="h-full first:rounded-l-full last:rounded-r-full fill-transition"
                                   style={{ width: `${u.share * 100}%`, backgroundColor: memberColorVar(u.user_color) }}
-                                  title={`${u.user_name}：占本期已用 ${formatPercent(u.share)}（${formatExact(u.usage.total_tokens)} Token）`}
+                                  title={`${u.user_name}：池内 ${formatPercent(u.share, 1)} · ${formatExact(u.usage.total_tokens)} Token`}
                                 />
                               ))
                             : total > 0 && <div className="h-full w-full rounded-full" style={{ backgroundColor: colorCss }} />}
@@ -364,7 +365,7 @@ export function PoolLeaderboard({
                                 hasCost && breakdownUser && breakdownUser.estimated_cost !== null
                                   ? breakdownUser.estimated_cost
                                   : null;
-                              const chipTitle = `${p.user_name}：占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)} · 占本周已用 ${formatPercent(p.share_of_used)} · ${formatExact(p.cycle_tokens)} Token${
+                              const chipTitle = `${p.user_name}：池内 ${formatPercent(p.share_of_used, 1)} · 占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)} · ${formatExact(p.cycle_tokens)} Token${
                                 chipCost !== null ? ` · 预计 AA ${formatCurrency(chipCost, pool.cost_currency)}` : ''
                               }`;
                               const content = (
@@ -375,7 +376,7 @@ export function PoolLeaderboard({
                                   />
                                   <span>{p.user_name}</span>
                                   <span className={p.cycle_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
-                                    占整周 {formatQuotaPercent(p.share_of_weekly_quota, 0)}
+                                    池内 {formatPercent(p.share_of_used, 1)} · 占整周 {formatQuotaPercent(p.share_of_weekly_quota, 0)}
                                   </span>
                                   {chipCost !== null && (
                                     <span className="text-[var(--accent)] font-medium">
@@ -408,13 +409,13 @@ export function PoolLeaderboard({
                               );
                             })
                           : pool.user_breakdown.map((u) => {
-                              const chipTitle = `${u.user_name}：占本期已用 ${formatPercent(u.share)} · ${formatExact(u.usage.total_tokens)} Token`;
+                              const chipTitle = `${u.user_name}：池内 ${formatPercent(u.share, 1)} · ${formatExact(u.usage.total_tokens)} Token`;
                               const content = (
                                 <>
                                   <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: memberColorVar(u.user_color) }} />
                                   <span>{u.user_name}</span>
                                   <span className={u.usage.total_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
-                                    占已用 {formatPercent(u.share, 0)}
+                                    池内 {formatPercent(u.share, 1)}
                                   </span>
                                   {u.estimated_cost !== null && hasCost && (
                                     <span className="text-[var(--accent)] font-medium">{formatCurrency(u.estimated_cost, pool.cost_currency)}</span>
@@ -561,7 +562,7 @@ export function PoolLeaderboard({
                     <div className="text-[15px] font-semibold text-[var(--fg)]">
                       {formatTokens(unassignedPool.usage.total_tokens, compact)}
                     </div>
-                    <div className="text-[12px] text-[var(--muted)]">占本期已用 {formatPercent(unassignedPool.share)}</div>
+                    <div className="text-[12px] text-[var(--muted)]">占总用量 {formatPercent(unassignedPool.share, 1)}</div>
                   </div>
                   <button
                     type="button"

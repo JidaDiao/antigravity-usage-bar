@@ -1,5 +1,5 @@
 export type Role = 'viewer' | 'admin';
-export type RangeKey = '5h' | '24h' | 'today' | 'week' | '7d' | '30d' | 'month' | 'all' | 'custom';
+export type RangeKey = 'cycle' | '5h' | '24h' | 'today' | 'week' | '7d' | '30d' | 'month' | 'all' | 'custom';
 export type SourceFilter = 'all' | 'App' | 'CLI';
 export type CostCurrency = 'USD' | 'CNY';
 export type CostSplitMode = 'total_tokens' | 'weighted_usage';
@@ -91,6 +91,8 @@ export interface WeeklyQuotaBucketBreakdown {
   is_expired: boolean;
   reset_in_seconds: number | null;
   cycle_start: string;
+  cycle_reset_at?: string | null;
+  cycle_source?: 'live_quota' | 'calendar_week' | null;
   cycle_tokens: number;
   cycle_api_cost_usd: number;
   estimated_full_week_tokens: number | null;
@@ -139,6 +141,9 @@ export interface WeeklyQuotaBreakdown {
   mismatch_warning: boolean;
   cycle_start: string;
   cycle_end: string;
+  cycle_reset_at?: string | null;
+  cycle_source?: 'live_quota' | 'calendar_week' | null;
+  has_multiple_cycles?: boolean;
   cycle_total_tokens: number;
   cycle_api_cost_usd: number;
   overall_used_fraction: number | null;
@@ -375,6 +380,10 @@ export interface OverviewResponse {
     from: string;
     to: string;
     chart_unit: 'hour' | 'day' | 'week';
+    cycle_start?: string | null;
+    cycle_reset_at?: string | null;
+    cycle_source?: 'live_quota' | 'calendar_week' | null;
+    has_multiple_cycles?: boolean;
   };
   source: SourceFilter;
   group: {
@@ -437,6 +446,10 @@ export interface UserDetailResponse {
     from: string;
     to: string;
     chart_unit: 'hour' | 'day' | 'week';
+    cycle_start?: string | null;
+    cycle_reset_at?: string | null;
+    cycle_source?: 'live_quota' | 'calendar_week' | null;
+    has_multiple_cycles?: boolean;
   };
   source: SourceFilter;
   overall: UsageTotals;
@@ -515,6 +528,10 @@ export interface PoolDetailResponse {
     from: string;
     to: string;
     chart_unit: 'hour' | 'day' | 'week';
+    cycle_start?: string | null;
+    cycle_reset_at?: string | null;
+    cycle_source?: 'live_quota' | 'calendar_week' | null;
+    has_multiple_cycles?: boolean;
   };
   source: SourceFilter;
   overall: UsageTotals;
@@ -574,6 +591,10 @@ export interface ViewerPersonalDashboardResponse {
     from: string;
     to: string;
     chart_unit: 'hour' | 'day' | 'week';
+    cycle_start?: string | null;
+    cycle_reset_at?: string | null;
+    cycle_source?: 'live_quota' | 'calendar_week' | null;
+    has_multiple_cycles?: boolean;
   };
   source: SourceFilter;
   user: {

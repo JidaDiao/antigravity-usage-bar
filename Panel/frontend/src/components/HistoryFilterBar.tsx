@@ -5,6 +5,7 @@ import { useDismiss } from '../lib/motion';
 import { SegmentedControl } from './ui/SegmentedControl';
 
 export const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
+  { key: 'cycle', label: '本期' },
   { key: '5h', label: '近 5h' },
   { key: '24h', label: '近 24h' },
   { key: 'today', label: '今天' },

@@ -343,7 +343,7 @@ export function PoolDrawer({
               {(() => {
                 const wq = detail.pool.weekly_quota ?? null;
                 const useWeeklyContext =
-                  range === 'week' && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+                  (range === 'week' || range === 'cycle') && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
                 const wkParticipantById = new Map<number | null, WeeklyQuotaParticipant>();
                 for (const wp of wq?.participants ?? []) {
                   wkParticipantById.set(wp.user_id, wp);
@@ -417,15 +417,15 @@ export function PoolDrawer({
                                   {hasWeeklyQuotaShare && wkP ? (
                                     <>
                                       <span className="text-[12px] font-semibold text-[var(--fg)]">
-                                        占整周 {formatQuotaPercent(wkP.share_of_weekly_quota)}
+                                        占总用量 {formatPercent(u.share, 1)}
                                       </span>
                                       <span className="text-[11px] text-[var(--muted)]">
-                                        占已用 {formatPercent(u.share)}
+                                        · 占整周 {formatQuotaPercent(wkP.share_of_weekly_quota)}
                                       </span>
                                     </>
                                   ) : (
                                     <span className="text-[12px] font-semibold text-[var(--fg)]">
-                                      占已用 {formatPercent(u.share)}
+                                      占总用量 {formatPercent(u.share, 1)}
                                     </span>
                                   )}
                                   {u.estimated_cost !== null && (
@@ -438,7 +438,7 @@ export function PoolDrawer({
                               {hasWeeklyQuotaShare && wkP ? (
                                 <div
                                   className="relative py-[2px]"
-                                  title={`${u.user_name}：占整周额度 ${formatQuotaPercent(wkP.share_of_weekly_quota)}（占已用 ${formatPercent(u.share)}${fairShare ? ` · ${fairShare.label}` : ''}）`}
+                                  title={`${u.user_name}：占总用量 ${formatPercent(u.share, 1)} · 占整周额度 ${formatQuotaPercent(wkP.share_of_weekly_quota)}${fairShare ? ` · ${fairShare.label}` : ''}`}
                                 >
                                   <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
                                     {overallUsedPct !== null && overallUsedPct > 0 && (

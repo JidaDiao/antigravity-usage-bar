@@ -76,7 +76,7 @@ function buildRows(src: ChargeSource, nowMs: number): { rows: TankRow[]; fiveHou
       rows.push({
         key: `w-${bucket.bucket_id}`,
         label: shortFamilyLabel(bucket.label),
-        windowLabel: '本周',
+        windowLabel: '本期',
         usedPct: layout.usedWidthPct,
         isExpired: timing.isExpired,
         resetInSeconds: timing.resetInSeconds,
@@ -108,7 +108,7 @@ function buildRows(src: ChargeSource, nowMs: number): { rows: TankRow[]; fiveHou
         const row: TankRow = {
           key: `l-${group.groupLabel}-${b.bucketId}`,
           label: shortFamilyLabel(group.groupLabel),
-          windowLabel: b.window === '5h' ? '5h' : b.window === 'weekly' ? '本周' : b.window,
+          windowLabel: b.window === '5h' ? '5h' : b.window === 'weekly' ? '本期' : b.window,
           usedPct: b.isExpired ? 0 : Math.max(0, Math.min(100, (1 - b.remainingFraction) * 100)),
           isExpired: b.isExpired,
           resetInSeconds: b.resetInSeconds,
@@ -170,7 +170,7 @@ function Tank({
   const remainingPct = row.isExpired ? 100 : Math.max(0, 100 - row.usedPct);
   const low = !row.isExpired && remainingPct <= 20;
   const tinyUsed = !row.isExpired && row.usedPct > 0 && row.usedPct < 1;
-  const showFairShare = row.windowLabel === '本周' && !row.isExpired && fairShare !== null;
+  const showFairShare = row.windowLabel === '本期' && !row.isExpired && fairShare !== null;
 
   let cursor = 0;
   const placed = row.segments.map((seg) => {
@@ -288,8 +288,7 @@ function Tank({
             style={{ left: `${Math.min(92, Math.max(8, hover.centerPct))}%`, boxShadow: 'var(--shadow-pop)' }}
           >
             <span className="font-semibold">{hover.seg.name}</span>
-            {hover.seg.isSelf && ' (我)'} · 占整周 {formatQuotaPercent(hover.seg.shareOfQuota)}（占已用{' '}
-            {formatPercent(hover.seg.shareOfUsed, 0)}）· {formatTokens(hover.seg.tokens, compact)}
+            {hover.seg.isSelf && ' (我)'} · 占总用量 {formatPercent(hover.seg.shareOfUsed, 1)} · 占整周 {formatQuotaPercent(hover.seg.shareOfQuota)} · {formatTokens(hover.seg.tokens, compact)}
           </div>
         )}
       </div>
@@ -331,7 +330,7 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
     () => computeFairShareReference(Math.max(source.participantCount ?? 0, wq?.participants.length ?? 0)),
     [source.participantCount, wq?.participants.length]
   );
-  const hasActiveWeeklyRow = rows.some((r) => r.windowLabel === '本周' && !r.isExpired);
+  const hasActiveWeeklyRow = rows.some((r) => r.windowLabel === '本期' && !r.isExpired);
   const hasFullWeekEstimate =
     Boolean(wq?.has_weekly_quota) &&
     wq?.estimated_full_week_tokens !== null &&
@@ -356,21 +355,21 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
             </span>
           </div>
           <p className="mt-1 text-[12px] text-[var(--faint)] tabular-nums">
-            {observedAt ? `余量同步于 ${relativeTime(observedAt, nowMs)}` : '本周已用 ' + formatTokens(source.tokensWeek, compact)}
+            {observedAt ? `余量同步于 ${relativeTime(observedAt, nowMs)}` : '本期已用 ' + formatTokens(source.tokensWeek, compact)}
             {fairShare && hasActiveWeeklyRow && ` · ${fairShare.participantCount} 人同拼 · 虚线为人均参考 ${fairShare.pctText}`}
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           {displayedParticipants.length > 0 && !onSelectUser && (
-            <div className="flex -space-x-1.5" aria-label="本周参与成员">
+            <div className="flex -space-x-1.5" aria-label="本期参与成员">
               {displayedParticipants.slice(0, 5).map((p) => (
                 <span
                   key={p.key}
                   title={
                     p.shareOfWeeklyQuota !== null
-                      ? `${p.name} · 占整周 ${formatQuotaPercent(p.shareOfWeeklyQuota)}（占已用 ${formatPercent(p.shareOfUsed, 0)}）`
-                      : `${p.name} · 占已用 ${formatPercent(p.shareOfUsed, 0)}`
+              ? `${p.name} · 占总用量 ${formatPercent(p.shareOfUsed, 1)} · 占整周 ${formatQuotaPercent(p.shareOfWeeklyQuota)}`
+              : `${p.name} · 占总用量 ${formatPercent(p.shareOfUsed, 1)}`
                   }
                   className="h-6 w-6 rounded-full ring-2 ring-[var(--card)] flex items-center justify-center text-[10.5px] font-semibold text-white dark:text-[#17161a]"
                   style={{ backgroundColor: memberColorVar(p.color) }}
@@ -437,7 +436,7 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
                 </>
               )}
               <span className="text-[var(--faint)]">
-                （本周已用 {formatTokens(wq.cycle_total_tokens, compact)} · {formatCurrency(wq.cycle_api_cost_usd, 'USD')}）
+                （本期已用 {formatTokens(wq.cycle_total_tokens, compact)} · {formatCurrency(wq.cycle_api_cost_usd, 'USD')}）
               </span>
               {wq.is_partial_estimate && (
                 <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
@@ -490,8 +489,8 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
                     onClick={() => onSelectUser(p.userId!)}
                     title={
                       p.shareOfWeeklyQuota !== null
-                        ? `${p.name}：占整周额度 ${formatQuotaPercent(p.shareOfWeeklyQuota)} · 占本周已用 ${formatPercent(p.shareOfUsed)} · ${formatExact(p.tokens)} Token`
-                        : `${p.name}：占本周已用 ${formatPercent(p.shareOfUsed)} · ${formatExact(p.tokens)} Token`
+                        ? `${p.name}：占总用量 ${formatPercent(p.shareOfUsed, 1)} · 占整周额度 ${formatQuotaPercent(p.shareOfWeeklyQuota)} · ${formatExact(p.tokens)} Token`
+                        : `${p.name}：占总用量 ${formatPercent(p.shareOfUsed, 1)} · ${formatExact(p.tokens)} Token`
                     }
                     className="press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[12px] text-[var(--secondary)] hover:bg-[var(--hover)] cursor-pointer tabular-nums"
                   >
@@ -500,7 +499,7 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
                     <span className="text-[var(--faint)]">
                       {p.shareOfWeeklyQuota !== null
                         ? `占整周 ${formatQuotaPercent(p.shareOfWeeklyQuota, 0)}`
-                        : `占已用 ${formatPercent(p.shareOfUsed, 0)}`}
+                        : `占总用量 ${formatPercent(p.shareOfUsed, 1)}`}
                     </span>
                   </button>
                 ) : null

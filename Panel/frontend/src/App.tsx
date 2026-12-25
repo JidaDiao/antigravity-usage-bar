@@ -57,7 +57,7 @@ export default function App() {
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
-  const [range, setRange] = useState<RangeKey>('week');
+  const [range, setRange] = useState<RangeKey>('cycle');
   const [customFrom, setCustomFrom] = useState<string>(weekAgoDateShanghai);
   const [customTo, setCustomTo] = useState<string>(todayDateShanghai);
   const [source, setSource] = useState<SourceFilter>('all');
@@ -282,7 +282,7 @@ export default function App() {
         setViewMode((m) => (m === 'users' ? 'pools' : 'users'));
       } else if (e.key === '?') {
         setShortcutsOpen(true);
-      } else if (/^[1-8]$/.test(e.key)) {
+      } else if (/^[1-9]$/.test(e.key)) {
         const opt = RANGE_OPTIONS[Number(e.key) - 1];
         if (opt) setRange(opt.key);
       }
@@ -591,6 +591,7 @@ export default function App() {
               data={overview}
               viewMode={viewMode}
               compact={compact}
+              nowMs={nowMs}
               onToggleCompact={() => setCompact((c) => !c)}
             />
 

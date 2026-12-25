@@ -42,6 +42,7 @@ export function SegmentedControl<K extends string>({
         return;
       }
       setThumb({ left: active.offsetLeft, width: active.offsetWidth });
+      active.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
     };
     measure();
     const ro = new ResizeObserver(measure);

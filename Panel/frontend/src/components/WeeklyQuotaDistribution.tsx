@@ -218,7 +218,7 @@ export function WeeklyQuotaDistribution({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--secondary)]">
               <TrendingUp className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>周额度</span>
+              <span>本期周额度</span>
               {fairShare && (
                 <span className="text-[11px] font-normal text-[var(--faint)]">
                   · {fairShare.participantCount} 人同拼 · 虚线为人均参考 {fairShare.pctText}
@@ -325,7 +325,7 @@ export function WeeklyQuotaDistribution({
                                   width: `${seg.widthPctInsideUsed}%`,
                                   backgroundColor: memberColorVar(seg.userColor),
                                 }}
-                                title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占整周 ${formatQuotaPercent(seg.shareOfQuota)} · 占已用 ${formatPercent(seg.shareOfUsed)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
+                        title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占总用量 ${formatPercent(seg.shareOfUsed, 1)} · 占整周 ${formatQuotaPercent(seg.shareOfQuota)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
                               />
                             ))
                           )}
@@ -354,10 +354,10 @@ export function WeeklyQuotaDistribution({
                               </span>
                             )}
                             <span className={seg.isSelf ? 'font-semibold text-[var(--accent)]' : 'font-semibold text-[var(--fg)]'}>
-                              占整周 {formatQuotaPercent(seg.shareOfQuota)}
+                              占总用量 {formatPercent(seg.shareOfUsed, 1)}
                             </span>
                             <span className="text-[var(--faint)]">
-                              (占已用 {formatPercent(seg.shareOfUsed)} · {formatTokens(seg.tokens, compact)})
+                              (占整周 {formatQuotaPercent(seg.shareOfQuota)} · {formatTokens(seg.tokens, compact)})
                             </span>
                           </>
                         );
