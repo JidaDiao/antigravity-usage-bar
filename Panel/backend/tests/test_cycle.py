@@ -4,10 +4,16 @@ from datetime import datetime, timedelta
 
 from fastapi.testclient import TestClient
 
-from tests.conftest import TZ, date_offset, make_payload
+from app.queries import build_overview
+from tests.conftest import TZ, make_payload
 
 
 GROUP_AUTH = {"Authorization": "Bearer group-secret-token-789"}
+
+
+def _stable_now() -> datetime:
+    """Keep cycle fixtures at midday so the suite is independent of midnight and week rollover."""
+    return datetime.now(TZ).replace(hour=12, minute=0, second=0, microsecond=0)
 
 
 def _bucket(day: str, model: str, display_name: str, total: int, source: str = "App") -> dict:
@@ -54,7 +60,7 @@ def test_cycle_range_conserves_pool_user_totals_and_boundary_precision(client: T
     client.post("/api/admin/accounts", json={"email": "cycle-a@example.com", "pool_id": pool_id, "default_user_id": alice_id})
     client.post("/api/admin/accounts", json={"email": "cycle-b@example.com", "pool_id": pool_id, "default_user_id": bob_id})
 
-    now = datetime.now(TZ)
+    now = _stable_now()
     boundary = (now - timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
     reset = boundary + timedelta(days=7)
     p_alice = make_payload(
@@ -72,7 +78,7 @@ def test_cycle_range_conserves_pool_user_totals_and_boundary_precision(client: T
             }],
         },
         daily_buckets=[
-            _bucket(date_offset(-3), "gemini-2.5-pro", "Gemini 2.5 Pro", 500_000),
+            _bucket((now.date() - timedelta(days=3)).isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 500_000),
             _bucket(boundary.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 100_000),
         ],
         hourly_buckets=[_hourly(boundary.isoformat(timespec="seconds"), "gemini-2.5-pro", "Gemini 2.5 Pro", 100_000)],
@@ -94,9 +100,17 @@ def test_cycle_range_conserves_pool_user_totals_and_boundary_precision(client: T
     pool = next(item for item in overview["pools"] if item["id"] == pool_id)
     assert pool["usage"]["total_tokens"] == 300_000
     assert pool["weekly_quota"]["cycle_total_tokens"] == 300_000
+    assert pool["weekly_quota"]["cycle_start"] == boundary.isoformat(timespec="seconds")
+    assert pool["weekly_quota"]["has_multiple_cycles"] is False
     assert overview["range"]["cycle_source"] == "live_quota"
+    assert overview["range"]["has_multiple_cycles"] is False
     assert overview["range"]["chart_unit"] == "hour"
     assert sum(bucket["total_tokens"] for bucket in overview["series"]["buckets"]) == 300_000
+    assert overview["range"]["cycle_start"] == boundary.isoformat(timespec="seconds")
+
+    summary = client.get("/api/v1/cycle/summary?device_id=cycle-alice", headers=GROUP_AUTH).json()
+    assert summary["pools"][0]["cycle_start"] == boundary.isoformat(timespec="seconds")
+    assert summary["pools"][0]["cycle_source"] == "live_quota"
 
     alice_detail = client.get(f"/api/dashboard/users/{alice_id}?range=cycle").json()
     assert alice_detail["overall"]["total_tokens"] == 100_000
@@ -114,7 +128,7 @@ def test_cycle_range_conserves_pool_user_totals_and_boundary_precision(client: T
 def test_cycle_range_handles_just_expired_and_calendar_fallback(client: TestClient):
     assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
     user_id, pool_id = _create_user_pool(client, user_name="Cycle owner", email="cycle-expired@example.com")
-    now = datetime.now(TZ)
+    now = _stable_now()
     reset = now - timedelta(days=2)
     payload = make_payload(
         device_id="cycle-expired-device",
@@ -161,7 +175,52 @@ def test_cycle_range_handles_just_expired_and_calendar_fallback(client: TestClie
     assert calendar_pool["usage"]["total_tokens"] == 80_000
 
 
-def test_cycle_range_conserves_cross_family_cycles_and_uses_daily_fallback_after_old_hourly(client: TestClient):
+def test_cycle_boundary_pre_reset_hourly_does_not_leak_daily_usage(client: TestClient):
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    user_id, pool_id = _create_user_pool(client, user_name="Boundary owner", email="cycle-boundary@example.com")
+    now = _stable_now()
+    cycle_start = now - timedelta(days=1) + timedelta(hours=3)
+    reset = cycle_start + timedelta(days=7)
+    boundary_day = cycle_start.date().isoformat()
+    payload = make_payload(
+        device_id="cycle-boundary-device",
+        email="cycle-boundary@example.com",
+        now=now,
+        quota={
+            "observed_at": now.isoformat(timespec="seconds"),
+            "source": "quota_summary",
+            "buckets": [{
+                "bucket_id": "gemini:weekly",
+                "label": "Gemini Models",
+                "window": "weekly",
+                "remaining_fraction": 0.8,
+                "reset_time": reset.isoformat(timespec="seconds"),
+            }],
+        },
+        daily_buckets=[
+            _bucket(boundary_day, "gemini-2.5-pro", "Gemini 2.5 Pro", 100_000),
+            _bucket(now.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 50_000),
+        ],
+        hourly_buckets=[
+            _hourly(
+                (cycle_start - timedelta(hours=5)).isoformat(timespec="seconds"),
+                "gemini-2.5-pro",
+                "Gemini 2.5 Pro",
+                100_000,
+            )
+        ],
+    )
+    assert client.post("/api/v1/usage/push", json=payload, headers=GROUP_AUTH).status_code == 200
+    assert client.patch("/api/admin/devices/cycle-boundary-device", json={"user_id": user_id}).status_code == 200
+
+    overview = client.get("/api/dashboard/overview?range=cycle").json()
+    assert overview["overall"]["total_tokens"] == 50_000
+    pool = next(item for item in overview["pools"] if item["id"] == pool_id)
+    assert pool["usage"]["total_tokens"] == 50_000
+    assert pool["weekly_quota"]["cycle_total_tokens"] == 50_000
+
+
+def test_cycle_range_conserves_cross_family_cycles_and_boundary_precision(client: TestClient):
     assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
     gemini_user_id, pool_id = _create_user_pool(client, user_name="Gemini owner", email="cycle-gemini@example.com")
     claude_user_id = client.post("/api/admin/users", json={"name": "Claude owner", "color": "emerald"}).json()["id"]
@@ -175,7 +234,7 @@ def test_cycle_range_conserves_cross_family_cycles_and_uses_daily_fallback_after
         },
     )
 
-    now = datetime.now(TZ)
+    now = _stable_now()
     gemini_reset = now + timedelta(days=5)
     claude_reset = now + timedelta(days=2)
     gemini_start = gemini_reset - timedelta(days=7)
@@ -199,14 +258,12 @@ def test_cycle_range_conserves_cross_family_cycles_and_uses_daily_fallback_after
             }],
         },
         daily_buckets=[_bucket(gemini_boundary.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 100_000)],
-        # This hourly row is before the cycle-start hour. The device must fall
-        # back to its boundary-day daily total rather than lose the 100k row.
         hourly_buckets=[
             _hourly(
-                (gemini_boundary - timedelta(hours=3)).isoformat(timespec="seconds"),
+                gemini_boundary.isoformat(timespec="seconds"),
                 "gemini-2.5-pro",
                 "Gemini 2.5 Pro",
-                10_000,
+                100_000,
             )
         ],
     )
@@ -245,11 +302,145 @@ def test_cycle_range_conserves_cross_family_cycles_and_uses_daily_fallback_after
     assert sum(bucket["total_tokens"] for bucket in overview["series"]["buckets"]) == 300_000
 
 
+def test_cycle_other_only_bucket_covers_all_model_families_once(client: TestClient):
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    user_id, pool_id = _create_user_pool(client, user_name="All models owner", email="cycle-all@example.com")
+    now = _stable_now()
+    reset = now + timedelta(days=6)
+    boundary = (reset - timedelta(days=7)).replace(minute=0, second=0, microsecond=0)
+    payload = make_payload(
+        device_id="cycle-all-device",
+        email="cycle-all@example.com",
+        now=now,
+        quota={
+            "observed_at": now.isoformat(timespec="seconds"),
+            "source": "quota_summary",
+            "buckets": [{
+                "bucket_id": "weekly",
+                "label": "All Models",
+                "window": "weekly",
+                "remaining_fraction": 0.75,
+                "reset_time": reset.isoformat(timespec="seconds"),
+            }],
+        },
+        daily_buckets=[
+            _bucket(boundary.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 100_000),
+            _bucket(boundary.date().isoformat(), "claude-3-7-sonnet", "Claude Sonnet", 50_000),
+        ],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=payload, headers=GROUP_AUTH).status_code == 200
+    assert client.patch("/api/admin/devices/cycle-all-device", json={"user_id": user_id}).status_code == 200
+
+    overview = client.get("/api/dashboard/overview?range=cycle").json()
+    assert overview["overall"]["total_tokens"] == 150_000
+    assert sum(item["usage"]["total_tokens"] for item in overview["users"]) == 150_000
+    pool = next(item for item in overview["pools"] if item["id"] == pool_id)
+    assert pool["usage"]["total_tokens"] == 150_000
+    assert pool["weekly_quota"]["cycle_total_tokens"] == 150_000
+    assert len(pool["weekly_quota"]["buckets"]) == 1
+    assert pool["weekly_quota"]["buckets"][0]["family"] == "other"
+
+
+def test_cycle_weekly_bucket_priority_prefers_active_canonical_bucket(client: TestClient):
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    user_id, pool_id = _create_user_pool(client, user_name="Priority owner", email="cycle-priority@example.com")
+    now = _stable_now()
+    old_reset = now - timedelta(days=2)
+    active_reset = now + timedelta(days=5)
+    active_start = active_reset - timedelta(days=7)
+    payload = make_payload(
+        device_id="cycle-priority-device",
+        email="cycle-priority@example.com",
+        now=now,
+        quota={
+            "observed_at": now.isoformat(timespec="seconds"),
+            "source": "quota_summary",
+            "buckets": [
+                {
+                    "bucket_id": "gemini:legacy",
+                    "label": "Gemini 2.5 Pro",
+                    "window": "weekly",
+                    "remaining_fraction": 0.1,
+                    "reset_time": old_reset.isoformat(timespec="seconds"),
+                },
+                {
+                    "bucket_id": "gemini:weekly",
+                    "label": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.8,
+                    "reset_time": active_reset.isoformat(timespec="seconds"),
+                },
+            ],
+        },
+        daily_buckets=[_bucket(active_start.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 90_000)],
+        hourly_buckets=[],
+    )
+    assert client.post("/api/v1/usage/push", json=payload, headers=GROUP_AUTH).status_code == 200
+    assert client.patch("/api/admin/devices/cycle-priority-device", json={"user_id": user_id}).status_code == 200
+
+    overview = client.get("/api/dashboard/overview?range=cycle").json()
+    pool = next(item for item in overview["pools"] if item["id"] == pool_id)
+    weekly = pool["weekly_quota"]
+    assert [bucket["label"] for bucket in weekly["buckets"]] == ["Gemini Models"]
+    assert weekly["cycle_start"] == active_start.isoformat(timespec="seconds")
+    assert weekly["has_multiple_cycles"] is False
+
+
+def test_cycle_hour_series_keeps_later_day_hourly_bucket(app):
+    client = TestClient(app)
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    user_id, _ = _create_user_pool(client, user_name="Series owner", email="cycle-series@example.com")
+    now = _stable_now()
+    cycle_start = now - timedelta(days=1) + timedelta(hours=3)
+    reset = cycle_start + timedelta(days=7)
+    payload = make_payload(
+        device_id="cycle-series-device",
+        email="cycle-series@example.com",
+        now=now,
+        quota={
+            "observed_at": now.isoformat(timespec="seconds"),
+            "source": "quota_summary",
+            "buckets": [{
+                "bucket_id": "gemini:weekly",
+                "label": "Gemini Models",
+                "window": "weekly",
+                "remaining_fraction": 0.8,
+                "reset_time": reset.isoformat(timespec="seconds"),
+            }],
+        },
+        daily_buckets=[_bucket(now.date().isoformat(), "gemini-2.5-pro", "Gemini 2.5 Pro", 50_000)],
+        hourly_buckets=[_hourly(now.isoformat(timespec="seconds"), "gemini-2.5-pro", "Gemini 2.5 Pro", 50_000)],
+    )
+    assert client.post("/api/v1/usage/push", json=payload, headers=GROUP_AUTH).status_code == 200
+    assert client.patch("/api/admin/devices/cycle-series-device", json={"user_id": user_id}).status_code == 200
+
+    with app.state.runtime.db.read_connection() as conn:
+        overview = build_overview(
+            conn,
+            range_key="cycle",
+            source_filter="all",
+            from_date=None,
+            to_date=None,
+            is_admin=True,
+            tz=TZ,
+            now=now,
+        )
+
+    assert overview["range"]["chart_unit"] == "hour"
+    hour_key = now.isoformat(timespec="seconds")
+    midnight_key = now.replace(hour=0).isoformat(timespec="seconds")
+    buckets = {bucket["key"]: bucket for bucket in overview["series"]["buckets"]}
+    assert buckets[hour_key]["total_tokens"] == 50_000
+    assert buckets[midnight_key]["total_tokens"] == 0
+    assert sum(bucket["total_tokens"] for bucket in overview["series"]["buckets"]) == overview["overall"]["total_tokens"] == 50_000
+
+
 def test_cycle_range_conserves_multiple_pools_with_independent_resets(client: TestClient):
     assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
     first_user_id, first_pool_id = _create_user_pool(client, user_name="First pool owner", email="cycle-pool-a@example.com")
     second_user_id, second_pool_id = _create_user_pool(client, user_name="Second pool owner", email="cycle-pool-b@example.com")
-    now = datetime.now(TZ)
+    now = _stable_now()
 
     first_reset = now + timedelta(days=6)
     second_reset = now + timedelta(days=3)
@@ -356,7 +547,7 @@ def test_cycle_summary_auth_isolation_and_fallback_group(client: TestClient):
 
 
 
-def test_cycle_summary_returns_fallback_group_without_pools(app):
+def test_cycle_summary_group_token_lists_visible_pools_for_unpooled_device(app):
     client = TestClient(app)
     assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
     assert client.post("/api/admin/pools", json={"name": "Unrelated pool", "plan_type": "ultra"}).status_code == 200
@@ -368,5 +559,34 @@ def test_cycle_summary_returns_fallback_group_without_pools(app):
     fallback = client.get("/api/v1/cycle/summary?device_id=summary-fallback-device", headers=GROUP_AUTH)
     assert fallback.status_code == 200
     body = fallback.json()
-    assert body["pools"] == []
-    assert body["fallback_group"]["cycle_total_tokens"] == 83_000
+    assert len(body["pools"]) == 1
+    assert body["default_pool_id"] is None
+    assert body["fallback_group"] is None
+
+
+def test_cycle_summary_fallback_group_includes_unassigned_usage(app):
+    client = TestClient(app)
+    assert client.post("/api/auth/login", json={"password": "admin-pass-456", "require_admin": True}).status_code == 200
+    alice_id = client.post("/api/admin/users", json={"name": "Fallback Alice", "color": "indigo"}).json()["id"]
+    assert client.post(
+        "/api/v1/usage/push",
+        json=make_payload(device_id="fallback-assigned-device", email="fallback-assigned@example.com"),
+        headers=GROUP_AUTH,
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/usage/push",
+        json=make_payload(device_id="fallback-unassigned-device", email="fallback-unassigned@example.com"),
+        headers=GROUP_AUTH,
+    ).status_code == 200
+    assert client.patch("/api/admin/devices/fallback-assigned-device", json={"user_id": alice_id}).status_code == 200
+
+    response = client.get("/api/v1/cycle/summary?device_id=fallback-assigned-device", headers=GROUP_AUTH)
+    assert response.status_code == 200
+    fallback = response.json()["fallback_group"]
+    assert fallback["cycle_total_tokens"] == 166_000
+    assert fallback["participant_count"] == 2
+    assert sum(item["cycle_tokens"] for item in fallback["participants"]) == 166_000
+    assert sum(item["share_of_used"] for item in fallback["participants"]) == 1.0
+    unassigned = next(item for item in fallback["participants"] if item["user_id"] is None)
+    assert unassigned["user_name"] == "待分配设备"
+    assert unassigned["user_color"] == "slate"

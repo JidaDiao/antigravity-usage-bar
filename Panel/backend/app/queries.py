@@ -331,6 +331,61 @@ def _select_pool_live_quota(
     }
 
 
+_WEEKLY_CANONICAL_LABEL_ORDER = {
+    "Gemini Models": 0,
+    "Claude and GPT models": 1,
+}
+
+
+def _prefer_weekly_bucket(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Keep the same weekly bucket when quota snapshots expose aliases or stale copies."""
+    candidate_expired = bool(candidate.get("is_expired"))
+    current_expired = bool(current.get("is_expired"))
+    if candidate_expired != current_expired:
+        return not candidate_expired
+
+    candidate_canonical = str(candidate.get("label") or "") in _WEEKLY_CANONICAL_LABEL_ORDER
+    current_canonical = str(current.get("label") or "") in _WEEKLY_CANONICAL_LABEL_ORDER
+    if candidate_canonical != current_canonical:
+        return candidate_canonical
+
+    try:
+        candidate_remaining = float(candidate.get("remaining_fraction"))
+        current_remaining = float(current.get("remaining_fraction"))
+    except (TypeError, ValueError):
+        return False
+    return candidate_remaining < current_remaining
+
+
+def _normalize_weekly_buckets(
+    raw_buckets: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
+    """Deduplicate weekly quota aliases and identify an all-models-only snapshot."""
+    by_family: dict[str, dict[str, Any]] = {}
+    for bucket in raw_buckets:
+        if bucket.get("window") != "weekly":
+            continue
+        family = quota_bucket_family(
+            str(bucket.get("label") or ""),
+            str(bucket.get("bucket_id") or ""),
+        )
+        current = by_family.get(family)
+        if current is None or _prefer_weekly_bucket(bucket, current):
+            by_family[family] = bucket
+
+    ordered = sorted(
+        by_family.values(),
+        key=lambda bucket: (
+            _WEEKLY_CANONICAL_LABEL_ORDER.get(str(bucket.get("label") or ""), 9),
+            str(bucket.get("label") or ""),
+            str(bucket.get("bucket_id") or ""),
+        ),
+    )
+    has_canonical_family = bool(set(by_family) & {"gemini", "claude_gpt"})
+    other_only_covers_all = "other" in by_family and not has_canonical_family
+    return ordered, by_family, other_only_covers_all
+
+
 def _fetch_pool_cycle_rows(
     conn: sqlite3.Connection,
     *,
@@ -358,16 +413,16 @@ def _fetch_pool_cycle_rows(
     start_date_str = cycle_start.date().isoformat()
     today_str = current.date().isoformat()
     start_hour_iso = cycle_start.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    current_hour_iso = current.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
 
     # Identify per-device hourly precision availability on the boundary date.
     hourly_device_rows = conn.execute(
         f"""
         SELECT DISTINCT device_id FROM account_usage_hourly
-        WHERE date_key = ? AND bucket_start >= ? AND bucket_start <= ?
+        WHERE date_key = ?
           AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph}){source_clause}
         """,
-        [start_date_str, start_hour_iso, current.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),
-         *allowed_devices, *pool_account_ids, *source_params],
+        [start_date_str, *allowed_devices, *pool_account_ids, *source_params],
     ).fetchall()
     hourly_device_ids = [str(r["device_id"]) for r in hourly_device_rows]
     hourly_device_set = set(hourly_device_ids)
@@ -383,11 +438,11 @@ def _fetch_pool_cycle_rows(
                    SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
                    SUM(cache_read_tokens) AS cache, SUM(total_tokens) AS tot
             FROM account_usage_hourly
-            WHERE date_key = ? AND bucket_start >= ?
+            WHERE date_key = ? AND bucket_start >= ? AND bucket_start <= ?
               AND device_id IN ({h_dev_ph}) AND account_id IN ({acc_ph}){source_clause}
             GROUP BY device_id, model_key
             """,
-            [start_date_str, start_hour_iso, *hourly_device_ids, *pool_account_ids, *source_params],
+            [start_date_str, start_hour_iso, current_hour_iso, *hourly_device_ids, *pool_account_ids, *source_params],
         ).fetchall()
         for r in hourly_rows:
             out_rows.append(
@@ -473,10 +528,11 @@ def _resolve_cycle_windows(
         account_pool_by_id[account_id] = pool_id
         accounts_by_pool[pool_id].append(account)
 
-    pool_ids = {
-        int(row["id"])
-        for row in conn.execute("SELECT id FROM subscription_pools").fetchall()
+    pool_visibility = {
+        int(row["id"]): not bool(row["is_hidden"])
+        for row in conn.execute("SELECT id, is_hidden FROM subscription_pools").fetchall()
     }
+    pool_ids = set(pool_visibility)
     pool_ids.update(pool_id for pool_id in accounts_by_pool if pool_id is not None)
     ordered_pool_ids: list[int | None] = [None, *sorted(pool_ids)]
 
@@ -488,19 +544,16 @@ def _resolve_cycle_windows(
             tz=tz,
             is_admin=True,
         )
-        weekly_by_family: dict[str, dict[str, Any]] = {}
-        if live_quota:
-            for bucket in live_quota.get("buckets") or []:
-                if bucket.get("window") != "weekly":
-                    continue
-                family = quota_bucket_family(
-                    str(bucket.get("label") or ""),
-                    str(bucket.get("bucket_id") or ""),
-                )
-                weekly_by_family.setdefault(family, bucket)
+        _, weekly_by_family, other_only_covers_all = _normalize_weekly_buckets(
+            list(live_quota.get("buckets") or []) if live_quota else []
+        )
 
         for family in _CYCLE_MODEL_FAMILIES:
-            bucket = weekly_by_family.get(family)
+            bucket = (
+                weekly_by_family.get("other")
+                if other_only_covers_all
+                else weekly_by_family.get(family)
+            )
             resolved = _resolve_bucket_cycle_window(bucket, current=current, tz=tz)
             windows[(pool_id, family)] = {
                 **resolved,
@@ -508,6 +561,7 @@ def _resolve_cycle_windows(
                 "model_family": family,
                 "has_weekly_quota": bucket is not None,
                 "weekly_bucket": bucket,
+                "is_hidden_pool": pool_id is not None and not pool_visibility.get(pool_id, False),
             }
     return windows, account_pool_by_id
 
@@ -567,6 +621,7 @@ def _fetch_cycle_window_rows(
     source_filter: str,
     filter_account_ids: list[int] | None,
     include_time: bool,
+    prefer_hourly_series: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read one pool/family cycle using hourly precision on its boundary date."""
     if not allowed_devices:
@@ -599,16 +654,39 @@ def _fetch_cycle_window_rows(
         f"""
         SELECT DISTINCT device_id
         FROM account_usage_hourly
-        WHERE date_key = ? AND bucket_start >= ? AND bucket_start <= ?
+        WHERE date_key = ?
           AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph}){source_clause}
         """,
-        [start_date, start_hour, current_hour, *allowed_devices, *pool_account_ids, *source_params],
+        [start_date, *allowed_devices, *pool_account_ids, *source_params],
     ).fetchall()
     hourly_device_ids = [str(row["device_id"]) for row in hourly_device_rows]
     hourly_device_set = set(hourly_device_ids)
     daily_boundary_devices = [device_id for device_id in allowed_devices if device_id not in hourly_device_set]
+    hourly_later_pairs: set[tuple[str, str]] = set()
+    if prefer_hourly_series and start_date < today:
+        later_hourly_rows = conn.execute(
+            f"""
+            SELECT DISTINCT device_id, date_key
+            FROM account_usage_hourly
+            WHERE date_key > ? AND date_key <= ?
+              AND (date_key < ? OR bucket_start <= ?)
+              AND device_id IN ({dev_ph}) AND account_id IN ({acc_ph}){source_clause}
+            """,
+            [start_date, today, today, current_hour, *allowed_devices, *pool_account_ids, *source_params],
+        ).fetchall()
+        hourly_later_pairs = {
+            (str(row["device_id"]), str(row["date_key"]))
+            for row in later_hourly_rows
+        }
 
-    def select_ledger_rows(table: str, time_column: str, predicates: str, params: list[Any]) -> list[dict[str, Any]]:
+    def select_ledger_rows(
+        table: str,
+        time_column: str,
+        predicates: str,
+        params: list[Any],
+        *,
+        exclude_hourly_pairs: set[tuple[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
         time_select = f", {time_column} AS time_key" if include_time else ""
         time_group = f", {time_column}" if include_time else ""
         rows = conn.execute(
@@ -626,6 +704,10 @@ def _fetch_cycle_window_rows(
         ).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
+            if exclude_hourly_pairs is not None:
+                row_date = str(row["time_key"]).split("T", 1)[0] if include_time else ""
+                if (str(row["device_id"]), row_date) in exclude_hourly_pairs:
+                    continue
             row_family = classify_quota_family(row["model"], row["display_name"])
             if row_family != family:
                 continue
@@ -692,18 +774,36 @@ def _fetch_cycle_window_rows(
                 "tools": int(row["tools"] or 0),
             })
     if start_date < today:
+        if prefer_hourly_series and hourly_later_pairs:
+            usage_rows.extend(
+                select_ledger_rows(
+                    "account_usage_hourly",
+                    "bucket_start",
+                    "date_key > ? AND date_key <= ? AND (date_key < ? OR bucket_start <= ?)",
+                    [start_date, today, today, current_hour],
+                )
+            )
         usage_rows.extend(
             select_ledger_rows(
                 "account_usage_daily",
                 "date",
                 "date > ? AND date <= ?",
                 [start_date, today],
+                exclude_hourly_pairs=hourly_later_pairs if prefer_hourly_series else None,
             )
         )
 
     prompt_rows: list[dict[str, Any]] = []
 
-    def select_prompt_rows(table: str, time_column: str, predicates: str, params: list[Any], device_ids: list[str]) -> None:
+    def select_prompt_rows(
+        table: str,
+        time_column: str,
+        predicates: str,
+        params: list[Any],
+        device_ids: list[str],
+        *,
+        exclude_hourly_pairs: set[tuple[str, str]] | None = None,
+    ) -> None:
         if not device_ids:
             return
         prompt_dev_ph = ",".join("?" for _ in device_ids)
@@ -720,6 +820,10 @@ def _fetch_cycle_window_rows(
             [*params, *device_ids, *pool_account_ids, *source_params],
         ).fetchall()
         for row in rows:
+            if exclude_hourly_pairs is not None:
+                row_date = str(row["time_key"]).split("T", 1)[0] if include_time else ""
+                if (str(row["device_id"]), row_date) in exclude_hourly_pairs:
+                    continue
             prompt_rows.append({
                 "device_id": str(row["device_id"]),
                 "account_id": int(row["account_id"]),
@@ -745,12 +849,21 @@ def _fetch_cycle_window_rows(
             daily_boundary_devices,
         )
     if start_date < today:
+        if prefer_hourly_series and hourly_later_pairs:
+            select_prompt_rows(
+                "account_prompts_hourly",
+                "bucket_start",
+                "date_key > ? AND date_key <= ? AND (date_key < ? OR bucket_start <= ?)",
+                [start_date, today, today, current_hour],
+                sorted({device_id for device_id, _ in hourly_later_pairs}),
+            )
         select_prompt_rows(
             "account_prompts_daily",
             "date",
             "date > ? AND date <= ?",
             [start_date, today],
             allowed_devices,
+            exclude_hourly_pairs=hourly_later_pairs if prefer_hourly_series else None,
         )
     return usage_rows, prompt_rows
 
@@ -792,6 +905,7 @@ def _fetch_cycle_ledger_rows(
             source_filter=source_filter,
             filter_account_ids=filter_account_ids,
             include_time=include_time,
+            prefer_hourly_series=include_time and range_spec.get("chart_unit") == "hour",
         )
         for row in usage_rows:
             key = (
@@ -868,43 +982,16 @@ def _build_pool_weekly_breakdown(
         else None
     )
 
-    group_order = {"Gemini Models": 0, "Claude and GPT models": 1}
     raw_buckets = list(live_quota["buckets"]) if live_quota else []
-    raw_weekly_all = sorted(
-        [b for b in raw_buckets if b.get("window") == "weekly"],
-        key=lambda b: (group_order.get(str(b.get("label")), 9), str(b.get("label")), str(b.get("bucket_id"))),
-    )
-
-    # Deduplicate canonical family weekly buckets so duplicate labels never double-count.
-    raw_weekly: list[dict[str, Any]] = []
-    family_index: dict[str, int] = {}
-    for b in raw_weekly_all:
-        fam = quota_bucket_family(str(b.get("label") or ""), str(b.get("bucket_id") or ""))
-        if fam in ("gemini", "claude_gpt"):
-            if fam not in family_index:
-                family_index[fam] = len(raw_weekly)
-                raw_weekly.append(b)
-            else:
-                prev_idx = family_index[fam]
-                prev_b = raw_weekly[prev_idx]
-                prev_exp = bool(prev_b.get("is_expired"))
-                cur_exp = bool(b.get("is_expired"))
-                if prev_exp and not cur_exp:
-                    raw_weekly[prev_idx] = b
-                elif not prev_exp and not cur_exp:
-                    prev_canon = str(prev_b.get("label")) in group_order
-                    cur_canon = str(b.get("label")) in group_order
-                    if (cur_canon and not prev_canon) or (
-                        cur_canon == prev_canon
-                        and float(b["remaining_fraction"]) < float(prev_b["remaining_fraction"])
-                    ):
-                        raw_weekly[prev_idx] = b
-        else:
-            raw_weekly.append(b)
+    raw_weekly, _, other_only_covers_all = _normalize_weekly_buckets(raw_buckets)
 
     raw_5h = sorted(
         [b for b in raw_buckets if b.get("window") == "5h"],
-        key=lambda b: (group_order.get(str(b.get("label")), 9), str(b.get("label")), str(b.get("bucket_id"))),
+        key=lambda b: (
+            _WEEKLY_CANONICAL_LABEL_ORDER.get(str(b.get("label") or ""), 9),
+            str(b.get("label") or ""),
+            str(b.get("bucket_id") or ""),
+        ),
     )
 
     five_hour_items = [
@@ -976,7 +1063,10 @@ def _build_pool_weekly_breakdown(
 
         include_in_active_summary = family not in summary_included_families
         if include_in_active_summary:
-            summary_included_families.add(family)
+            if other_only_covers_all and family == "other":
+                summary_included_families.update(_CYCLE_MODEL_FAMILIES)
+            else:
+                summary_included_families.add(family)
             summary_cycle_starts.append(c_start)
 
         for r in rows:
@@ -1074,16 +1164,25 @@ def _build_pool_weekly_breakdown(
     estimated_buckets = [b for b in active_weekly if b["estimated_full_week_tokens"] is not None]
     has_weekly_quota = len(weekly_bucket_items) > 0
 
-    # Any family without a weekly bucket uses the calendar-week fallback. This keeps
-    # the pool summary conserved with the generic cycle range even when telemetry is partial.
+    # Any family without a weekly bucket uses the calendar-week fallback only when
+    # that family contributes rows, or when the pool has no weekly telemetry at all.
+    fallback_rows: list[dict[str, Any]] | None = None
+    if not raw_weekly:
+        summary_cycle_starts.append(default_cycle_start)
     for family in _CYCLE_MODEL_FAMILIES:
         if family in summary_included_families:
             continue
         summary_included_families.add(family)
-        summary_cycle_starts.append(default_cycle_start)
-        for r in _get_rows_for_start(default_cycle_start):
-            if classify_quota_family(r["model"], r["display_name"]) != family:
-                continue
+        if fallback_rows is None:
+            fallback_rows = _get_rows_for_start(default_cycle_start)
+        family_rows = [
+            row for row in fallback_rows
+            if classify_quota_family(row["model"], row["display_name"]) == family
+            and int(row["tot"]) > 0
+        ]
+        if family_rows and default_cycle_start not in summary_cycle_starts:
+            summary_cycle_starts.append(default_cycle_start)
+        for r in family_rows:
             uid = device_to_user_id.get(r["device_id"])
             inp, outp, cache, tot = int(r["inp"]), int(r["outp"]), int(r["cache"]), int(r["tot"])
             if tot <= 0:
@@ -1360,6 +1459,7 @@ def _resolve_range_spec(
             if key in used_keys
             or (
                 window.get("has_weekly_quota")
+                and not window.get("is_hidden_pool", False)
                 and (relevant_pool_ids is None or key[0] in relevant_pool_ids)
             )
         }
@@ -4380,10 +4480,9 @@ def build_device_cycle_summary(
             user_devices=user_devices,
         )
     else:
-        # A group token can switch among visible pools when the target device has
-        # a current pooled account. Devices without such an account use the
-        # privacy-safe group fallback below instead of receiving unrelated pools.
-        pool_ids = set(visible_pool_ids) if default_pool_id is not None else set()
+        # A group token can switch among every visible pool. The current device
+        # pool remains marked by default_pool_id when one exists.
+        pool_ids = set(visible_pool_ids)
 
     pool_items: list[dict[str, Any]] = []
     for pool_id in sorted(pool_ids):
@@ -4464,7 +4563,7 @@ def build_device_cycle_summary(
         )
 
     fallback_group: dict[str, Any] | None = None
-    if bound_user_id is None and default_pool_id is None:
+    if bound_user_id is None and not visible_pool_ids:
         overview = build_overview(
             conn,
             range_key="cycle",
@@ -4475,25 +4574,57 @@ def build_device_cycle_summary(
             tz=tz,
             now=current,
         )
+        fallback_participants = [
+            {
+                "user_id": item["id"],
+                "user_name": item["name"],
+                "user_color": item["color"],
+                "is_self": current_user_id is not None and item["id"] == current_user_id,
+                "cycle_tokens": int(item["usage"]["total_tokens"]),
+                "share_of_weekly_quota": None,
+            }
+            for item in overview.get("users") or []
+        ]
+        unassigned = overview.get("unassigned_devices") or {}
+        unassigned_usage = (unassigned.get("usage") or {}).get("total_tokens", 0)
+        if int(unassigned_usage or 0) > 0:
+            fallback_participants.append(
+                {
+                    "user_id": None,
+                    "user_name": "待分配设备",
+                    "user_color": "slate",
+                    "is_self": False,
+                    "cycle_tokens": int(unassigned_usage),
+                    "share_of_weekly_quota": None,
+                }
+            )
+        fallback_total = int(overview["overall"]["total_tokens"] or 0)
+        for item in fallback_participants:
+            item["share_of_used"] = (
+                round(item["cycle_tokens"] / fallback_total, 6)
+                if fallback_total > 0 else 0.0
+            )
+        positive_indexes = [
+            index for index, item in enumerate(fallback_participants)
+            if item["cycle_tokens"] > 0
+        ]
+        if fallback_total > 0 and positive_indexes:
+            residual = round(
+                1.0 - sum(item["share_of_used"] for item in fallback_participants),
+                6,
+            )
+            fallback_participants[positive_indexes[-1]]["share_of_used"] = round(
+                fallback_participants[positive_indexes[-1]]["share_of_used"] + residual,
+                6,
+            )
         fallback_group = {
             "cycle_start": overview["range"].get("cycle_start"),
             "cycle_end": overview["range"].get("to"),
             "cycle_reset_at": overview["range"].get("cycle_reset_at"),
             "cycle_source": overview["range"].get("cycle_source"),
             "cycle_total_tokens": overview["overall"]["total_tokens"],
-            "participant_count": len(overview.get("users") or []),
-            "participants": [
-                {
-                    "user_id": item["id"],
-                    "user_name": item["name"],
-                    "user_color": item["color"],
-                    "is_self": current_user_id is not None and item["id"] == current_user_id,
-                    "cycle_tokens": item["usage"]["total_tokens"],
-                    "share_of_used": item.get("share", 0.0),
-                    "share_of_weekly_quota": None,
-                }
-                for item in overview.get("users") or []
-            ],
+            "participant_count": len(fallback_participants),
+            "participants": fallback_participants,
         }
 
     return {

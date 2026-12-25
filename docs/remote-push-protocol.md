@@ -755,6 +755,6 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
 | `participants` | `array<object>` | 池内成员排行，包含零用量但仍参与该池的成员 |
 | `share_of_used` | `number` | `cycle_tokens / cycle_total_tokens`，本池成员合计为 `1`（无用量时为 `0`） |
 | `share_of_weekly_quota` | `number | null` | `overall_used_fraction * share_of_used`，无有效周配额时为 `null` |
-| `fallback_group` | `object | null` | 面板没有可见订阅池且使用全组 Token 时的全组成员汇总。个人 Token 不会通过该字段暴露其他成员 |
+| `fallback_group` | `object | null` | 面板没有可见订阅池且使用全组 Token 时的全组成员汇总。个人 Token 不会通过该字段暴露其他成员。未分配设备用量会以 `user_id: null`、`user_name: "待分配设备"`、`user_color: "slate"` 的成员计入 |
 
 绑定个人 Token 时，`pools` 仅包含该使用人参与的可见池。全组 Token 可返回多个可见池，客户端使用 `default_pool_id` 作为默认选择。所有周期账本按 `(pool_id, model_family)` 过滤，边界日对每台设备优先采用 hourly 桶，缺失时回退 daily 桶，避免跨重置日串账或重复计数。
