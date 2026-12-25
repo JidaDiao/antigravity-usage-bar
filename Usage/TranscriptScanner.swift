@@ -40,7 +40,7 @@ actor TranscriptScanner {
         metadataReader = SessionMetadataReader(geminiRoot: geminiRoot)
     }
 
-    func refresh(now: Date = .now) -> UsageSnapshot? {
+    func refresh(now: Date = .now, cycleStart: Date? = nil) -> UsageSnapshot? {
         let (files, discoveryFailures) = discover()
         let (sessionMetadata, metadataChanged) = metadataReader.refresh()
         var failures = discoveryFailures
@@ -87,7 +87,8 @@ actor TranscriptScanner {
                     userInputs: userInputs,
                     sessionMetadata: sessionMetadata,
                     range: range,
-                    now: now
+                    now: now,
+                    cycleStart: cycleStart
                 )
             )
         })

@@ -971,6 +971,61 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(bucket.remainingFraction, 0.0)
     }
 
+    func testCycleRangeIsFirstAndChartSwitchesAtFortyEightHours() throws {
+        XCTAssertEqual(UsageRange.allCases.first, .cycle)
+        XCTAssertEqual(UsageRange.last24Hours.rawValue, "24h")
+        let cycleStart = now.addingTimeInterval(-48 * 3600)
+        let responseTime = now.addingTimeInterval(-3600)
+        let response = UsageResponse(
+            time: responseTime,
+            model: model,
+            source: .app,
+            tokens: TokenCounts(input: 10, output: 5),
+            sessionID: "cycle",
+            toolCalls: []
+        )
+        let hourly = UsageReport(responses: [response], range: .cycle, now: now, cycleStart: cycleStart)
+        XCTAssertEqual(hourly.cycleStart, cycleStart)
+        XCTAssertEqual(hourly.chart(range: .cycle, now: now).unit, .hour)
+
+        let daily = UsageReport(responses: [response], range: .cycle, now: now, cycleStart: now.addingTimeInterval(-49 * 3600))
+        XCTAssertEqual(daily.chart(range: .cycle, now: now).unit, .day)
+    }
+
+    func testWeeklyCycleStartUsesLiveQuotaThenCalendarFallback() throws {
+        let futureReset = now.addingTimeInterval(3 * 86_400)
+        let recentReset = now.addingTimeInterval(-3 * 86_400)
+        let oldReset = now.addingTimeInterval(-8 * 86_400)
+        func account(reset: Date) -> AppAccountIdentity {
+            AppAccountIdentity(
+                name: "Cycle User",
+                email: "cycle@example.com",
+                quota: AppAccountQuotaSnapshot(
+                    observedAt: RemoteSyncDateFormatting.iso8601Shanghai(now),
+                    source: "test",
+                    buckets: [AppAccountQuotaBucket(
+                        bucketID: "weekly",
+                        label: "Weekly",
+                        window: "weekly",
+                        remainingFraction: 0.5,
+                        resetTime: RemoteSyncDateFormatting.iso8601Shanghai(reset)
+                    )]
+                )
+            )
+        }
+
+        let beforeReset = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: futureReset)], now: now)
+        XCTAssertEqual(beforeReset.source, "live_quota")
+        XCTAssertEqual(beforeReset.start, min(futureReset.addingTimeInterval(-7 * 86_400), now))
+
+        let afterReset = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: recentReset)], now: now)
+        XCTAssertEqual(afterReset.start, recentReset)
+
+        let fallback = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: oldReset)], now: now)
+        XCTAssertEqual(fallback.source, "calendar_week")
+        XCTAssertEqual(fallback.start, UsageCalendar.shanghai.dateInterval(of: .weekOfYear, for: now)?.start)
+    }
+
     private func response(_ timestamp: String, fields: String) -> String {
         #"{"type":"PLANNER_RESPONSE","created_at":"\#(timestamp)","model":"\#(model)"\#(fields)}"#
     }

@@ -48,6 +48,269 @@ enum RemoteSyncProtocol {
         components.queryItems = items
         return components.url
     }
+
+    static func cycleSummaryURL(from pushURL: URL, deviceID: String) -> URL? {
+        let trimmedDeviceID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDeviceID.isEmpty,
+              var components = URLComponents(url: pushURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var path = components.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/" { path = "" }
+        if path.hasSuffix("/api/v1/usage/push") {
+            components.path = String(path.dropLast("/api/v1/usage/push".count)) + "/api/v1/cycle/summary"
+        } else if path.hasSuffix("/usage/push") {
+            components.path = String(path.dropLast("/usage/push".count)) + "/cycle/summary"
+        } else if path.hasSuffix("/push") {
+            components.path = String(path.dropLast("/push".count)) + "/cycle/summary"
+        } else if let range = path.range(of: "/api/v1/") {
+            components.path = String(path[..<range.lowerBound]) + "/api/v1/cycle/summary"
+        } else if path.hasSuffix("/api/v1") {
+            components.path = path + "/cycle/summary"
+        } else {
+            components.path = "/api/v1/cycle/summary"
+        }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "device_id" }
+        items.append(URLQueryItem(name: "device_id", value: trimmedDeviceID))
+        components.queryItems = items
+        return components.url
+    }
+}
+
+struct RemoteCycleParticipant: Codable, Equatable, Sendable, Identifiable {
+    let userID: Int?
+    let userName: String
+    let userColor: String?
+    let isSelf: Bool
+    let cycleTokens: Int
+    let shareOfUsed: Double
+    let shareOfWeeklyQuota: Double?
+
+    var id: String { String(userID ?? -1) }
+
+    private enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case userName = "user_name"
+        case userColor = "user_color"
+        case isSelf = "is_self"
+        case cycleTokens = "cycle_tokens"
+        case shareOfUsed = "share_of_used"
+        case shareOfWeeklyQuota = "share_of_weekly_quota"
+    }
+}
+
+struct RemoteCycleBucket: Codable, Equatable, Sendable, Identifiable {
+    let bucketID: String
+    let label: String
+    let family: String
+    let remainingFraction: Double?
+    let usedFraction: Double?
+    let resetTime: String?
+    let isExpired: Bool
+    let resetInSeconds: Int?
+    let cycleStart: String?
+    let cycleResetAt: String?
+    let cycleSource: String?
+    let cycleTokens: Int?
+    let estimatedFullWeekTokens: Int?
+    let segments: [RemoteCycleBucketSegment]
+
+    var id: String { bucketID }
+
+    private enum CodingKeys: String, CodingKey {
+        case bucketID = "bucket_id"
+        case label
+        case family
+        case remainingFraction = "remaining_fraction"
+        case usedFraction = "used_fraction"
+        case resetTime = "reset_time"
+        case isExpired = "is_expired"
+        case resetInSeconds = "reset_in_seconds"
+        case cycleStart = "cycle_start"
+        case cycleResetAt = "cycle_reset_at"
+        case cycleSource = "cycle_source"
+        case cycleTokens = "cycle_tokens"
+        case estimatedFullWeekTokens = "estimated_full_week_tokens"
+        case segments
+    }
+}
+
+struct RemoteCycleBucketSegment: Codable, Equatable, Sendable, Identifiable {
+    let userID: Int?
+    let userName: String?
+    let usedFraction: Double?
+    let color: String?
+
+    var id: String { "\(userID ?? -1)-\(userName ?? "")" }
+
+    private enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case userName = "user_name"
+        case usedFraction = "used_fraction"
+        case color
+    }
+}
+
+struct RemoteCyclePool: Codable, Equatable, Sendable, Identifiable {
+    let poolID: Int
+    let poolName: String
+    let poolColor: String?
+    let planType: String?
+    let isCurrentDevicePool: Bool
+    let hasWeeklyQuota: Bool
+    let cycleSource: String?
+    let cycleStart: String?
+    let cycleEnd: String?
+    let cycleResetAt: String?
+    let resetInSeconds: Int?
+    let cycleTotalTokens: Int
+    let overallUsedFraction: Double?
+    let overallRemainingFraction: Double?
+    let observedAt: String?
+    let participantCount: Int
+    let buckets: [RemoteCycleBucket]
+    let participants: [RemoteCycleParticipant]
+
+    var id: Int { poolID }
+
+    private enum CodingKeys: String, CodingKey {
+        case poolID = "pool_id"
+        case poolName = "pool_name"
+        case poolColor = "pool_color"
+        case planType = "plan_type"
+        case isCurrentDevicePool = "is_current_device_pool"
+        case hasWeeklyQuota = "has_weekly_quota"
+        case cycleSource = "cycle_source"
+        case cycleStart = "cycle_start"
+        case cycleEnd = "cycle_end"
+        case cycleResetAt = "cycle_reset_at"
+        case resetInSeconds = "reset_in_seconds"
+        case cycleTotalTokens = "cycle_total_tokens"
+        case overallUsedFraction = "overall_used_fraction"
+        case overallRemainingFraction = "overall_remaining_fraction"
+        case observedAt = "observed_at"
+        case participantCount = "participant_count"
+        case buckets
+        case participants
+    }
+}
+
+struct RemoteCycleFallbackGroup: Codable, Equatable, Sendable {
+    let cycleStart: String?
+    let cycleEnd: String?
+    let cycleResetAt: String?
+    let cycleSource: String?
+    let cycleTotalTokens: Int
+    let participantCount: Int
+    let participants: [RemoteCycleParticipant]
+
+    private enum CodingKeys: String, CodingKey {
+        case cycleStart = "cycle_start"
+        case cycleEnd = "cycle_end"
+        case cycleResetAt = "cycle_reset_at"
+        case cycleSource = "cycle_source"
+        case cycleTotalTokens = "cycle_total_tokens"
+        case participantCount = "participant_count"
+        case participants
+    }
+}
+
+struct RemoteCycleSummary: Codable, Equatable, Sendable {
+    let ok: Bool
+    let schemaVersion: Int
+    let generatedAt: String
+    let timezone: String
+    let groupName: String
+    let deviceID: String
+    let currentUserID: Int?
+    let currentUserName: String?
+    let defaultPoolID: Int?
+    let canSwitchPools: Bool
+    let pools: [RemoteCyclePool]
+    let fallbackGroup: RemoteCycleFallbackGroup?
+
+    var selectedPool: RemoteCyclePool? {
+        if let defaultPoolID, let pool = pools.first(where: { $0.poolID == defaultPoolID }) { return pool }
+        return pools.first
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok
+        case schemaVersion = "schema_version"
+        case generatedAt = "generated_at"
+        case timezone
+        case groupName = "group_name"
+        case deviceID = "device_id"
+        case currentUserID = "current_user_id"
+        case currentUserName = "current_user_name"
+        case defaultPoolID = "default_pool_id"
+        case canSwitchPools = "can_switch_pools"
+        case pools
+        case fallbackGroup = "fallback_group"
+    }
+}
+
+struct CycleSummaryStore: Sendable {
+    let fileURL: URL
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".gemini/antigravity-usage/cycle-summary.json")
+    }
+
+    func load() -> RemoteCycleSummary? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode(RemoteCycleSummary.self, from: data)
+    }
+
+    func save(_ summary: RemoteCycleSummary) throws {
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let data = try JSONEncoder().encode(summary)
+        try data.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    }
+}
+
+struct LocalCycleWindow: Equatable, Sendable {
+    let start: Date
+    let resetAt: Date?
+    let source: String
+}
+
+extension AppAccountIdentity {
+    static func weeklyCycleWindow(
+        accounts: [AppAccountIdentity],
+        now: Date,
+        calendar: Calendar = UsageCalendar.shanghai
+    ) -> LocalCycleWindow {
+        let weeklyResets = accounts
+            .flatMap { $0.quota?.buckets ?? [] }
+            .filter { $0.window.lowercased() == "weekly" || $0.window.lowercased() == "week" }
+            .compactMap { RemoteSyncDateFormatting.parseISO8601($0.resetTime ?? "") }
+            .sorted()
+        if let reset = weeklyResets.first {
+            if reset > now {
+                return LocalCycleWindow(start: min(reset.addingTimeInterval(-7 * 86_400), now), resetAt: reset, source: "live_quota")
+            }
+            if now.timeIntervalSince(reset) < 7 * 86_400 {
+                return LocalCycleWindow(start: reset, resetAt: reset.addingTimeInterval(7 * 86_400), source: "live_quota")
+            }
+        }
+        let start = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now)
+        return LocalCycleWindow(start: start, resetAt: nil, source: "calendar_week")
+    }
+
+    static func weeklyCycleStart(
+        accounts: [AppAccountIdentity],
+        now: Date,
+        calendar: Calendar = UsageCalendar.shanghai
+    ) -> Date {
+        weeklyCycleWindow(accounts: accounts, now: now, calendar: calendar).start
+    }
 }
 
 enum RemoteSyncInterval: Int, CaseIterable, Identifiable, Sendable {
@@ -3426,6 +3689,58 @@ final class RemoteSyncClient: Sendable {
                 throw RemoteSyncError.network(parsed.policyDecodeWarning ?? "服务端未返回有效策略")
             }
             return policy
+        case 300...399:
+            throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
+        case 401, 403:
+            throw RemoteSyncError.unauthorized(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
+        default:
+            throw RemoteSyncError.httpError(statusCode: http.statusCode, detail: Self.extractErrorDetail(from: responseData))
+        }
+    }
+
+    func fetchCycleSummary(
+        from pushEndpointURL: String,
+        deviceID: String,
+        token: String
+    ) async throws -> RemoteCycleSummary? {
+        let validPushURL: URL
+        switch RemoteSyncURLValidator.validate(pushEndpointURL) {
+        case .empty:
+            throw RemoteSyncError.invalidEndpoint("请先填写服务器地址")
+        case .invalid(let reason):
+            throw RemoteSyncError.invalidEndpoint(reason)
+        case .valid(let url):
+            validPushURL = url
+        }
+        guard let summaryURL = RemoteSyncProtocol.cycleSummaryURL(from: validPushURL, deviceID: deviceID) else {
+            throw RemoteSyncError.invalidEndpoint("无法解析本期汇总地址")
+        }
+        if let tokenError = RemoteSyncTokenValidator.validate(token) {
+            throw RemoteSyncError.invalidToken(tokenError)
+        }
+
+        var request = URLRequest(url: summaryURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = RemoteSyncProtocol.requestTimeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(deviceID, forHTTPHeaderField: "X-Device-Id")
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedToken.isEmpty {
+            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        }
+        let (http, responseData) = try await performLimitedRequest(
+            request,
+            maxBytesForStatus: Self.maxBodyBytes(forStatus:)
+        )
+        switch http.statusCode {
+        case 200...299:
+            do {
+                return try JSONDecoder().decode(RemoteCycleSummary.self, from: responseData)
+            } catch {
+                throw RemoteSyncError.network("本期汇总响应格式无效：\(error.localizedDescription)")
+            }
+        case 404:
+            return nil
         case 300...399:
             throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)
         case 401, 403:

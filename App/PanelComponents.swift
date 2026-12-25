@@ -13,6 +13,7 @@ enum PanelDefaults {
 /// Graphite + indigo palette aligned with Magpie. Chosen from the window's effective appearance,
 /// so the panel always follows the system light/dark setting instead of forcing one.
 struct PanelPalette: Sendable {
+    let isDark: Bool
     let background: Color
     let card: Color
     let line: Color
@@ -41,6 +42,21 @@ struct PanelPalette: Sendable {
     let shadowOpacity: Double
     let thumbShadowOpacity: Double
 
+    func memberColor(for token: String?) -> Color {
+        let colors: [String: UInt32] = isDark ? [
+            "indigo": 0xA9A4FF, "orange": 0xFDB77A, "sky": 0x7CC1F5, "cyan": 0x6FDCF0,
+            "emerald": 0x5FD6A8, "lime": 0xBDE471, "coral": 0xF5A385, "fuchsia": 0xECA8F3,
+            "amber": 0xF2B64A, "slate": 0xA3A9B5, "violet": 0xC3B2FF, "pink": 0xF6A6CF,
+            "rose": 0xF7A0B4, "yellow": 0xF3D55B, "teal": 0x5AD8CA, "blue": 0x93B8FF
+        ] : [
+            "indigo": 0x4F46E5, "orange": 0xE5762C, "sky": 0x2E8BD8, "cyan": 0x1594B3,
+            "emerald": 0x12A27A, "lime": 0x67A11F, "coral": 0xE0714E, "fuchsia": 0xBE48C7,
+            "amber": 0xD4920F, "slate": 0x5B6472, "violet": 0x7C5CE0, "pink": 0xD95A9B,
+            "rose": 0xDF4F74, "yellow": 0xC39D12, "teal": 0x0F978B, "blue": 0x3A6BE0
+        ]
+        return Color(hex: colors[token?.lowercased() ?? "indigo"] ?? colors["indigo"]!)
+    }
+
     func tint(for family: ModelFamily) -> Color {
         switch family {
         case .gemini: gemini
@@ -51,6 +67,7 @@ struct PanelPalette: Sendable {
     }
 
     static let dark = PanelPalette(
+        isDark: true,
         background: Color(hex: 0x1A1A1E),
         card: Color(hex: 0x232327),
         line: Color(hex: 0x333339),
@@ -81,6 +98,7 @@ struct PanelPalette: Sendable {
     )
 
     static let light = PanelPalette(
+        isDark: false,
         background: Color(hex: 0xF4F4F6),
         card: Color(hex: 0xFFFFFF),
         line: Color(hex: 0xE3E3E8),
@@ -154,6 +172,21 @@ func exactTokensText(_ value: Decimal) -> String {
 
 func formatPercent(_ value: Double) -> String {
     value.formatted(.percent.precision(.fractionLength(1)).locale(Locale(identifier: "zh_CN")))
+}
+
+
+func formatResetCountdown(_ seconds: TimeInterval) -> String {
+    let remaining = max(0, Int(seconds))
+    if remaining >= 86_400 {
+        return "\(remaining / 86_400) 天 \((remaining % 86_400) / 3_600) 小时"
+    }
+    if remaining >= 3_600 {
+        return "\(remaining / 3_600) 小时 \((remaining % 3_600) / 60) 分"
+    }
+    if remaining >= 60 {
+        return "\(remaining / 60) 分钟"
+    }
+    return "即将重置"
 }
 
 // MARK: - Segmented control

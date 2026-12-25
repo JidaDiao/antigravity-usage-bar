@@ -6,6 +6,10 @@ import SwiftUI
 @MainActor
 @Observable
 final class PanelState {
+    init(preferCycle: Bool = false) {
+        range = preferCycle ? .cycle : .today
+    }
+
     var isPresented = false
     /// Drives the one-time open choreography (count-up, bars, rows). Reset while the window is hidden.
     var appeared = false
@@ -158,6 +162,9 @@ struct UsagePanel: View {
                 scrubIndex = nil
                 showAllTasks = false
                 fullSteps.removeAll()
+                if state.range == .cycle {
+                    remoteSync.refreshCycleSummary()
+                }
             }
             .onChange(of: report?.tasks.map(\.id) ?? []) { _, activeIDs in
                 let active = Set(activeIDs)
@@ -217,6 +224,11 @@ struct UsagePanel: View {
                 selection: Binding(get: { state.range }, set: { state.range = $0 })
             )
 
+            if state.range == .cycle {
+                CycleSummaryCard(remoteSync: remoteSync, now: .now)
+                    .padding(.top, 10)
+            }
+
             if let report {
                 HeroCard(
                     overall: report.overall,
@@ -231,7 +243,7 @@ struct UsagePanel: View {
                     flashTick: store.usageIncreaseTick,
                     onToggleFormat: { compactNumbers.toggle() }
                 )
-                .padding(.top, 10)
+                .padding(.top, state.range == .cycle ? 14 : 10)
 
                 HStack {
                     PanelSegmented(
@@ -428,6 +440,7 @@ struct UsagePanel: View {
 
     static func rangeLabel(_ range: UsageRange) -> String {
         switch range {
+        case .cycle: "本机 · 本期"
         case .today: "今天"
         case .last24Hours: "近 24 小时"
         case .week: "近 7 天"

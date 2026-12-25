@@ -1427,6 +1427,55 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertFalse(status.scriptInstalled)
     }
 
+    func testCycleSummaryURLAndAtomicStorePermissions() throws {
+        let push = try XCTUnwrap(URL(string: "https://panel.example.com/api/v1/usage/push?keep=1"))
+        let summaryURL = try XCTUnwrap(RemoteSyncProtocol.cycleSummaryURL(from: push, deviceID: "dev-1"))
+        XCTAssertEqual(summaryURL.path, "/api/v1/cycle/summary")
+        XCTAssertEqual(URLComponents(url: summaryURL, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "device_id" })?.value, "dev-1")
+
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agy-cycle-store-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CycleSummaryStore(fileURL: dir.appending(path: "cycle-summary.json"))
+        let summary = try XCTUnwrap(try JSONDecoder().decode(RemoteCycleSummary.self, from: Data(#"{"ok":true,"schema_version":1,"generated_at":"2026-01-01T00:00:00+08:00","timezone":"Asia/Shanghai","group_name":"Test","device_id":"dev-1","current_user_id":null,"current_user_name":null,"default_pool_id":null,"can_switch_pools":false,"pools":[],"fallback_group":null}"#.utf8)))
+        try store.save(summary)
+        XCTAssertEqual(store.load(), summary)
+        var info = stat()
+        XCTAssertEqual(stat(store.fileURL.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+    }
+
+    func testFetchCycleSummaryTreats404AsUnsupportedAndRejectsRedirect() async throws {
+        let responses = [404, 302]
+        for status in responses {
+            MockRemoteSyncURLProtocol.handlerLock.withLock {
+                $0 = { request, _ in
+                    let headers = status == 302 ? ["Location": "https://other.example.com"] : nil
+                    return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!, Data())
+                }
+            }
+            let client = RemoteSyncClient(session: makeMockSession())
+            if status == 404 {
+                let result = try await client.fetchCycleSummary(
+                    from: "https://panel.example.com/api/v1/usage/push",
+                    deviceID: "dev-1",
+                    token: "secret"
+                )
+                XCTAssertNil(result)
+            } else {
+                do {
+                    _ = try await client.fetchCycleSummary(
+                        from: "https://panel.example.com/api/v1/usage/push",
+                        deviceID: "dev-1",
+                        token: "secret"
+                    )
+                    XCTFail("Expected redirect rejection")
+                } catch let error as RemoteSyncError {
+                    XCTAssertEqual(error, .redirectBlocked(statusCode: 302))
+                }
+            }
+        }
+    }
+
     private func waitUntil(timeout: Duration, condition: @escaping @Sendable () async -> Bool) async throws {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {

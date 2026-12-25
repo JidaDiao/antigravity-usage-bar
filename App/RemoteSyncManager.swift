@@ -119,6 +119,7 @@ final class RemoteSyncManager {
     private let deviceInfo: RemoteDeviceInfo
     private let policyStore: QuotaPolicyStore
     private let guardInstaller: QuotaGuardInstaller
+    private let cycleSummaryStore: CycleSummaryStore
     private let nowProvider: @Sendable () -> Date
 
     private struct TriggerFileStamp: Comparable, Equatable, Sendable {
@@ -157,9 +158,13 @@ final class RemoteSyncManager {
     private var lastPushCompletedAt: ContinuousClock.Instant?
     private var latestLiveAccounts: [RemoteSyncAccount]?
     private var latestLiveObservedAt: Date?
+    private var cycleRefreshTask: Task<Void, Never>?
+    private var lastCycleRefreshAt: Date?
+    private var isPanelVisible = false
 
     var refreshBeforePush: (@MainActor (_ forceAccount: Bool) async -> Void)?
     var usageProvider: (@MainActor (_ now: Date) async -> RemoteUsageData)?
+    var onCycleStartChange: (@MainActor (_ start: Date?) -> Void)?
 
     private(set) var config: RemoteSyncConfig
     private(set) var phase: RemoteSyncPhase = .idle
@@ -177,6 +182,11 @@ final class RemoteSyncManager {
     private(set) var guardActionMessage: String?
     private(set) var guardActionIsError = false
     private(set) var isRefreshingPolicy = false
+    private(set) var latestCycleSummary: RemoteCycleSummary?
+    private(set) var selectedCyclePoolID: Int?
+    private(set) var isRefreshingCycleSummary = false
+    private(set) var cycleSummaryError: String?
+    private(set) var cycleEndpointUnsupported = false
 
     init(
         configStore: RemoteSyncConfigStore = RemoteSyncConfigStore(),
@@ -184,6 +194,7 @@ final class RemoteSyncManager {
         deviceInfo: RemoteDeviceInfo = .current(),
         policyStore: QuotaPolicyStore = QuotaPolicyStore(),
         guardInstaller: QuotaGuardInstaller = QuotaGuardInstaller(),
+        cycleSummaryStore: CycleSummaryStore = CycleSummaryStore(),
         connectivityMonitor: (any RemoteSyncConnectivityMonitoring)? = nil,
         networkRecoveryDebounce: Duration = .seconds(2),
         wakeRecoveryDelay: Duration = .seconds(3),
@@ -194,6 +205,7 @@ final class RemoteSyncManager {
         self.deviceInfo = deviceInfo
         self.policyStore = policyStore
         self.guardInstaller = guardInstaller
+        self.cycleSummaryStore = cycleSummaryStore
         self.connectivityMonitor = connectivityMonitor
         self.hasExplicitConnectivityMonitor = connectivityMonitor != nil
         self.networkRecoveryDebounce = networkRecoveryDebounce
@@ -206,6 +218,8 @@ final class RemoteSyncManager {
         self.lastPersistedAccountTimestamp = loaded.config.accountObservedAt
         self.latestPolicy = policyStore.load()
         self.guardStatus = guardInstaller.loadStatus()
+        self.latestCycleSummary = cycleSummaryStore.load()
+        self.selectedCyclePoolID = self.latestCycleSummary?.selectedPool?.poolID
     }
 
     var hostname: String { deviceInfo.hostname }
@@ -220,6 +234,80 @@ final class RemoteSyncManager {
 
     var canPush: Bool {
         urlValidation.url != nil && tokenValidationError == nil
+    }
+
+    var shouldPreferCycle: Bool {
+        config.enabled && canPush
+    }
+
+    func setPanelVisible(_ visible: Bool) {
+        isPanelVisible = visible
+        if visible && stateShouldRefreshCycle {
+            refreshCycleSummary()
+        }
+    }
+
+    private var stateShouldRefreshCycle: Bool {
+        latestCycleSummary == nil || cycleEndpointUnsupported || lastCycleRefreshAt == nil
+    }
+
+    func selectCyclePool(_ poolID: Int) {
+        guard latestCycleSummary?.pools.contains(where: { $0.poolID == poolID }) == true else { return }
+        selectedCyclePoolID = poolID
+        let pool = latestCycleSummary?.pools.first { $0.poolID == poolID }
+        onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
+    }
+
+    func refreshCycleSummary(force: Bool = false) {
+        guard config.enabled, canPush, !config.deviceID.isEmpty else { return }
+        if !force, let last = lastCycleRefreshAt, nowProvider().timeIntervalSince(last) < 30 {
+            return
+        }
+        if isRefreshingCycleSummary { return }
+        lastCycleRefreshAt = nowProvider()
+        isRefreshingCycleSummary = true
+        cycleSummaryError = nil
+        cycleRefreshTask?.cancel()
+        cycleRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRefreshingCycleSummary = false
+                self.cycleRefreshTask = nil
+            }
+            do {
+                let summary = try await self.client.fetchCycleSummary(
+                    from: self.config.trimmedEndpointURL,
+                    deviceID: self.config.deviceID,
+                    token: self.config.trimmedToken
+                )
+                if let summary {
+                    self.latestCycleSummary = summary
+                    self.selectedCyclePoolID = summary.pools.first(where: { $0.poolID == self.selectedCyclePoolID })?.poolID
+                        ?? summary.defaultPoolID
+                        ?? summary.pools.first?.poolID
+                    try? self.cycleSummaryStore.save(summary)
+                    self.cycleEndpointUnsupported = false
+                    self.cycleSummaryError = nil
+                    let pool = summary.pools.first { $0.poolID == self.selectedCyclePoolID } ?? summary.selectedPool
+                    self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
+                } else {
+                    self.cycleEndpointUnsupported = true
+                    self.cycleSummaryError = nil
+                    let cached = self.latestCycleSummary ?? self.cycleSummaryStore.load()
+                    self.latestCycleSummary = cached
+                    let pool = cached?.selectedPool
+                    self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
+                }
+            } catch is CancellationError {
+            } catch {
+                self.cycleSummaryError = error.localizedDescription
+                if self.latestCycleSummary == nil {
+                    self.latestCycleSummary = self.cycleSummaryStore.load()
+                }
+                let pool = self.latestCycleSummary?.selectedPool
+                self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
+            }
+        }
     }
 
     var isPushing: Bool {
@@ -293,6 +381,8 @@ final class RemoteSyncManager {
         activePushStartedAt = nil
         activePolicyRefreshTask?.cancel()
         activePolicyRefreshTask = nil
+        cycleRefreshTask?.cancel()
+        cycleRefreshTask = nil
         guardMessageClearTask?.cancel()
         guardMessageClearTask = nil
     }
@@ -548,6 +638,9 @@ final class RemoteSyncManager {
             lastSuccessAt = result.sentAt
             lastPushCompletedAt = ContinuousClock.now
             phase = .succeeded(at: result.sentAt, statusCode: result.statusCode)
+            if isPanelVisible {
+                refreshCycleSummary(force: true)
+            }
             let prevSuggested = latestPolicy?.suggestedSyncIntervalSeconds
             if let policy = result.policy, shouldAcceptIncomingPolicy(policy) {
                 do {

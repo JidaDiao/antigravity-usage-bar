@@ -12,8 +12,9 @@ enum UsageCalendar {
 }
 
 enum UsageRange: String, CaseIterable, Identifiable, Sendable {
+    case cycle = "本期"
     case today = "今天"
-    case last24Hours = "近 24h"
+    case last24Hours = "24h"
     case week = "7 天"
     case month = "30 天"
     case all = "全部"
@@ -22,10 +23,14 @@ enum UsageRange: String, CaseIterable, Identifiable, Sendable {
     var isHourly: Bool { self == .today || self == .last24Hours }
     var chartUnit: Calendar.Component { isHourly ? .hour : .day }
 
-    func interval(containing now: Date, calendar: Calendar) -> Range<Date>? {
+    func interval(containing now: Date, calendar: Calendar, cycleStart: Date? = nil) -> Range<Date>? {
         let today = calendar.startOfDay(for: now)
         let daysBack: Int
         switch self {
+        case .cycle:
+            let start = cycleStart ?? calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? today
+            let end = now.addingTimeInterval(1)
+            return start < end ? start..<end : nil
         case .today: daysBack = 0
         case .last24Hours:
             guard let currentHour = calendar.dateInterval(of: .hour, for: now)?.start,
@@ -144,6 +149,7 @@ struct UsageReport: Equatable, Sendable {
     static let maxStoredSteps = 200
 
     let range: UsageRange
+    let cycleStart: Date?
     let overall: UsageSubtotal
     let models: [UsageGroup]
     let sources: [UsageGroup]
@@ -167,10 +173,14 @@ struct UsageReport: Equatable, Sendable {
         userInputs: [UsageUserInput] = [],
         sessionMetadata: [SessionKey: SessionMetadata] = [:],
         range: UsageRange,
-        now: Date
+        now: Date,
+        cycleStart: Date? = nil
     ) {
         let calendar = UsageCalendar.shanghai
-        let interval = range.interval(containing: now, calendar: calendar)
+        let resolvedCycleStart = range == .cycle
+            ? (cycleStart ?? calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now))
+            : cycleStart
+        let interval = range.interval(containing: now, calendar: calendar, cycleStart: resolvedCycleStart)
         var overall = UsageSubtotal()
         var models: [String?: UsageSubtotal] = [:]
         var sources: [String?: UsageSubtotal] = [:]
@@ -189,7 +199,9 @@ struct UsageReport: Equatable, Sendable {
             overall.add(response.tokens, toolCalls: toolCount)
             models[response.model, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             sources[response.source.rawValue, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
-            if let start = calendar.dateInterval(of: range.chartUnit, for: response.time)?.start {
+            let cycleHours = cycleStart.map { max(0, now.timeIntervalSince($0) / 3600) } ?? 0
+            let component: Calendar.Component = range == .cycle && cycleHours > 48 ? .day : range.chartUnit
+            if let start = calendar.dateInterval(of: component, for: response.time)?.start {
                 buckets[start, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             }
 
@@ -227,6 +239,7 @@ struct UsageReport: Equatable, Sendable {
         }
 
         self.range = range
+        self.cycleStart = resolvedCycleStart
         self.overall = overall
         self.models = Self.sortedGroups(models)
         self.sources = Self.sortedGroups(sources)
@@ -253,7 +266,8 @@ struct UsageReport: Equatable, Sendable {
             chartInterval: resolvedChartInterval,
             bucketSubtotals: buckets,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            cycleStart: resolvedCycleStart
         )
     }
 
@@ -439,7 +453,8 @@ extension UsageReport {
             chartInterval: chartInterval,
             bucketSubtotals: bucketSubtotals,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            cycleStart: cycleStart
         )
     }
 
@@ -448,11 +463,15 @@ extension UsageReport {
         chartInterval: Range<Date>?,
         bucketSubtotals: [Date: UsageSubtotal],
         now: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        cycleStart: Date?
     ) -> UsageChart {
         guard let interval = chartInterval else { return .empty }
 
-        var unit: UsageChartUnit = range.isHourly ? .hour : .day
+        let cycleHours = cycleStart.map { max(0, now.timeIntervalSince($0) / 3600) } ?? 0
+        var unit: UsageChartUnit = range == .cycle && cycleHours > 48
+            ? .day
+            : (range.isHourly || range == .cycle ? .hour : .day)
         var lowerBound = interval.lowerBound
         if unit == .day,
            let days = calendar.dateComponents([.day], from: interval.lowerBound, to: interval.upperBound).day,

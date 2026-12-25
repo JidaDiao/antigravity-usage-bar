@@ -32,7 +32,7 @@ final class StatusItemController: NSObject {
         self.store = store
         self.updater = updater
         self.remoteSync = remoteSync
-        let state = PanelState()
+        let state = PanelState(preferCycle: remoteSync.shouldPreferCycle)
         self.state = state
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
@@ -227,6 +227,7 @@ final class StatusItemController: NSObject {
         panel.makeKey()
         statusItem.button?.highlight(true)
         store.setPanelVisible(true)
+        remoteSync.setPanelVisible(true)
         remoteSync.reloadGuardStatus()
         updater.checkIfNeededOnPanelOpen()
 
@@ -259,6 +260,7 @@ final class StatusItemController: NSObject {
         lastHiddenAt = Date()
         statusItem.button?.highlight(false)
         store.setPanelVisible(false)
+        remoteSync.setPanelVisible(false)
         removeMonitors()
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(240))
@@ -289,6 +291,7 @@ final class StatusItemController: NSObject {
 
     private func refresh() {
         state.refreshSpin += 1
+        remoteSync.refreshCycleSummary(force: true)
         Task { await store.refresh(forceAccount: true) }
     }
 
