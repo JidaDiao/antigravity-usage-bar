@@ -32,6 +32,7 @@ import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { QuotaChargeStrip, type ChargeSource } from './QuotaCharge';
 import { AnimatedNumber } from './ui/AnimatedNumber';
 import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
+import { formatCycleDateShanghai } from '../lib/cycle';
 
 interface ViewerDashboardProps {
   data: ViewerPersonalDashboardResponse;
@@ -61,6 +62,9 @@ export function ViewerDashboard({
   const inputPct = total > 0 ? (activeTotals.input_tokens / total) * 100 : 0;
   const outputPct = total > 0 ? (activeTotals.output_tokens / total) * 100 : 0;
   const cachePct = total > 0 ? (activeTotals.cache_read_tokens / total) * 100 : 0;
+  const rangeLabel = data.range.key === 'cycle'
+    ? `${formatCycleDateShanghai(data.range.cycle_start) ?? data.range.from} ~ ${formatCycleDateShanghai(data.range.cycle_reset_at) ?? data.range.to}`
+    : `${data.range.from} ~ ${data.range.to}`;
 
   const hasCosts = Object.keys(data.user.estimated_costs_by_currency ?? {}).length > 0;
 
@@ -121,7 +125,7 @@ export function ViewerDashboard({
               <span className="text-[13px] text-[var(--muted)]">
                 {scrubBucket
                   ? scrubBucket.detail_label
-                  : `${data.range.from} ~ ${data.range.to} · 我的总消耗 Token`}
+                  : `${rangeLabel} · 我的总消耗 Token`}
               </span>
             </div>
 

@@ -9,6 +9,13 @@ enum UsageCalendar {
         calendar.locale = Locale(identifier: "zh_CN")
         return calendar
     }()
+
+    static func startOfISOWeek(for date: Date) -> Date {
+        let day = shanghai.component(.weekday, from: date)
+        let daysFromMonday = (day + 5) % 7
+        return shanghai.date(byAdding: .day, value: -daysFromMonday, to: shanghai.startOfDay(for: date))
+            ?? shanghai.startOfDay(for: date)
+    }
 }
 
 enum UsageRange: String, CaseIterable, Identifiable, Sendable {
@@ -28,7 +35,7 @@ enum UsageRange: String, CaseIterable, Identifiable, Sendable {
         let daysBack: Int
         switch self {
         case .cycle:
-            let start = cycleStart ?? calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? today
+            let start = cycleStart ?? UsageCalendar.startOfISOWeek(for: now)
             let end = now.addingTimeInterval(1)
             return start < end ? start..<end : nil
         case .today: daysBack = 0
@@ -178,7 +185,7 @@ struct UsageReport: Equatable, Sendable {
     ) {
         let calendar = UsageCalendar.shanghai
         let resolvedCycleStart = range == .cycle
-            ? (cycleStart ?? calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now))
+            ? (cycleStart ?? UsageCalendar.startOfISOWeek(for: now))
             : cycleStart
         let interval = range.interval(containing: now, calendar: calendar, cycleStart: resolvedCycleStart)
         var overall = UsageSubtotal()
@@ -199,8 +206,7 @@ struct UsageReport: Equatable, Sendable {
             overall.add(response.tokens, toolCalls: toolCount)
             models[response.model, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             sources[response.source.rawValue, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
-            let cycleHours = cycleStart.map { max(0, now.timeIntervalSince($0) / 3600) } ?? 0
-            let component: Calendar.Component = range == .cycle && cycleHours > 48 ? .day : range.chartUnit
+            let component: Calendar.Component = Self.chartUnit(for: range, now: now, cycleStart: resolvedCycleStart) == .hour ? .hour : .day
             if let start = calendar.dateInterval(of: component, for: response.time)?.start {
                 buckets[start, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             }
@@ -440,6 +446,12 @@ extension UsageReport {
     static let maxDailyChartBuckets = 45
     private static let maxChartBuckets = 400
 
+    static func chartUnit(for range: UsageRange, now: Date, cycleStart: Date?) -> UsageChartUnit {
+        guard range == .cycle else { return range.isHourly ? .hour : .day }
+        let elapsed = cycleStart.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        return elapsed <= 48 * 60 * 60 ? .hour : .day
+    }
+
     /// Continuous buckets across the chart interval, including empty and future slots.
     func chart(range: UsageRange, now: Date, calendar: Calendar = UsageCalendar.shanghai) -> UsageChart {
         if range == self.range,
@@ -468,10 +480,7 @@ extension UsageReport {
     ) -> UsageChart {
         guard let interval = chartInterval else { return .empty }
 
-        let cycleHours = cycleStart.map { max(0, now.timeIntervalSince($0) / 3600) } ?? 0
-        var unit: UsageChartUnit = range == .cycle && cycleHours > 48
-            ? .day
-            : (range.isHourly || range == .cycle ? .hour : .day)
+        var unit = Self.chartUnit(for: range, now: now, cycleStart: cycleStart)
         var lowerBound = interval.lowerBound
         if unit == .day,
            let days = calendar.dateComponents([.day], from: interval.lowerBound, to: interval.upperBound).day,
@@ -487,6 +496,8 @@ extension UsageReport {
         case .day: component = .day
         case .week: component = .weekOfYear
         }
+
+        lowerBound = calendar.dateInterval(of: component, for: lowerBound)?.start ?? lowerBound
 
         let entries = bucketSubtotals.sorted { $0.key < $1.key }
         var entryIndex = 0

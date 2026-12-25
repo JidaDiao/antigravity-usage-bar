@@ -88,7 +88,7 @@ struct RemoteCycleParticipant: Codable, Equatable, Sendable, Identifiable {
     let shareOfUsed: Double
     let shareOfWeeklyQuota: Double?
 
-    var id: String { String(userID ?? -1) }
+    var id: String { userID.map(String.init) ?? "unassigned:\(userName):\(userColor ?? "slate")" }
 
     private enum CodingKeys: String, CodingKey {
         case userID = "user_id"
@@ -140,16 +140,24 @@ struct RemoteCycleBucket: Codable, Equatable, Sendable, Identifiable {
 struct RemoteCycleBucketSegment: Codable, Equatable, Sendable, Identifiable {
     let userID: Int?
     let userName: String?
-    let usedFraction: Double?
-    let color: String?
+    let userColor: String?
+    let isSelf: Bool
+    let tokens: Int
+    let apiCostUSD: Double
+    let shareOfUsed: Double
+    let shareOfQuota: Double
 
-    var id: String { "\(userID ?? -1)-\(userName ?? "")" }
+    var id: String { userID.map(String.init) ?? "unassigned:\(userName ?? "待分配设备"):\(userColor ?? "slate")" }
 
     private enum CodingKeys: String, CodingKey {
         case userID = "user_id"
         case userName = "user_name"
-        case usedFraction = "used_fraction"
-        case color
+        case userColor = "user_color"
+        case isSelf = "is_self"
+        case tokens
+        case apiCostUSD = "api_cost_usd"
+        case shareOfUsed = "share_of_used"
+        case shareOfQuota = "share_of_quota"
     }
 }
 
@@ -261,17 +269,13 @@ struct CycleSummaryStore: Sendable {
     }
 
     func load() -> RemoteCycleSummary? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        guard let data = try? PrivateAtomicFileWriter.readRegularFile(at: fileURL) else { return nil }
         return try? JSONDecoder().decode(RemoteCycleSummary.self, from: data)
     }
 
     func save(_ summary: RemoteCycleSummary) throws {
-        let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let data = try JSONEncoder().encode(summary)
-        try data.write(to: fileURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try PrivateAtomicFileWriter.write(data: data, to: fileURL, fileMode: 0o600, restrictDirectoryPermissions: true)
     }
 }
 
@@ -292,15 +296,13 @@ extension AppAccountIdentity {
             .filter { $0.window.lowercased() == "weekly" || $0.window.lowercased() == "week" }
             .compactMap { RemoteSyncDateFormatting.parseISO8601($0.resetTime ?? "") }
             .sorted()
-        if let reset = weeklyResets.first {
-            if reset > now {
-                return LocalCycleWindow(start: min(reset.addingTimeInterval(-7 * 86_400), now), resetAt: reset, source: "live_quota")
-            }
-            if now.timeIntervalSince(reset) < 7 * 86_400 {
-                return LocalCycleWindow(start: reset, resetAt: reset.addingTimeInterval(7 * 86_400), source: "live_quota")
-            }
+        if let reset = weeklyResets.first(where: { $0 > now }) {
+            return LocalCycleWindow(start: min(reset.addingTimeInterval(-7 * 86_400), now), resetAt: reset, source: "live_quota")
         }
-        let start = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now)
+        if let reset = weeklyResets.reversed().first, reset <= now, now.timeIntervalSince(reset) < 7 * 86_400 {
+            return LocalCycleWindow(start: reset, resetAt: reset.addingTimeInterval(7 * 86_400), source: "live_quota")
+        }
+        let start = UsageCalendar.startOfISOWeek(for: now)
         return LocalCycleWindow(start: start, resetAt: nil, source: "calendar_week")
     }
 
@@ -3302,6 +3304,7 @@ enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
     case redirectBlocked(statusCode: Int)
     case unauthorized(statusCode: Int, detail: String?)
     case httpError(statusCode: Int, detail: String?)
+    case cycleDeviceNotFound
     case network(String)
     case encoding(String)
 
@@ -3316,7 +3319,7 @@ enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
             return .transient
         case .httpError(let statusCode, _):
             return (statusCode >= 500 || statusCode == 408 || statusCode == 429) ? .transient : .permanent
-        case .invalidEndpoint, .invalidToken, .redirectBlocked, .unauthorized, .encoding:
+        case .invalidEndpoint, .invalidToken, .redirectBlocked, .unauthorized, .encoding, .cycleDeviceNotFound:
             return .permanent
         }
     }
@@ -3339,6 +3342,8 @@ enum RemoteSyncError: Error, Equatable, Sendable, LocalizedError {
                 return "服务端拒绝（HTTP \(statusCode)）：\(detail)"
             }
             return "服务端返回异常（HTTP \(statusCode)）"
+        case .cycleDeviceNotFound:
+            return "等待本机首次推送后获取团队本期数据"
         case .network(let message):
             return message
         case .encoding(let message):
@@ -3740,6 +3745,10 @@ final class RemoteSyncClient: Sendable {
                 throw RemoteSyncError.network("本期汇总响应格式无效：\(error.localizedDescription)")
             }
         case 404:
+            let detail = Self.extractErrorDetail(from: responseData)?.lowercased()
+            if detail == "device not found" || detail == "设备不存在" {
+                throw RemoteSyncError.cycleDeviceNotFound
+            }
             return nil
         case 300...399:
             throw RemoteSyncError.redirectBlocked(statusCode: http.statusCode)

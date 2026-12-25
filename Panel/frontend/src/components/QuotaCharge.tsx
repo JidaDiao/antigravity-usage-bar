@@ -498,7 +498,7 @@ export function PoolChargeCard({ source, nowMs, compact, index, onOpen, onSelect
                     <span>{p.name}</span>
                     <span className="text-[var(--faint)]">
                       {p.shareOfWeeklyQuota !== null
-                        ? `占整周 ${formatQuotaPercent(p.shareOfWeeklyQuota, 0)}`
+                        ? `占总用量 ${formatPercent(p.shareOfUsed, 1)} · 占整周 ${formatQuotaPercent(p.shareOfWeeklyQuota, 0)}`
                         : `占总用量 ${formatPercent(p.shareOfUsed, 1)}`}
                     </span>
                   </button>

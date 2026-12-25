@@ -948,6 +948,22 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(truncatedSnap.reports[.all]?.overall.tokens.total, 7)
     }
 
+    func testScannerRebuildsSnapshotWhenCycleStartChangesWithoutFileChanges() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let path = "antigravity-cli/logs/transcript_full.jsonl"
+        try write(response("2026-01-01T16:30:00Z", fields: #","input_tokens":10"#) + "\n", to: path, under: root)
+
+        let firstStart = now.addingTimeInterval(-7 * 86_400)
+        let secondStart = now.addingTimeInterval(-3 * 86_400)
+        let first = await scanner.refresh(now: now, cycleStart: firstStart)
+        XCTAssertNotNil(first)
+        let secondSnapshot = await scanner.refresh(now: now, cycleStart: secondStart)
+        let second = try XCTUnwrap(secondSnapshot)
+        XCTAssertEqual(second.reports[.cycle]?.cycleStart, secondStart)
+    }
+
     func testShapeBPreserves5hWindowWhenResetTimeIsInThePast() throws {
         let pastShapeB = #"""
         {
@@ -992,6 +1008,29 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(daily.chart(range: .cycle, now: now).unit, .day)
     }
 
+    func testCycleChartBucketsAlignNonBoundaryStartsAndConserveTokens() throws {
+        let shortStart = now.addingTimeInterval(-47 * 3600 - 17 * 60)
+        let longStart = now.addingTimeInterval(-49 * 3600 - 17 * 60)
+        let responses = [
+            UsageResponse(time: shortStart.addingTimeInterval(10 * 60), model: model, source: .app, tokens: TokenCounts(input: 10), sessionID: "short", toolCalls: []),
+            UsageResponse(time: shortStart.addingTimeInterval(24 * 3600 + 10 * 60), model: model, source: .app, tokens: TokenCounts(output: 20), sessionID: "short", toolCalls: []),
+        ]
+        for start in [shortStart, longStart] {
+            let report = UsageReport(responses: responses, range: .cycle, now: now, cycleStart: start)
+            let chart = report.chart(range: .cycle, now: now)
+            XCTAssertEqual(chart.buckets.reduce(0) { $0 + $1.subtotal.tokens.total }, report.overall.tokens.total)
+            XCTAssertEqual(chart.buckets.first?.start, UsageCalendar.shanghai.dateInterval(of: chart.unit == .hour ? .hour : .day, for: start)?.start)
+        }
+    }
+
+    func testISOWeekFallbackStartsMondayInShanghai() throws {
+        for dateText in ["2026-12-25T12:00:00+08:00", "2026-12-27T12:00:00+08:00"] {
+            let date = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601(dateText))
+            let window = AppAccountIdentity.weeklyCycleWindow(accounts: [], now: date)
+            XCTAssertEqual(RemoteSyncDateFormatting.iso8601Shanghai(window.start), "2026-12-21T00:00:00+08:00")
+        }
+    }
+
     func testWeeklyCycleStartUsesLiveQuotaThenCalendarFallback() throws {
         let futureReset = now.addingTimeInterval(3 * 86_400)
         let recentReset = now.addingTimeInterval(-3 * 86_400)
@@ -1023,7 +1062,7 @@ final class UsageTests: XCTestCase {
 
         let fallback = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: oldReset)], now: now)
         XCTAssertEqual(fallback.source, "calendar_week")
-        XCTAssertEqual(fallback.start, UsageCalendar.shanghai.dateInterval(of: .weekOfYear, for: now)?.start)
+        XCTAssertEqual(fallback.start, UsageCalendar.startOfISOWeek(for: now))
     }
 
     private func response(_ timestamp: String, fields: String) -> String {

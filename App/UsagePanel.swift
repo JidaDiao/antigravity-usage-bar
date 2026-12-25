@@ -225,7 +225,14 @@ struct UsagePanel: View {
             )
 
             if state.range == .cycle {
-                CycleSummaryCard(remoteSync: remoteSync, now: .now)
+                CycleSummaryCard(
+                    remoteSync: remoteSync,
+                    now: .now,
+                    onOpenRemoteSettings: {
+                        state.setSettings(true)
+                        state.remoteSyncFocusTick += 1
+                    }
+                )
                     .padding(.top, 10)
             }
 
@@ -233,7 +240,7 @@ struct UsagePanel: View {
                 HeroCard(
                     overall: report.overall,
                     rangeLabel: Self.rangeLabel(state.range),
-                    showHourDate: state.range == .last24Hours,
+                    showHourDate: state.range == .last24Hours || state.range == .cycle,
                     chart: report.chart(range: state.range, now: .now),
                     scrubIndex: $scrubIndex,
                     compact: compactNumbers,

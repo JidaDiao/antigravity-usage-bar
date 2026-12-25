@@ -3,6 +3,7 @@ import SwiftUI
 struct CycleSummaryCard: View {
     let remoteSync: RemoteSyncManager
     let now: Date
+    let onOpenRemoteSettings: (() -> Void)?
 
     @Environment(\.palette) private var palette
     @State private var showAllMembers = false
@@ -18,20 +19,28 @@ struct CycleSummaryCard: View {
     }
 
     var body: some View {
-        if let pool = selectedPool {
-            poolCard(pool)
+        if !remoteSync.shouldPreferCycle {
+            statusCard(symbol: "arrow.up.circle", tint: palette.accent, title: "开启远程推送后可查看团队本期用量", detail: "在设置 › 远程推送中导入面板配置")
+                .overlay(alignment: .trailing) {
+                    Button("去设置") { onOpenRemoteSettings?() }
+                        .buttonStyle(PanelTextButtonStyle())
+                        .padding(.trailing, 10)
+                }
+        } else if let pool = selectedPool {
+            cachedContent(poolCard(pool), resetAt: pool.cycleResetAt)
         } else if let fallback = summary?.fallbackGroup {
-            fallbackCard(fallback)
+            cachedContent(fallbackCard(fallback), resetAt: fallback.cycleResetAt)
         } else if remoteSync.isRefreshingCycleSummary {
             statusCard(symbol: "arrow.triangle.2.circlepath", tint: palette.accent, title: "正在获取团队本期数据", detail: nil)
                 .frame(minHeight: 96)
         } else if remoteSync.cycleEndpointUnsupported {
             statusCard(symbol: "arrow.up.circle", tint: palette.muted, title: "面板服务端暂不支持团队本期", detail: "升级面板后即可查看，下方为本机本期统计")
         } else if remoteSync.cycleSummaryError != nil {
-            statusCard(symbol: "exclamationmark.triangle", tint: palette.amber, title: "暂时无法获取团队本期数据", detail: "网络或服务暂不可用")
+            let authError = remoteSync.cycleSummaryError?.contains("鉴权失败") == true
+            statusCard(symbol: "exclamationmark.triangle", tint: palette.amber, title: authError ? "推送 Token 无效或已撤销" : "暂时无法获取团队本期数据", detail: "网络或服务暂不可用")
                 .overlay(alignment: .trailing) { retryButton }
         } else {
-            statusCard(symbol: "person.2", tint: palette.accent, title: "开启远程推送后可查看团队本期用量", detail: "在设置 › 远程推送中导入面板配置")
+            statusCard(symbol: "person.2", tint: palette.accent, title: "等待首次上报后获取团队本期数据", detail: "完成一次远程推送后会自动刷新")
         }
     }
 
@@ -42,9 +51,10 @@ struct CycleSummaryCard: View {
                 title: pool.poolName,
                 color: palette.memberColor(for: pool.poolColor),
                 plan: planLabel(pool.planType),
-                resetAt: pool.cycleResetAt,
+                resetAt: effectiveResetAt(for: pool),
                 source: pool.cycleSource,
-                canSwitch: (summary?.pools.count ?? 0) > 1
+                canSwitch: summary?.canSwitchPools == true && (summary?.pools.count ?? 0) > 1,
+                pools: summary?.pools ?? []
             )
             summaryBlock(
                 total: pool.cycleTotalTokens,
@@ -69,7 +79,7 @@ struct CycleSummaryCard: View {
     @ViewBuilder
     private func fallbackCard(_ group: RemoteCycleFallbackGroup) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            header(title: "全组", color: palette.muted, plan: "未建订阅池", resetAt: group.cycleResetAt, source: "calendar_week", canSwitch: false)
+            header(title: "全组", color: palette.muted, plan: "未建订阅池", resetAt: group.cycleResetAt, source: "calendar_week", canSwitch: false, pools: [])
             summaryBlock(
                 total: group.cycleTotalTokens,
                 participantCount: group.participantCount,
@@ -93,7 +103,7 @@ struct CycleSummaryCard: View {
         .panelCard(palette)
     }
 
-    private func header(title: String, color: Color, plan: String?, resetAt: String?, source: String?, canSwitch: Bool) -> some View {
+    private func header(title: String, color: Color, plan: String?, resetAt: String?, source: String?, canSwitch: Bool, pools: [RemoteCyclePool]) -> some View {
         HStack(spacing: 6) {
             if canSwitch, let pools = summary?.pools {
                 Menu {
@@ -104,6 +114,7 @@ struct CycleSummaryCard: View {
                             HStack {
                                 Text("\(pool.poolName) · \(planLabel(pool.planType) ?? "套餐")")
                                 if pool.poolID == remoteSync.selectedCyclePoolID { Image(systemName: "checkmark") }
+                                if pool.isCurrentDevicePool { Text("（本机）").foregroundStyle(palette.faint) }
                             }
                         }
                     }
@@ -132,7 +143,7 @@ struct CycleSummaryCard: View {
                     .foregroundStyle(palette.muted)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .help("重置时间 (shortDate(reset))")
+                    .help("重置时间 \(shortDate(reset))")
             } else {
                 Text("按自然周")
                     .font(.system(size: 11.5))
@@ -152,6 +163,35 @@ struct CycleSummaryCard: View {
             .help("刷新团队本期数据  ⌘R")
         }
         .frame(height: 22)
+    }
+
+    private func effectiveResetAt(for pool: RemoteCyclePool) -> String? {
+        if let reset = pool.cycleResetAt { return reset }
+        guard pool.cycleSource == "live_quota" else { return nil }
+        let candidates: [(Date, String)] = pool.buckets.compactMap { bucket in
+            guard let reset = bucket.cycleResetAt,
+                  let date = RemoteSyncDateFormatting.parseISO8601(reset), date > now else { return nil }
+            return (date, reset)
+        }
+        return candidates.min(by: { $0.0 < $1.0 })?.1
+    }
+
+    private func cachedContent<Content: View>(_ content: Content, resetAt: String?) -> some View {
+        let cachedAt = summary.flatMap { RemoteSyncDateFormatting.parseISO8601($0.generatedAt) }
+        let expired = resetAt.flatMap(RemoteSyncDateFormatting.parseISO8601).map { $0 < now } ?? false
+        return VStack(alignment: .leading, spacing: 0) {
+            if remoteSync.cycleSummaryError != nil {
+                Text(expired ? "上期数据（已重置）" : "离线 · 数据更新于 \(cachedAt.map { shortClock($0) } ?? "未知")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.amber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                    .padding(.bottom, 6)
+            }
+            content.opacity(expired ? 0.6 : 1)
+        }
     }
 
     @ViewBuilder
@@ -178,7 +218,7 @@ struct CycleSummaryCard: View {
                 .font(.system(size: 12))
                 .foregroundStyle(palette.muted)
             Spacer(minLength: 4)
-            Text("全池 · (participantCount) 人")
+            Text("全池 · \(participantCount) 人")
                 .font(.system(size: 11.5))
                 .foregroundStyle(palette.muted)
         }
@@ -239,7 +279,7 @@ struct CycleSummaryCard: View {
             HStack {
                 Text("周额度").font(.system(size: 11.5)).foregroundStyle(palette.muted)
                 Spacer()
-                Text("已用 (formatPercent(used)) · 剩 (formatPercent(remaining))")
+                Text("已用 \(formatPercent(used)) · 剩 \(formatPercent(remaining))")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.muted)
                     .monospacedDigit()
@@ -269,13 +309,17 @@ struct CycleSummaryCard: View {
             return $0.userName.localizedStandardCompare($1.userName) == .orderedAscending
         }
         let mine = sorted.first(where: \.isSelf)
-        let visible: [RemoteCycleParticipant] = {
-            guard sorted.count > 5, !showAllMembers else { return sorted }
-            let head = Array(sorted.prefix(5))
-            if let mine, !head.contains(where: { $0.id == mine.id }) {
-                return Array(sorted.prefix(4)) + [mine]
+        let visible: [(member: RemoteCycleParticipant, rank: Int)] = {
+            guard sorted.count > 5, !showAllMembers else {
+                return sorted.enumerated().map { ($0.element, $0.offset + 1) }
             }
-            return head
+            var indexes = Set(sorted.indices.prefix(5))
+            if let mine, let mineIndex = sorted.firstIndex(where: { $0.id == mine.id }) {
+                indexes.insert(mineIndex)
+            }
+            return sorted.enumerated().compactMap { item in
+                indexes.contains(item.offset) ? (item.element, item.offset + 1) : nil
+            }
         }()
         return VStack(alignment: .leading, spacing: 0) {
             PanelSeparator().padding(.horizontal, -14).padding(.top, 10)
@@ -289,8 +333,8 @@ struct CycleSummaryCard: View {
                     .foregroundStyle(palette.muted)
                     .frame(maxWidth: .infinity, minHeight: 44)
             } else {
-                ForEach(Array(visible.enumerated()), id: \.element.id) { index, member in
-                    CycleMemberRow(member: member, rank: index + 1, total: total, palette: palette)
+                ForEach(visible, id: \.member.id) { item in
+                    CycleMemberRow(member: item.member, rank: item.rank, total: total, palette: palette)
                 }
                 if sorted.count > 5 {
                     Button {
@@ -347,10 +391,17 @@ struct CycleSummaryCard: View {
         return String(format: "%02d/%02d %02d:%02d", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
 
+    private func shortClock(_ date: Date) -> String {
+        let c = UsageCalendar.shanghai.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
+    }
+
     private func planLabel(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
         switch value.lowercased() {
-        case "ultra": return "Ultra"
+        case "ultra", "ultra_20x": return "Ultra 20x"
+        case "ultra_5x": return "Ultra 5x"
+        case "custom": return "自定义"
         case "pro": return "Pro"
         case "free": return "Free"
         default: return value.capitalized
@@ -386,7 +437,7 @@ private struct CycleMemberRow: View {
         let isZero = member.cycleTokens == 0
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("(rank)")
+                Text("\(rank)")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(isZero ? palette.faint : palette.foreground)
                     .frame(width: 14, alignment: .trailing)
@@ -400,7 +451,7 @@ private struct CycleMemberRow: View {
                     .lineLimit(1)
                 if member.isSelf { TagLabel(text: "我", tinted: true) }
                 Spacer(minLength: 4)
-                Text("占总用量 (formatPercent(share))")
+                Text("占总用量 \(formatPercent(share))")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(member.isSelf ? palette.accent : (isZero ? palette.faint : palette.foreground))
                     .monospacedDigit()
@@ -428,6 +479,6 @@ private struct CycleMemberRow: View {
         .background(member.isSelf ? palette.accentSoft.opacity(0.55) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(member.userName)，本期 \(member.cycleTokens) tokens，占总用量 \(formatPercent(share))\(member.shareOfWeeklyQuota.map { "，占整周 \($0)" } ?? "")")
+        .accessibilityLabel("\(member.userName)，本期 \(member.cycleTokens) tokens，占总用量 \(formatPercent(share))\(member.shareOfWeeklyQuota.map { "，占整周 \(formatPercent($0))" } ?? "")")
     }
 }

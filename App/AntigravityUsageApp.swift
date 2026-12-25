@@ -66,8 +66,9 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
             await store?.currentRemoteUsage(now: now) ?? RemoteUsageData.empty(now: now)
         }
         remoteSync.onCycleStartChange = { [weak store] start in
-            store?.setCycleStart(start)
+            store?.setRemoteCycleStart(start)
         }
+        store.setRemoteCycleStart(remoteSync.selectedCycleStart)
         store.onDataUpdate = { [weak remoteSync] snapshot, accounts in
             remoteSync?.updateObservedData(snapshot: snapshot, accounts: accounts)
         }
@@ -133,7 +134,8 @@ final class UsageStore {
     private var activeRefreshTask: Task<Void, Never>?
     private var isPanelVisible = false
     private var pendingForceAccount = false
-    private var cycleStart: Date?
+    private var remoteCycleStart: Date?
+    private var localAccountCycleStart: Date?
     private var lastAccountRefresh: ContinuousClock.Instant?
     private(set) var snapshot: UsageSnapshot?
     private(set) var appAccounts: [AppAccountIdentity]?
@@ -147,14 +149,20 @@ final class UsageStore {
     var onSnapshotChange: (@MainActor () -> Void)?
     var onDataUpdate: (@MainActor (_ snapshot: UsageSnapshot?, _ accounts: [AppAccountIdentity]?) -> Void)?
 
+    var effectiveCycleStart: Date? { remoteCycleStart ?? localAccountCycleStart }
+
     func start() {
         guard pollingTask == nil else { return }
         startPolling(immediateRefresh: true)
     }
 
     func setCycleStart(_ start: Date?) {
-        guard cycleStart != start else { return }
-        cycleStart = start
+        setRemoteCycleStart(start)
+    }
+
+    func setRemoteCycleStart(_ start: Date?) {
+        guard remoteCycleStart != start else { return }
+        remoteCycleStart = start
         if isPanelVisible {
             Task { await refresh() }
         }
@@ -228,7 +236,7 @@ final class UsageStore {
             }
             async let accounts = shouldRefreshAccount ? accountReader.currentAccounts() : nil
             var updatedSnapshot = false
-            if let next = await scanner.refresh(cycleStart: cycleStart) {
+            if let next = await scanner.refresh(cycleStart: effectiveCycleStart) {
                 let previousToday = snapshot?.reports[.today]?.overall.tokens.total
                 snapshot = next
                 snapshotTick += 1
@@ -243,7 +251,7 @@ final class UsageStore {
             var updatedAccounts = false
             if let accounts = await accounts {
                 appAccounts = accounts
-                cycleStart = AppAccountIdentity.weeklyCycleStart(accounts: accounts, now: .now)
+                localAccountCycleStart = AppAccountIdentity.weeklyCycleStart(accounts: accounts, now: .now)
                 updatedAccounts = true
             }
             if updatedSnapshot || updatedAccounts {

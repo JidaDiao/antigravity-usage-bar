@@ -104,7 +104,7 @@ export function MemberLeaderboard({
   useFlip(listRef, users.map((u) => u.id).join(','));
   const maxTotal = users.reduce((m, u) => Math.max(m, u.usage.total_tokens), 0);
   const hasFairShareBar =
-    (range === 'week' || range === 'cycle') &&
+    range === 'week' &&
     users.some((u) => {
       const assigned = u.pools.filter((p) => p.pool_id !== null);
       const hasUnassigned = u.pools.some((p) => p.pool_id === null && p.total_tokens > 0);
@@ -268,6 +268,11 @@ export function MemberLeaderboard({
                             {formattedUserCost && (
                               <span className="ml-1.5 text-[var(--accent)]" title="各订阅池预计 AA 合计">
                                 · {formattedUserCost}
+                              </span>
+                            )}
+                            {range === 'cycle' && singleWeeklyPool && (
+                              <span className="ml-1.5 text-[var(--muted)]">
+                                · 占整周 {formatQuotaPercent(singleWeeklyPool.weekly_quota_share, 0)}
                               </span>
                             )}
                           </div>

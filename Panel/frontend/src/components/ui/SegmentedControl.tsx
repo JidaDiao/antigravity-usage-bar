@@ -29,6 +29,7 @@ export function SegmentedControl<K extends string>({
   className = '',
 }: SegmentedControlProps<K>) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const previousValue = useRef<K | null>(null);
   const [thumb, setThumb] = useState<{ left: number; width: number } | null>(null);
   const [animate, setAnimate] = useState(false);
 
@@ -42,7 +43,13 @@ export function SegmentedControl<K extends string>({
         return;
       }
       setThumb({ left: active.offsetLeft, width: active.offsetWidth });
-      active.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+      const changed = previousValue.current !== null && previousValue.current !== value;
+      const overflowed = track.scrollWidth > track.clientWidth;
+      if (changed && overflowed) {
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        active.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+      }
+      previousValue.current = value;
     };
     measure();
     const ro = new ResizeObserver(measure);

@@ -86,7 +86,7 @@ export function OverviewHero({ data, viewMode, compact, nowMs, onToggleCompact }
       return { text: `${base} · 按自然周统计`, chip: '暂无实时周额度，按自然周一 00:00 起算', title: '' };
     }
     if (data.range.has_multiple_cycles) {
-      const poolLines = futureResets
+      const poolLines = Array.from(new Map(futureResets.map((item) => [`${item.pool}|${item.value}`, item])).values())
         .map((item) => `${item.pool}：${formatCycleDateShanghai(item.value) ?? item.value} 重置`)
         .join('\n');
       return {

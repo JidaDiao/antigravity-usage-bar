@@ -1444,13 +1444,56 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertEqual(info.st_mode & 0o777, 0o600)
     }
 
+    func testCycleSummaryDecodesBucketSegmentsAndUnassignedParticipant() throws {
+        let json = #"""
+        {
+          "ok": true,
+          "schema_version": 1,
+          "generated_at": "2026-01-01T00:00:00+08:00",
+          "timezone": "Asia/Shanghai",
+          "group_name": "Test",
+          "device_id": "dev-1",
+          "current_user_id": null,
+          "current_user_name": null,
+          "default_pool_id": 1,
+          "can_switch_pools": false,
+          "pools": [{
+            "pool_id": 1, "pool_name": "Pro", "pool_color": "indigo", "plan_type": "pro",
+            "is_current_device_pool": true, "has_weekly_quota": true, "cycle_source": "live_quota",
+            "cycle_start": "2025-12-29T00:00:00+08:00", "cycle_end": null, "cycle_reset_at": "2026-01-05T00:00:00+08:00",
+            "reset_in_seconds": 3600, "cycle_total_tokens": 10, "overall_used_fraction": 0.1,
+            "overall_remaining_fraction": 0.9, "observed_at": "2026-01-01T00:00:00+08:00", "participant_count": 1,
+            "buckets": [{
+              "bucket_id": "gemini", "label": "Gemini", "family": "gemini", "remaining_fraction": 0.9,
+              "used_fraction": 0.1, "reset_time": null, "is_expired": false, "reset_in_seconds": 3600,
+              "cycle_start": "2025-12-29T00:00:00+08:00", "cycle_reset_at": "2026-01-05T00:00:00+08:00",
+              "cycle_source": "live_quota", "cycle_tokens": 10, "estimated_full_week_tokens": 100,
+              "segments": [{"user_id": null, "user_name": "待分配设备", "user_color": "slate", "is_self": false,
+                "tokens": 10, "api_cost_usd": 0.01, "share_of_used": 1.0, "share_of_quota": 0.1}]
+            }],
+            "participants": [{"user_id": null, "user_name": "待分配设备", "user_color": "slate", "is_self": false,
+              "cycle_tokens": 10, "share_of_used": 1.0, "share_of_weekly_quota": null}]
+          }],
+          "fallback_group": null
+        }
+        """#
+        let summary = try JSONDecoder().decode(RemoteCycleSummary.self, from: Data(json.utf8))
+        let participant = try XCTUnwrap(summary.pools.first?.participants.first)
+        XCTAssertNil(participant.userID)
+        XCTAssertEqual(participant.userName, "待分配设备")
+        let segment = try XCTUnwrap(summary.pools.first?.buckets.first?.segments.first)
+        XCTAssertEqual(segment.userColor, "slate")
+        XCTAssertEqual(segment.tokens, 10)
+    }
+
     func testFetchCycleSummaryTreats404AsUnsupportedAndRejectsRedirect() async throws {
         let responses = [404, 302]
         for status in responses {
             MockRemoteSyncURLProtocol.handlerLock.withLock {
                 $0 = { request, _ in
-                    let headers = status == 302 ? ["Location": "https://other.example.com"] : nil
-                    return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!, Data())
+                let headers = status == 302 ? ["Location": "https://other.example.com"] : nil
+                let body = status == 404 ? Data(#"{"detail":"old route"}"#.utf8) : Data()
+                return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!, body)
                 }
             }
             let client = RemoteSyncClient(session: makeMockSession())
@@ -1473,6 +1516,22 @@ final class RemoteSyncTests: XCTestCase {
                     XCTAssertEqual(error, .redirectBlocked(statusCode: 302))
                 }
             }
+        }
+    }
+
+    func testFetchCycleSummaryDistinguishesUnknownDeviceFromUnsupportedRoute() async throws {
+        MockRemoteSyncURLProtocol.handlerLock.withLock {
+            $0 = { request, _ in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (response, Data(#"{"detail":"device not found"}"#.utf8))
+            }
+        }
+        let client = RemoteSyncClient(session: makeMockSession())
+        do {
+            _ = try await client.fetchCycleSummary(from: "https://panel.example.com/push", deviceID: "dev-1", token: "secret")
+            XCTFail("Expected device-not-found error")
+        } catch let error as RemoteSyncError {
+            XCTAssertEqual(error, .cycleDeviceNotFound)
         }
     }
 

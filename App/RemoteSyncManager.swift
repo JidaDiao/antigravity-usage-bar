@@ -240,15 +240,16 @@ final class RemoteSyncManager {
         config.enabled && canPush
     }
 
-    func setPanelVisible(_ visible: Bool) {
-        isPanelVisible = visible
-        if visible && stateShouldRefreshCycle {
-            refreshCycleSummary()
-        }
+    var selectedCycleStart: Date? {
+        let pool = latestCycleSummary?.pools.first { $0.poolID == selectedCyclePoolID } ?? latestCycleSummary?.selectedPool
+        return RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? "")
     }
 
-    private var stateShouldRefreshCycle: Bool {
-        latestCycleSummary == nil || cycleEndpointUnsupported || lastCycleRefreshAt == nil
+    func setPanelVisible(_ visible: Bool) {
+        isPanelVisible = visible
+        if visible {
+            refreshCycleSummary()
+        }
     }
 
     func selectCyclePool(_ poolID: Int) {
@@ -299,6 +300,12 @@ final class RemoteSyncManager {
                     self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
                 }
             } catch is CancellationError {
+            } catch RemoteSyncError.cycleDeviceNotFound {
+                self.cycleEndpointUnsupported = false
+                self.cycleSummaryError = "等待本机首次推送后获取团队本期数据"
+                if self.latestCycleSummary == nil {
+                    self.latestCycleSummary = self.cycleSummaryStore.load()
+                }
             } catch {
                 self.cycleSummaryError = error.localizedDescription
                 if self.latestCycleSummary == nil {
@@ -425,6 +432,8 @@ final class RemoteSyncManager {
         guard next != config || hasConfigLoadError else { return }
 
         let wasReady = config.enabled && canPush
+        let previousEndpoint = config.trimmedEndpointURL
+        let previousToken = config.trimmedToken
         config = next
         let isReady = next.enabled && canPush
         let becameReady = isReady && !wasReady
@@ -437,6 +446,15 @@ final class RemoteSyncManager {
             hasConfigLoadError = false
         } catch {
             lastSaveError = "配置保存失败：\(error.localizedDescription)"
+        }
+
+        if !isReady || previousEndpoint != next.trimmedEndpointURL || previousToken != next.trimmedToken {
+            latestCycleSummary = nil
+            selectedCyclePoolID = nil
+            cycleEndpointUnsupported = false
+            cycleSummaryError = nil
+            try? FileManager.default.removeItem(at: cycleSummaryStore.fileURL)
+            onCycleStartChange?(nil)
         }
 
         if !isReady {

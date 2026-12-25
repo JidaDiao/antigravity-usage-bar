@@ -32,6 +32,7 @@ actor TranscriptScanner {
     private var cache: [Transcript: CachedTranscript] = [:]
     private var previousDay: Date?
     private var previousHour: Date?
+    private var previousCycleStart: Date?
     private var previousFailures = 0
 
     init(geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini")) {
@@ -45,7 +46,8 @@ actor TranscriptScanner {
         let (sessionMetadata, metadataChanged) = metadataReader.refresh()
         var failures = discoveryFailures
         var nextCache: [Transcript: CachedTranscript] = [:]
-        var changed = metadataChanged
+        var changed = metadataChanged || cycleStart != previousCycleStart
+        previousCycleStart = cycleStart
 
         for file in files {
             guard let stamp = FileSystemProbe.regularFileStamp(at: file.url) else { continue }

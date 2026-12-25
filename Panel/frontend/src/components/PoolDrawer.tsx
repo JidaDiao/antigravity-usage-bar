@@ -34,6 +34,7 @@ import { LiveQuotaCard } from './LiveQuotaPanel';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
 import { OverlayShell } from './ui/OverlayShell';
+import { formatCycleDateShanghai } from '../lib/cycle';
 
 interface PoolDrawerProps {
   poolId: number | null;
@@ -185,7 +186,9 @@ export function PoolDrawer({
                 <p className="text-[12px] text-[var(--muted)] truncate">
                   {detail.pool.primary_account_email ? `主号 ${detail.pool.primary_account_email}` : '未指定主账号'}
                   {' · '}
-                  {detail.range.from} ~ {detail.range.to}
+                  {range === 'cycle'
+                    ? `${formatCycleDateShanghai(detail.range.from) ?? detail.range.from} ~ ${formatCycleDateShanghai(detail.range.to) ?? detail.range.to}`
+                    : `${detail.range.from} ~ ${detail.range.to}`}
                 </p>
               </div>
             </div>
