@@ -530,17 +530,17 @@ struct TrendBars: View {
     var body: some View {
         let buckets = chart.buckets
         let peak = buckets.map(\.subtotal.tokens.total.asDouble).max() ?? 0
-        let top = Self.niceMax(peak * 1.06)
+        let axisScale = UsageChartAxisScale.resolve(peak: peak)
 
         VStack(spacing: 4) {
             GeometryReader { geometry in
                 let plotWidth = max(1, geometry.size.width - axisWidth)
                 ZStack(alignment: .topLeading) {
-                    gridLine(y: 0, label: TokenFormatter.compactAxis(top), plotWidth: plotWidth)
-                    gridLine(y: plotHeight / 2, label: TokenFormatter.compactAxis(top / 2), plotWidth: plotWidth)
+                    gridLine(y: 0, label: axisScale.topLabel, plotWidth: plotWidth)
+                    gridLine(y: plotHeight / 2, label: axisScale.midLabel, plotWidth: plotWidth)
                     HStack(alignment: .bottom, spacing: Self.gap(for: buckets.count)) {
                         ForEach(Array(buckets.enumerated()), id: \.element.id) { index, bucket in
-                            bar(bucket, index: index, top: top)
+                            bar(bucket, index: index, top: axisScale.top)
                         }
                     }
                     .frame(width: plotWidth, height: plotHeight, alignment: .bottom)
@@ -608,12 +608,14 @@ struct TrendBars: View {
             }
             .stroke(palette.line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
-            Text(label)
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundStyle(palette.faint)
-                .frame(width: axisWidth - 4, alignment: .trailing)
-                .position(x: plotWidth + 4 + (axisWidth - 4) / 2, y: y)
+            if !label.isEmpty {
+                Text(label)
+                    .font(.system(size: 10))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.faint)
+                    .frame(width: axisWidth - 4, alignment: .trailing)
+                    .position(x: plotWidth + 4 + (axisWidth - 4) / 2, y: y)
+            }
         }
     }
 
@@ -651,14 +653,6 @@ struct TrendBars: View {
             try? await Task.sleep(for: .seconds(1.3))
             stagger = 0
         }
-    }
-
-    static func niceMax(_ peak: Double) -> Double {
-        guard peak > 0, peak.isFinite else { return 1 }
-        let exponent = pow(10, floor(log10(peak)))
-        let mantissa = peak / exponent
-        let step = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].first { mantissa <= $0 } ?? 10
-        return step * exponent
     }
 
     static func gap(for count: Int) -> CGFloat {

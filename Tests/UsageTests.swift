@@ -201,6 +201,45 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(TokenFormatter.compactAxis(.nan), "0")
     }
 
+    func testChartAxisScaleOmitsEmptyLabelsAndAvoidsDuplicateSmallTicks() {
+        for invalid in [0.0, -5.0, .nan, .infinity] {
+            let scale = UsageChartAxisScale.resolve(peak: invalid)
+            XCTAssertEqual(scale.top, 0)
+            XCTAssertEqual(scale.topLabel, "")
+            XCTAssertEqual(scale.midLabel, "")
+        }
+
+        let tiny = UsageChartAxisScale.resolve(peak: 1)
+        XCTAssertEqual(tiny.top, 2)
+        XCTAssertEqual(tiny.topLabel, "2")
+        XCTAssertEqual(tiny.midLabel, "1")
+
+        let small = UsageChartAxisScale.resolve(peak: 4)
+        XCTAssertEqual(small.top, 6)
+        XCTAssertEqual(small.topLabel, "6")
+        XCTAssertEqual(small.midLabel, "3")
+
+        let teens = UsageChartAxisScale.resolve(peak: 14)
+        XCTAssertEqual(teens.top, 16)
+        XCTAssertEqual(teens.topLabel, "16")
+        XCTAssertEqual(teens.midLabel, "8")
+
+        let large = UsageChartAxisScale.resolve(peak: 14_509_447)
+        XCTAssertEqual(large.top, 20_000_000)
+        XCTAssertEqual(large.topLabel, "20M")
+        XCTAssertEqual(large.midLabel, "10M")
+
+        // Sweep small integer peaks and every order of magnitude to ensure top/mid labels never collide.
+        let samples: [Double] = (1...120).map(Double.init) + [500, 999, 1_000, 2_500, 12_345, 999_960, 5_000_000, 1_500_000_000]
+        for peak in samples {
+            let scale = UsageChartAxisScale.resolve(peak: peak)
+            XCTAssertGreaterThanOrEqual(scale.top, peak, "top should cover peak \(peak)")
+            XCTAssertFalse(scale.topLabel.isEmpty, "topLabel should be non-empty for peak \(peak)")
+            XCTAssertFalse(scale.midLabel.isEmpty, "midLabel should be non-empty for peak \(peak)")
+            XCTAssertNotEqual(scale.topLabel, scale.midLabel, "topLabel and midLabel collided for peak \(peak)")
+        }
+    }
+
     func testTranscriptParserExtractsToolCallsStepIndexAndUserInputs() {
         let lines = [
             #"{"type":"USER_INPUT","step_index":0,"created_at":"2026-01-01T16:10:00Z","input_tokens":999}"#,

@@ -441,6 +441,42 @@ struct UsageChart: Equatable, Sendable {
     static let empty = UsageChart(unit: .day, buckets: [])
 }
 
+struct UsageChartAxisScale: Equatable, Sendable {
+    let top: Double
+    let topLabel: String
+    let midLabel: String
+
+    /// Computes clean top/mid Y-axis bounds and labels for integer token counts.
+    /// Empty charts omit numeric labels instead of showing misleading `1` / `1`, and small positive
+    /// peaks snap to even integers so `top` and `top / 2` never round to the same label.
+    static func resolve(peak: Double) -> UsageChartAxisScale {
+        guard peak > 0, peak.isFinite else {
+            return UsageChartAxisScale(top: 0, topLabel: "", midLabel: "")
+        }
+        let padded = peak * 1.06
+        let top = niceMax(padded.isFinite ? padded : peak)
+        let topLabel = TokenFormatter.compactAxis(top)
+        let rawMidLabel = TokenFormatter.compactAxis(top / 2)
+        let midLabel = rawMidLabel == topLabel ? "" : rawMidLabel
+        return UsageChartAxisScale(top: top, topLabel: topLabel, midLabel: midLabel)
+    }
+
+    static func niceMax(_ value: Double) -> Double {
+        guard value > 0, value.isFinite else { return 0 }
+        if value < 10 {
+            return [2.0, 4.0, 6.0, 8.0, 10.0].first { value <= $0 } ?? 10.0
+        }
+        if value < 100 {
+            return [10.0, 12.0, 16.0, 20.0, 24.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0].first { value <= $0 } ?? 100.0
+        }
+        let exponent = pow(10, floor(log10(value)))
+        let mantissa = value / exponent
+        let step = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].first { mantissa <= $0 } ?? 10.0
+        let scaled = step * exponent
+        return scaled.isFinite ? scaled : value
+    }
+}
+
 extension UsageReport {
     /// Beyond this many days the "all" range switches to weekly bars so each bar stays readable.
     static let maxDailyChartBuckets = 45
