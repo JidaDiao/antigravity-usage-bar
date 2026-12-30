@@ -164,7 +164,7 @@ final class RemoteSyncManager {
 
     var refreshBeforePush: (@MainActor (_ forceAccount: Bool) async -> Void)?
     var usageProvider: (@MainActor (_ now: Date) async -> RemoteUsageData)?
-    var onCycleStartChange: (@MainActor (_ start: Date?) -> Void)?
+    var onCycleChange: (@MainActor () -> Void)?
 
     private(set) var config: RemoteSyncConfig
     private(set) var phase: RemoteSyncPhase = .idle
@@ -218,7 +218,8 @@ final class RemoteSyncManager {
         self.lastPersistedAccountTimestamp = loaded.config.accountObservedAt
         self.latestPolicy = policyStore.load()
         self.guardStatus = guardInstaller.loadStatus()
-        self.latestCycleSummary = cycleSummaryStore.load()
+        let cached = cycleSummaryStore.load()
+        self.latestCycleSummary = cached?.deviceID == loaded.config.deviceID ? cached : nil
         self.selectedCyclePoolID = self.latestCycleSummary?.selectedPool?.poolID
     }
 
@@ -240,9 +241,15 @@ final class RemoteSyncManager {
         config.enabled && canPush
     }
 
-    var selectedCycleStart: Date? {
-        let pool = latestCycleSummary?.pools.first { $0.poolID == selectedCyclePoolID } ?? latestCycleSummary?.selectedPool
-        return RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? "")
+    var selectedCyclePool: RemoteCyclePool? {
+        guard shouldPreferCycle, let summary = latestCycleSummary, summary.ok else { return nil }
+        return summary.pools.first { $0.poolID == selectedCyclePoolID } ?? summary.selectedPool
+    }
+
+    func cycleWindows(at now: Date) -> LocalCycleWindows? {
+        guard let pool = selectedCyclePool else { return nil }
+        let generated = latestCycleSummary.flatMap { RemoteSyncDateFormatting.parseISO8601($0.generatedAt) }
+        return LocalCycleWindows(pool: pool, now: now, generatedAt: generated)
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -255,8 +262,7 @@ final class RemoteSyncManager {
     func selectCyclePool(_ poolID: Int) {
         guard latestCycleSummary?.pools.contains(where: { $0.poolID == poolID }) == true else { return }
         selectedCyclePoolID = poolID
-        let pool = latestCycleSummary?.pools.first { $0.poolID == poolID }
-        onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
+        onCycleChange?()
     }
 
     func refreshCycleSummary(force: Bool = false) {
@@ -272,8 +278,11 @@ final class RemoteSyncManager {
         cycleRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isRefreshingCycleSummary = false
-                self.cycleRefreshTask = nil
+                if !Task.isCancelled {
+                    self.isRefreshingCycleSummary = false
+                    self.cycleRefreshTask = nil
+                    self.onCycleChange?()
+                }
             }
             do {
                 let summary = try await self.client.fetchCycleSummary(
@@ -281,6 +290,7 @@ final class RemoteSyncManager {
                     deviceID: self.config.deviceID,
                     token: self.config.trimmedToken
                 )
+                try Task.checkCancellation()
                 if let summary {
                     self.latestCycleSummary = summary
                     self.selectedCyclePoolID = summary.pools.first(where: { $0.poolID == self.selectedCyclePoolID })?.poolID
@@ -289,32 +299,27 @@ final class RemoteSyncManager {
                     try? self.cycleSummaryStore.save(summary)
                     self.cycleEndpointUnsupported = false
                     self.cycleSummaryError = nil
-                    let pool = summary.pools.first { $0.poolID == self.selectedCyclePoolID } ?? summary.selectedPool
-                    self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
                 } else {
                     self.cycleEndpointUnsupported = true
                     self.cycleSummaryError = nil
-                    let cached = self.latestCycleSummary ?? self.cycleSummaryStore.load()
-                    self.latestCycleSummary = cached
-                    let pool = cached?.selectedPool
-                    self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
                 }
             } catch is CancellationError {
             } catch RemoteSyncError.cycleDeviceNotFound {
+                guard !Task.isCancelled else { return }
                 self.cycleEndpointUnsupported = false
                 self.cycleSummaryError = "等待本机首次推送后获取团队本期数据"
-                if self.latestCycleSummary == nil {
-                    self.latestCycleSummary = self.cycleSummaryStore.load()
-                }
             } catch {
+                guard !Task.isCancelled else { return }
                 self.cycleSummaryError = error.localizedDescription
-                if self.latestCycleSummary == nil {
-                    self.latestCycleSummary = self.cycleSummaryStore.load()
-                }
-                let pool = self.latestCycleSummary?.selectedPool
-                self.onCycleStartChange?(RemoteSyncDateFormatting.parseISO8601(pool?.cycleStart ?? ""))
             }
         }
+    }
+
+    private func cancelCycleRefresh() {
+        cycleRefreshTask?.cancel()
+        cycleRefreshTask = nil
+        lastCycleRefreshAt = nil
+        isRefreshingCycleSummary = false
     }
 
     var isPushing: Bool {
@@ -388,8 +393,7 @@ final class RemoteSyncManager {
         activePushStartedAt = nil
         activePolicyRefreshTask?.cancel()
         activePolicyRefreshTask = nil
-        cycleRefreshTask?.cancel()
-        cycleRefreshTask = nil
+        cancelCycleRefresh()
         guardMessageClearTask?.cancel()
         guardMessageClearTask = nil
     }
@@ -432,6 +436,7 @@ final class RemoteSyncManager {
         guard next != config || hasConfigLoadError else { return }
 
         let wasReady = config.enabled && canPush
+        let previousDevice = config.deviceID
         let previousEndpoint = config.trimmedEndpointURL
         let previousToken = config.trimmedToken
         config = next
@@ -448,13 +453,16 @@ final class RemoteSyncManager {
             lastSaveError = "配置保存失败：\(error.localizedDescription)"
         }
 
-        if !isReady || previousEndpoint != next.trimmedEndpointURL || previousToken != next.trimmedToken {
+        if !isReady || previousDevice != next.deviceID || previousEndpoint != next.trimmedEndpointURL || previousToken != next.trimmedToken {
+            cancelCycleRefresh()
             latestCycleSummary = nil
             selectedCyclePoolID = nil
             cycleEndpointUnsupported = false
             cycleSummaryError = nil
             try? FileManager.default.removeItem(at: cycleSummaryStore.fileURL)
-            onCycleStartChange?(nil)
+            onCycleChange?()
+        } else if becameReady {
+            onCycleChange?()
         }
 
         if !isReady {

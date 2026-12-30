@@ -8,7 +8,7 @@ import SystemConfiguration
 enum RemoteSyncProtocol {
     static let schemaVersion = 1
     static let timezoneIdentifier = "Asia/Shanghai"
-    static let hourlyWindowHours = 48
+    static let hourlyWindowHours = 192
     static let dailyWindowDays = 90
     static let requestTimeoutSeconds: TimeInterval = 10
     static let maxErrorBodyBytes = 16_384
@@ -79,14 +79,54 @@ enum RemoteSyncProtocol {
     }
 }
 
+enum CycleState: String, Codable, Sendable {
+    case active, exhausted
+    case resetIdle = "reset_idle"
+    case calendarWeek = "calendar_week"
+}
+
+struct RemoteCyclePrevious: Codable, Equatable, Sendable {
+    let cycleStart: String?
+    let cycleEnd: String?
+    let cycleTokens: Int?
+    let cycleAPICostUSD: Double?
+    let usedFraction: Double?
+    let exhaustedAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case cycleStart = "cycle_start"
+        case cycleEnd = "cycle_end"
+        case cycleTokens = "cycle_tokens"
+        case cycleAPICostUSD = "cycle_api_cost_usd"
+        case usedFraction = "used_fraction"
+        case exhaustedAt = "exhausted_at"
+    }
+}
+
+struct RemoteCycleParticipantFamily: Codable, Equatable, Sendable {
+    let tokens: Int
+    let apiCostUSD: Double
+    let shareOfUsed: Double
+    let shareOfQuota: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case tokens
+        case apiCostUSD = "api_cost_usd"
+        case shareOfUsed = "share_of_used"
+        case shareOfQuota = "share_of_quota"
+    }
+}
+
 struct RemoteCycleParticipant: Codable, Equatable, Sendable, Identifiable {
     let userID: Int?
     let userName: String
     let userColor: String?
     let isSelf: Bool
-    let cycleTokens: Int
-    let shareOfUsed: Double
+    var cycleTokens: Int
+    var shareOfUsed: Double
     let shareOfWeeklyQuota: Double?
+    let cycleAPICostUSD: Double?
+    var byFamily: [String: RemoteCycleParticipantFamily]
 
     var id: String { userID.map(String.init) ?? "unassigned:\(userName):\(userColor ?? "slate")" }
 
@@ -98,6 +138,21 @@ struct RemoteCycleParticipant: Codable, Equatable, Sendable, Identifiable {
         case cycleTokens = "cycle_tokens"
         case shareOfUsed = "share_of_used"
         case shareOfWeeklyQuota = "share_of_weekly_quota"
+        case cycleAPICostUSD = "cycle_api_cost_usd"
+        case byFamily = "by_family"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        userID = try values.decodeIfPresent(Int.self, forKey: .userID)
+        userName = try values.decode(String.self, forKey: .userName)
+        userColor = try values.decodeIfPresent(String.self, forKey: .userColor)
+        isSelf = try values.decodeIfPresent(Bool.self, forKey: .isSelf) ?? false
+        cycleTokens = try values.decode(Int.self, forKey: .cycleTokens)
+        shareOfUsed = try values.decode(Double.self, forKey: .shareOfUsed)
+        shareOfWeeklyQuota = try values.decodeIfPresent(Double.self, forKey: .shareOfWeeklyQuota)
+        cycleAPICostUSD = try values.decodeIfPresent(Double.self, forKey: .cycleAPICostUSD)
+        byFamily = try values.decodeIfPresent([String: RemoteCycleParticipantFamily].self, forKey: .byFamily) ?? [:]
     }
 }
 
@@ -116,6 +171,13 @@ struct RemoteCycleBucket: Codable, Equatable, Sendable, Identifiable {
     let cycleTokens: Int?
     let estimatedFullWeekTokens: Int?
     let segments: [RemoteCycleBucketSegment]
+    let cycleAPICostUSD: Double?
+    let estimatedFullWeekAPICostUSD: Double?
+    let lowConfidence: Bool
+    let cycleState: String?
+    let isExhausted: Bool
+    let exhaustedAt: String?
+    let previousCycle: RemoteCyclePrevious?
 
     var id: String { bucketID }
 
@@ -134,6 +196,38 @@ struct RemoteCycleBucket: Codable, Equatable, Sendable, Identifiable {
         case cycleTokens = "cycle_tokens"
         case estimatedFullWeekTokens = "estimated_full_week_tokens"
         case segments
+        case cycleAPICostUSD = "cycle_api_cost_usd"
+        case estimatedFullWeekAPICostUSD = "estimated_full_week_api_cost_usd"
+        case lowConfidence = "low_confidence"
+        case cycleState = "cycle_state"
+        case isExhausted = "is_exhausted"
+        case exhaustedAt = "exhausted_at"
+        case previousCycle = "previous_cycle"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        bucketID = try values.decode(String.self, forKey: .bucketID)
+        label = try values.decode(String.self, forKey: .label)
+        family = try values.decode(String.self, forKey: .family)
+        remainingFraction = try values.decodeIfPresent(Double.self, forKey: .remainingFraction)
+        usedFraction = try values.decodeIfPresent(Double.self, forKey: .usedFraction)
+        resetTime = try values.decodeIfPresent(String.self, forKey: .resetTime)
+        isExpired = try values.decodeIfPresent(Bool.self, forKey: .isExpired) ?? false
+        resetInSeconds = try values.decodeIfPresent(Int.self, forKey: .resetInSeconds)
+        cycleStart = try values.decodeIfPresent(String.self, forKey: .cycleStart)
+        cycleResetAt = try values.decodeIfPresent(String.self, forKey: .cycleResetAt)
+        cycleSource = try values.decodeIfPresent(String.self, forKey: .cycleSource)
+        cycleTokens = try values.decodeIfPresent(Int.self, forKey: .cycleTokens)
+        estimatedFullWeekTokens = try values.decodeIfPresent(Int.self, forKey: .estimatedFullWeekTokens)
+        segments = try values.decodeIfPresent([RemoteCycleBucketSegment].self, forKey: .segments) ?? []
+        cycleAPICostUSD = try values.decodeIfPresent(Double.self, forKey: .cycleAPICostUSD)
+        estimatedFullWeekAPICostUSD = try values.decodeIfPresent(Double.self, forKey: .estimatedFullWeekAPICostUSD)
+        lowConfidence = try values.decodeIfPresent(Bool.self, forKey: .lowConfidence) ?? false
+        cycleState = try values.decodeIfPresent(String.self, forKey: .cycleState)
+        isExhausted = try values.decodeIfPresent(Bool.self, forKey: .isExhausted) ?? false
+        exhaustedAt = try values.decodeIfPresent(String.self, forKey: .exhaustedAt)
+        previousCycle = try values.decodeIfPresent(RemoteCyclePrevious.self, forKey: .previousCycle)
     }
 }
 
@@ -180,6 +274,11 @@ struct RemoteCyclePool: Codable, Equatable, Sendable, Identifiable {
     let participantCount: Int
     let buckets: [RemoteCycleBucket]
     let participants: [RemoteCycleParticipant]
+    let cycleAPICostUSD: Double?
+    let estimatedFullWeekAPICostUSD: Double?
+    let lowConfidence: Bool
+    let estimatedFullWeekTokens: Int?
+    let isPartialEstimate: Bool
 
     var id: Int { poolID }
 
@@ -202,6 +301,38 @@ struct RemoteCyclePool: Codable, Equatable, Sendable, Identifiable {
         case participantCount = "participant_count"
         case buckets
         case participants
+        case cycleAPICostUSD = "cycle_api_cost_usd"
+        case estimatedFullWeekAPICostUSD = "estimated_full_week_api_cost_usd"
+        case lowConfidence = "low_confidence"
+        case estimatedFullWeekTokens = "estimated_full_week_tokens"
+        case isPartialEstimate = "is_partial_estimate"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        poolID = try values.decode(Int.self, forKey: .poolID)
+        poolName = try values.decode(String.self, forKey: .poolName)
+        poolColor = try values.decodeIfPresent(String.self, forKey: .poolColor)
+        planType = try values.decodeIfPresent(String.self, forKey: .planType)
+        isCurrentDevicePool = try values.decodeIfPresent(Bool.self, forKey: .isCurrentDevicePool) ?? false
+        hasWeeklyQuota = try values.decodeIfPresent(Bool.self, forKey: .hasWeeklyQuota) ?? false
+        cycleSource = try values.decodeIfPresent(String.self, forKey: .cycleSource)
+        cycleStart = try values.decodeIfPresent(String.self, forKey: .cycleStart)
+        cycleEnd = try values.decodeIfPresent(String.self, forKey: .cycleEnd)
+        cycleResetAt = try values.decodeIfPresent(String.self, forKey: .cycleResetAt)
+        resetInSeconds = try values.decodeIfPresent(Int.self, forKey: .resetInSeconds)
+        cycleTotalTokens = try values.decode(Int.self, forKey: .cycleTotalTokens)
+        overallUsedFraction = try values.decodeIfPresent(Double.self, forKey: .overallUsedFraction)
+        overallRemainingFraction = try values.decodeIfPresent(Double.self, forKey: .overallRemainingFraction)
+        observedAt = try values.decodeIfPresent(String.self, forKey: .observedAt)
+        participantCount = try values.decode(Int.self, forKey: .participantCount)
+        buckets = try values.decodeIfPresent([RemoteCycleBucket].self, forKey: .buckets) ?? []
+        participants = try values.decodeIfPresent([RemoteCycleParticipant].self, forKey: .participants) ?? []
+        cycleAPICostUSD = try values.decodeIfPresent(Double.self, forKey: .cycleAPICostUSD)
+        estimatedFullWeekAPICostUSD = try values.decodeIfPresent(Double.self, forKey: .estimatedFullWeekAPICostUSD)
+        lowConfidence = try values.decodeIfPresent(Bool.self, forKey: .lowConfidence) ?? false
+        estimatedFullWeekTokens = try values.decodeIfPresent(Int.self, forKey: .estimatedFullWeekTokens)
+        isPartialEstimate = try values.decodeIfPresent(Bool.self, forKey: .isPartialEstimate) ?? false
     }
 }
 
@@ -279,39 +410,69 @@ struct CycleSummaryStore: Sendable {
     }
 }
 
-struct LocalCycleWindow: Equatable, Sendable {
-    let start: Date
-    let resetAt: Date?
-    let source: String
-}
-
-extension AppAccountIdentity {
-    static func weeklyCycleWindow(
-        accounts: [AppAccountIdentity],
-        now: Date,
-        calendar: Calendar = UsageCalendar.shanghai
-    ) -> LocalCycleWindow {
-        let weeklyResets = accounts
-            .flatMap { $0.quota?.buckets ?? [] }
-            .filter { $0.window.lowercased() == "weekly" || $0.window.lowercased() == "week" }
-            .compactMap { RemoteSyncDateFormatting.parseISO8601($0.resetTime ?? "") }
-            .sorted()
-        if let reset = weeklyResets.first(where: { $0 > now }) {
-            return LocalCycleWindow(start: min(reset.addingTimeInterval(-7 * 86_400), now), resetAt: reset, source: "live_quota")
-        }
-        if let reset = weeklyResets.reversed().first, reset <= now, now.timeIntervalSince(reset) < 7 * 86_400 {
-            return LocalCycleWindow(start: reset, resetAt: reset.addingTimeInterval(7 * 86_400), source: "live_quota")
-        }
-        let start = UsageCalendar.startOfISOWeek(for: now)
-        return LocalCycleWindow(start: start, resetAt: nil, source: "calendar_week")
+extension RemoteCycleBucket {
+    var resetDate: Date? {
+        resetTime.flatMap(RemoteSyncDateFormatting.parseISO8601)
+            ?? cycleResetAt.flatMap(RemoteSyncDateFormatting.parseISO8601)
     }
 
-    static func weeklyCycleStart(
-        accounts: [AppAccountIdentity],
-        now: Date,
-        calendar: Calendar = UsageCalendar.shanghai
-    ) -> Date {
-        weeklyCycleWindow(accounts: accounts, now: now, calendar: calendar).start
+    func state(at now: Date) -> CycleState {
+        let explicit = cycleState.flatMap(CycleState.init(rawValue:))
+        if explicit == .calendarWeek || (explicit == nil && cycleSource == "calendar_week") {
+            return .calendarWeek
+        }
+        if let resetDate, now >= resetDate { return .resetIdle }
+        if let explicit { return explicit }
+        if isExpired || (resetDate == nil && (remainingFraction ?? 0) >= 0.9999) { return .resetIdle }
+        return isExhausted || remainingFraction == 0 ? .exhausted : .active
+    }
+
+    func previous(at now: Date) -> RemoteCyclePrevious? {
+        guard state(at: now) == .resetIdle, let resetDate, now >= resetDate,
+              cycleState != CycleState.resetIdle.rawValue else { return previousCycle }
+        return RemoteCyclePrevious(
+            cycleStart: cycleStart, cycleEnd: resetTime ?? cycleResetAt,
+            cycleTokens: cycleTokens, cycleAPICostUSD: cycleAPICostUSD,
+            usedFraction: usedFraction, exhaustedAt: exhaustedAt
+        )
+    }
+}
+
+/// Reconcile a cached summary at the reset boundary, including old servers that
+/// returned member segments without by_family. Preserve unbucketed usage.
+extension RemoteCyclePool {
+    func currentUsage(at now: Date) -> (total: Int, members: [RemoteCycleParticipant]) {
+        let expired = buckets.isEmpty && cycleSource == "live_quota"
+            && (cycleResetAt.flatMap(RemoteSyncDateFormatting.parseISO8601).map { $0 <= now } ?? false)
+        var total = expired ? 0 : cycleTotalTokens
+        var members = participants
+        for bucket in buckets {
+            let isIdle = bucket.state(at: now) == .resetIdle
+            var removed = 0
+            for index in members.indices {
+                let id = members[index].userID
+                if members[index].byFamily[bucket.family] == nil,
+                   let segment = bucket.segments.first(where: { $0.userID == id }) {
+                    members[index].byFamily[bucket.family] = RemoteCycleParticipantFamily(
+                        tokens: segment.tokens, apiCostUSD: segment.apiCostUSD,
+                        shareOfUsed: segment.shareOfUsed, shareOfQuota: segment.shareOfQuota
+                    )
+                }
+                if isIdle {
+                    let stale = members[index].byFamily.removeValue(forKey: bucket.family)?.tokens ?? 0
+                    members[index].cycleTokens = max(0, members[index].cycleTokens - stale)
+                    removed += stale
+                }
+            }
+            if isIdle { total = max(0, total - (bucket.cycleTokens ?? removed)) }
+        }
+        if total != cycleTotalTokens {
+            for index in members.indices {
+                if total == 0 { members[index].cycleTokens = 0 }
+                members[index].shareOfUsed = total > 0 ? Double(members[index].cycleTokens) / Double(total) : 0
+            }
+        }
+        return (total, members)
     }
 }
 

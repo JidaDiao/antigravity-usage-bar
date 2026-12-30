@@ -6,17 +6,7 @@ struct CycleSummaryCard: View {
     let onOpenRemoteSettings: (() -> Void)?
 
     @Environment(\.palette) private var palette
-    @State private var showAllMembers = false
-    @State private var expandedBuckets = false
-
     private var summary: RemoteCycleSummary? { remoteSync.latestCycleSummary }
-    private var selectedPool: RemoteCyclePool? {
-        guard let summary else { return nil }
-        if let id = remoteSync.selectedCyclePoolID {
-            return summary.pools.first { $0.poolID == id }
-        }
-        return summary.selectedPool
-    }
 
     var body: some View {
         if !remoteSync.shouldPreferCycle {
@@ -26,10 +16,13 @@ struct CycleSummaryCard: View {
                         .buttonStyle(PanelTextButtonStyle())
                         .padding(.trailing, 10)
                 }
-        } else if let pool = selectedPool {
-            cachedContent(poolCard(pool), resetAt: pool.cycleResetAt)
+        } else if let pool = remoteSync.selectedCyclePool {
+            let expired = pool.buckets.isEmpty
+                ? isPast(pool.cycleResetAt)
+                : pool.buckets.allSatisfy { $0.resetDate.map { $0 <= now } ?? false }
+            cachedContent(poolCard(pool), expired: expired)
         } else if let fallback = summary?.fallbackGroup {
-            cachedContent(fallbackCard(fallback), resetAt: fallback.cycleResetAt)
+            cachedContent(fallbackCard(fallback), expired: isPast(fallback.cycleResetAt))
         } else if remoteSync.isRefreshingCycleSummary {
             statusCard(symbol: "arrow.triangle.2.circlepath", tint: palette.accent, title: "正在获取团队本期数据", detail: nil)
                 .frame(minHeight: 96)
@@ -46,29 +39,35 @@ struct CycleSummaryCard: View {
 
     @ViewBuilder
     private func poolCard(_ pool: RemoteCyclePool) -> some View {
+        let buckets = pool.buckets.sorted { $0.group.order < $1.group.order }
+        let usage = pool.currentUsage(at: now)
+        let single = buckets.count == 1 ? buckets.first : nil
+        let reset = single?.resetTime ?? single?.cycleResetAt ?? pool.cycleResetAt
+        let legacyExpired = buckets.isEmpty && pool.cycleSource == "live_quota" && isPast(reset)
+        let projected = legacyExpired || (single?.state(at: now) == .resetIdle && isPast(reset))
         VStack(alignment: .leading, spacing: 0) {
             header(
                 title: pool.poolName,
                 color: palette.memberColor(for: pool.poolColor),
                 plan: planLabel(pool.planType),
-                resetAt: effectiveResetAt(for: pool),
-                source: pool.cycleSource,
+                resetAt: buckets.count > 1 || isPast(reset) ? nil : reset,
+                source: buckets.count > 1 ? nil : single?.cycleSource ?? pool.cycleSource,
                 canSwitch: summary?.canSwitchPools == true && (summary?.pools.count ?? 0) > 1,
                 pools: summary?.pools ?? []
             )
             summaryBlock(
-                total: pool.cycleTotalTokens,
+                total: usage.total,
                 participantCount: pool.participantCount,
-                cycleStart: pool.cycleStart,
-                cycleEnd: pool.cycleEnd,
-                resetAt: pool.cycleResetAt,
+                cycleStart: projected ? reset : single?.cycleStart ?? pool.cycleStart,
+                cycleEnd: projected ? nil : pool.cycleEnd,
+                resetAt: projected ? nil : reset,
                 source: pool.cycleSource,
-                hasWeeklyQuota: pool.hasWeeklyQuota,
-                usedFraction: pool.overallUsedFraction,
-                remainingFraction: pool.overallRemainingFraction,
-                buckets: pool.buckets
+                usedFraction: legacyExpired ? nil : pool.overallUsedFraction,
+                remainingFraction: legacyExpired ? nil : pool.overallRemainingFraction,
+                buckets: buckets
             )
-            memberBlock(pool.participants, total: pool.cycleTotalTokens)
+            CycleMembers(participants: usage.members, buckets: buckets, now: now)
+                .id(pool.poolID)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -87,7 +86,6 @@ struct CycleSummaryCard: View {
                 cycleEnd: group.cycleEnd,
                 resetAt: group.cycleResetAt,
                 source: group.cycleSource,
-                hasWeeklyQuota: false,
                 usedFraction: nil,
                 remainingFraction: nil,
                 buckets: []
@@ -96,7 +94,7 @@ struct CycleSummaryCard: View {
                 .font(.system(size: 11))
                 .foregroundStyle(palette.faint)
                 .padding(.top, 5)
-            memberBlock(group.participants, total: group.cycleTotalTokens)
+            CycleMembers(participants: group.participants, buckets: [], now: now)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -105,7 +103,7 @@ struct CycleSummaryCard: View {
 
     private func header(title: String, color: Color, plan: String?, resetAt: String?, source: String?, canSwitch: Bool, pools: [RemoteCyclePool]) -> some View {
         HStack(spacing: 6) {
-            if canSwitch, let pools = summary?.pools {
+            if canSwitch {
                 Menu {
                     ForEach(pools) { pool in
                         Button {
@@ -127,7 +125,8 @@ struct CycleSummaryCard: View {
                     .foregroundStyle(palette.foreground)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .menuIndicator(.hidden)
+                .lineLimit(1)
             } else {
                 Circle().fill(color).frame(width: 8, height: 8)
                 Text(title)
@@ -137,14 +136,14 @@ struct CycleSummaryCard: View {
             }
             if let plan { TagLabel(text: plan) }
             Spacer(minLength: 6)
-            if let source, source == "live_quota", let resetAt, let reset = RemoteSyncDateFormatting.parseISO8601(resetAt) {
+            if source != "calendar_week", let resetAt, let reset = RemoteSyncDateFormatting.parseISO8601(resetAt) {
                 Text("\(formatResetCountdown(reset.timeIntervalSince(now)))后重置")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.muted)
                     .monospacedDigit()
                     .lineLimit(1)
                     .help("重置时间 \(shortDate(reset))")
-            } else {
+            } else if source == "calendar_week" {
                 Text("按自然周")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.muted)
@@ -160,25 +159,18 @@ struct CycleSummaryCard: View {
             }
             .buttonStyle(PanelIconButtonStyle(size: 22))
             .disabled(remoteSync.isRefreshingCycleSummary)
+            .accessibilityLabel("刷新团队本期数据")
             .help("刷新团队本期数据  ⌘R")
         }
         .frame(height: 22)
     }
 
-    private func effectiveResetAt(for pool: RemoteCyclePool) -> String? {
-        if let reset = pool.cycleResetAt { return reset }
-        guard pool.cycleSource == "live_quota" else { return nil }
-        let candidates: [(Date, String)] = pool.buckets.compactMap { bucket in
-            guard let reset = bucket.cycleResetAt,
-                  let date = RemoteSyncDateFormatting.parseISO8601(reset), date > now else { return nil }
-            return (date, reset)
-        }
-        return candidates.min(by: { $0.0 < $1.0 })?.1
+    private func isPast(_ text: String?) -> Bool {
+        text.flatMap(RemoteSyncDateFormatting.parseISO8601).map { $0 <= now } ?? false
     }
 
-    private func cachedContent<Content: View>(_ content: Content, resetAt: String?) -> some View {
+    private func cachedContent<Content: View>(_ content: Content, expired: Bool) -> some View {
         let cachedAt = summary.flatMap { RemoteSyncDateFormatting.parseISO8601($0.generatedAt) }
-        let expired = resetAt.flatMap(RemoteSyncDateFormatting.parseISO8601).map { $0 < now } ?? false
         return VStack(alignment: .leading, spacing: 0) {
             if remoteSync.cycleSummaryError != nil {
                 Text(expired ? "上期数据（已重置）" : "离线 · 数据更新于 \(cachedAt.map { shortClock($0) } ?? "未知")")
@@ -202,7 +194,6 @@ struct CycleSummaryCard: View {
         cycleEnd: String?,
         resetAt: String?,
         source: String?,
-        hasWeeklyQuota: Bool,
         usedFraction: Double?,
         remainingFraction: Double?,
         buckets: [RemoteCycleBucket]
@@ -223,7 +214,12 @@ struct CycleSummaryCard: View {
                 .foregroundStyle(palette.muted)
         }
         .padding(.top, 10)
-        if let source, source == "calendar_week" {
+        if buckets.count > 1 {
+            Text("按模型族独立计周期")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.secondary)
+                .padding(.top, 4)
+        } else if source == "calendar_week" {
             Text("暂无周额度数据 · 按自然周一 00:00 起算")
                 .font(.system(size: 11.5))
                 .foregroundStyle(palette.faint)
@@ -235,125 +231,20 @@ struct CycleSummaryCard: View {
                 .monospacedDigit()
                 .padding(.top, 4)
         }
-        if hasWeeklyQuota, let usedFraction, let remainingFraction {
-            quotaBar(used: usedFraction, remaining: remainingFraction, participantCount: participantCount, buckets: buckets)
+        if !buckets.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(buckets) { bucket in
+                    CycleFamilyBlock(bucket: bucket, participantCount: participantCount, now: now)
+                }
+            }
+            .padding(.top, 10)
+        } else if let usedFraction {
+            let remaining = remainingFraction ?? 1 - usedFraction
+            Text("周额度 · 已用 \(formatPercent(usedFraction)) · 剩 \(formatPercent(remaining))")
+                .font(.system(size: 11.5)).foregroundStyle(palette.muted)
                 .padding(.top, 10)
-        }
-        if buckets.count > 1 {
-            Button {
-                withAnimation(Motion.ease(0.24)) { expandedBuckets.toggle() }
-            } label: {
-                HStack(spacing: 5) {
-                    Text("按模型族")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(expandedBuckets ? 90 : 0))
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(palette.muted)
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 7)
-            if expandedBuckets {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(buckets) { bucket in
-                        HStack(spacing: 6) {
-                            Circle().fill(palette.tint(for: family(bucket.family))).frame(width: 6, height: 6)
-                            Text(bucketLabel(bucket.family))
-                                .font(.system(size: 11.5))
-                            Spacer()
-                            Text(bucket.remainingFraction.map { "剩 \(formatPercent($0))" } ?? "暂无余量")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.muted)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-                .padding(.top, 6)
-            }
-        }
-    }
-
-    private func quotaBar(used: Double, remaining: Double, participantCount: Int, buckets: [RemoteCycleBucket]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("周额度").font(.system(size: 11.5)).foregroundStyle(palette.muted)
-                Spacer()
-                Text("已用 \(formatPercent(used)) · 剩 \(formatPercent(remaining))")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.muted)
-                    .monospacedDigit()
-            }
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(palette.segmentTrack)
-                    Capsule().fill(palette.accent.opacity(0.62))
-                        .frame(width: geometry.size.width * min(max(used, 0), 1))
-                    if participantCount >= 2 {
-                        Rectangle()
-                            .stroke(style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-                            .foregroundStyle(palette.secondary.opacity(0.55))
-                            .frame(width: 1, height: 10)
-                            .offset(x: geometry.size.width / CGFloat(participantCount))
-                    }
-                }
-            }
-            .frame(height: 6)
-            .help("本期全池已用 \(formatPercent(used))，剩余 \(formatPercent(remaining)) · 人均 \(participantCount > 0 ? formatPercent(1 / Double(participantCount)) : "—")")
-        }
-    }
-
-    private func memberBlock(_ participants: [RemoteCycleParticipant], total: Int) -> some View {
-        let sorted = participants.sorted {
-            if $0.cycleTokens != $1.cycleTokens { return $0.cycleTokens > $1.cycleTokens }
-            return $0.userName.localizedStandardCompare($1.userName) == .orderedAscending
-        }
-        let mine = sorted.first(where: \.isSelf)
-        let visible: [(member: RemoteCycleParticipant, rank: Int)] = {
-            guard sorted.count > 5, !showAllMembers else {
-                return sorted.enumerated().map { ($0.element, $0.offset + 1) }
-            }
-            var indexes = Set(sorted.indices.prefix(5))
-            if let mine, let mineIndex = sorted.firstIndex(where: { $0.id == mine.id }) {
-                indexes.insert(mineIndex)
-            }
-            return sorted.enumerated().compactMap { item in
-                indexes.contains(item.offset) ? (item.element, item.offset + 1) : nil
-            }
-        }()
-        return VStack(alignment: .leading, spacing: 0) {
-            PanelSeparator().padding(.horizontal, -14).padding(.top, 10)
-            Text("本期成员 · \(participants.count)")
-                .font(.system(size: 11.5))
-                .foregroundStyle(palette.muted)
-                .padding(.top, 9)
-            if participants.isEmpty {
-                Text("本期暂无成员用量")
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.muted)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            } else {
-                ForEach(visible, id: \.member.id) { item in
-                    CycleMemberRow(member: item.member, rank: item.rank, total: total, palette: palette)
-                }
-                if sorted.count > 5 {
-                    Button {
-                        withAnimation(Motion.ease(0.34)) { showAllMembers.toggle() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(showAllMembers ? "收起" : "展开其余 \(sorted.count - visible.count) 人")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .rotationEffect(.degrees(showAllMembers ? 180 : 0))
-                        }
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.muted)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            CycleQuotaBar(used: usedFraction, segments: [], count: participantCount, state: .active)
+                .padding(.top, 5)
         }
     }
 
@@ -386,11 +277,6 @@ struct CycleSummaryCard: View {
         return right.map { "\(left) 起 · 至 \($0)" } ?? "\(left) 起"
     }
 
-    private func shortDate(_ date: Date) -> String {
-        let c = UsageCalendar.shanghai.dateComponents([.month, .day, .hour, .minute], from: date)
-        return String(format: "%02d/%02d %02d:%02d", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
-    }
-
     private func shortClock(_ date: Date) -> String {
         let c = UsageCalendar.shanghai.dateComponents([.hour, .minute], from: date)
         return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
@@ -404,81 +290,390 @@ struct CycleSummaryCard: View {
         case "custom": return "自定义"
         case "pro": return "Pro"
         case "free": return "Free"
-        default: return value.capitalized
+        default: return String(value.capitalized.prefix(10))
+        }
+    }
+}
+
+private func shortDate(_ date: Date) -> String {
+    let c = UsageCalendar.shanghai.dateComponents([.month, .day, .hour, .minute], from: date)
+    return String(format: "%02d/%02d %02d:%02d", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
+}
+
+private extension CycleFamily {
+    var label: String {
+        switch self {
+        case .gemini: "Gemini"
+        case .claudeGPT: "Claude · GPT"
+        case .other: "其他"
         }
     }
 
-    private func bucketLabel(_ family: String) -> String {
-        switch family.lowercased() {
-        case "gemini": return "Gemini"
-        case "claude_gpt", "3p", "claude", "gpt": return "Claude · GPT"
-        default: return "其他"
+    var order: Int { Self.allCases.firstIndex(of: self) ?? 2 }
+
+    func tint(_ palette: PanelPalette) -> Color {
+        switch self {
+        case .gemini: palette.gemini
+        case .claudeGPT: palette.claude
+        case .other: palette.other
+        }
+    }
+}
+
+private extension RemoteCycleBucket {
+    var group: CycleFamily { CycleFamily(model: family) }
+}
+
+/// Keep hundredths when rounding would hide a small share or split a 5.25% quota.
+private func cyclePercent(_ fraction: Double) -> String {
+    if fraction > 0 && fraction < 0.0001 { return "<0.01%" }
+    return fraction.formatted(.percent.precision(.fractionLength(1...2)).locale(Locale(identifier: "zh_CN")))
+}
+
+private func formatUSD(_ value: Double) -> String {
+    "$" + value.formatted(.number.grouping(.automatic).precision(.fractionLength(value < 1000 ? 2 : 0))
+        .locale(Locale(identifier: "en_US")))
+}
+
+private func amount(_ tokens: Int, _ usd: Double?, estimate: Bool = false) -> String {
+    let prefix = estimate ? "≈ " : ""
+    return prefix + TokenFormatter.compact(Decimal(tokens)) + (usd.map { " · " + prefix + formatUSD($0) } ?? "")
+}
+
+private extension RemoteCyclePrevious {
+    var caption: String {
+        if let cycleTokens, cycleTokens > 0 {
+            let label = exhaustedAt == nil ? "上期实耗" : "上期用完 · 实耗"
+            return "\(label) \(amount(cycleTokens, cycleAPICostUSD))"
+        }
+        return usedFraction.map { "上期用去 \(formatPercent($0))" } ?? "上期暂无消耗"
+    }
+
+    var detail: String {
+        let start = cycleStart.flatMap(RemoteSyncDateFormatting.parseISO8601).map(shortDate) ?? "—"
+        let end = cycleEnd.flatMap(RemoteSyncDateFormatting.parseISO8601).map(shortDate) ?? "—"
+        return "上期 \(start) ~ \(end) · \(caption) · \(TokenFormatter.exact(cycleTokens ?? 0)) tokens"
+    }
+}
+
+private struct CycleFamilyBlock: View {
+    let bucket: RemoteCycleBucket
+    let participantCount: Int
+    let now: Date
+    @Environment(\.palette) private var palette
+
+    private var state: CycleState { bucket.state(at: now) }
+    private var used: Double {
+        switch state {
+        case .resetIdle, .calendarWeek: 0
+        case .exhausted: 1
+        case .active: bucket.usedFraction ?? (1 - (bucket.remainingFraction ?? 1))
         }
     }
 
-    private func family(_ value: String) -> ModelFamily {
-        switch value.lowercased() {
-        case "gemini": return .gemini
-        case "claude_gpt", "claude": return .claude
-        case "gpt": return .gpt
-        default: return .other
+    private var countdown: String {
+        guard let reset = bucket.resetDate else { return "" }
+        let seconds = reset.timeIntervalSince(now)
+        return seconds < 60 ? "即将重置" : "\(formatResetCountdown(seconds))后重置"
+    }
+
+    private var reading: String {
+        switch state {
+        case .calendarWeek: return ""
+        case .resetIdle: return "剩 100%"
+        case .exhausted: return countdown.isEmpty ? "剩 0%" : "剩 0% · " + countdown
+        case .active:
+            let remaining = bucket.remainingFraction.map { "剩 \(cyclePercent($0))" } ?? "暂无余量"
+            return countdown.isEmpty ? remaining : "\(remaining) · \(countdown)"
         }
+    }
+
+    private var tone: Color {
+        if state == .resetIdle { return palette.green }
+        if used >= 0.8 { return palette.red }
+        return used >= 0.6 ? palette.amber : palette.muted
+    }
+
+    private var caption: String {
+        switch state {
+        case .calendarWeek: return "暂无周额度 · 按自然周一 00:00 起算"
+        case .resetIdle: return "已刷新 · 暂未消耗"
+        case .exhausted: return "已用完 · 实耗 " + amount(bucket.cycleTokens ?? 0, bucket.cycleAPICostUSD)
+        case .active:
+            guard let estimate = bucket.estimatedFullWeekTokens else {
+                return used > 0 ? "暂无足够日志估算满周用量" : "本期暂未消耗"
+            }
+            return "满周估 " + amount(estimate, bucket.estimatedFullWeekAPICostUSD, estimate: true)
+        }
+    }
+
+    private var startText: String {
+        let start = bucket.cycleStart.flatMap(RemoteSyncDateFormatting.parseISO8601)
+        if state == .resetIdle, let reset = bucket.resetDate, reset <= now { return "\(shortDate(reset)) 起" }
+        return start.map { "\(shortDate($0)) 起" } ?? ""
+    }
+
+    private var timeText: String {
+        if state == .calendarWeek { return "" }
+        if state == .exhausted, let time = bucket.exhaustedAt.flatMap(RemoteSyncDateFormatting.parseISO8601) {
+            return "\(shortDate(time)) 用完"
+        }
+        return startText
+    }
+
+    var body: some View {
+        let previous = state == .resetIdle ? bucket.previous(at: now) : nil
+        let low = state == .active && bucket.lowConfidence
+        let spoken = [bucket.group.label, state == .active ? "本期已用 \(cyclePercent(used))" : "",
+                      reading, caption, low ? "样本少" : "", timeText, previous?.caption ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "，")
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(bucket.group.tint(palette)).frame(width: 6, height: 6)
+                Text(bucket.group.label).font(.system(size: 12, weight: .semibold))
+                switch state {
+                case .active: EmptyView()
+                case .resetIdle: TagLabel(text: "已刷新", color: palette.green)
+                case .exhausted: TagLabel(text: "已用完", color: palette.red)
+                case .calendarWeek: TagLabel(text: "按自然周")
+                }
+                Spacer(minLength: 6)
+                Text(reading).font(.system(size: 11.5)).foregroundStyle(tone).minimumScaleFactor(0.9)
+                    .layoutPriority(1)
+            }
+            if state != .calendarWeek {
+                CycleQuotaBar(used: used, segments: bucket.segments, count: participantCount, state: state)
+                    .padding(.top, 5)
+            }
+            HStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    Text(caption).foregroundStyle(state == .exhausted ? palette.foreground : palette.secondary)
+                    if low { Text("· 样本少").foregroundStyle(palette.faint) }
+                }
+                .font(.system(size: 11.5, weight: low ? .medium : .regular))
+                .minimumScaleFactor(0.9)
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                Text(timeText).font(.system(size: 11)).foregroundStyle(palette.faint).fixedSize()
+            }
+            .padding(.top, 4)
+            .help(low ? "已用不足 5%，估算波动较大" : "\(startText) · \(caption)")
+            if let previous {
+                Text(previous.caption).font(.system(size: 11)).foregroundStyle(palette.faint)
+                    .padding(.top, 2).help(previous.detail)
+            }
+        }
+        .lineLimit(1)
+        .monospacedDigit()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(spoken.replacingOccurrences(of: "≈", with: "约")
+            .replacingOccurrences(of: "$", with: "美元 "))
+    }
+}
+
+private struct CycleQuotaBar: View {
+    let used: Double
+    let segments: [RemoteCycleBucketSegment]
+    let count: Int
+    let state: CycleState
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let filled = width * min(1, max(0, used))
+            let parts = segments.filter { $0.shareOfUsed > 0 }
+            ZStack(alignment: .leading) {
+                Capsule().fill(state == .exhausted ? palette.red.opacity(0.14) : palette.segmentTrack)
+                if filled > 0 {
+                    if parts.isEmpty {
+                        Capsule().fill(palette.accent.opacity(0.62)).frame(width: filled)
+                    } else {
+                        let available = max(0, filled - CGFloat(parts.count - 1))
+                        HStack(spacing: 1) {
+                            ForEach(parts) { segment in
+                                Rectangle().fill(palette.memberColor(for: segment.userColor))
+                                    .frame(width: max(2, available * segment.shareOfUsed))
+                            }
+                        }
+                        .frame(width: filled, alignment: .leading)
+                        .clipShape(Capsule())
+                    }
+                }
+                if state == .exhausted {
+                    Capsule().strokeBorder(palette.red.opacity(0.5), lineWidth: 1)
+                }
+                if count >= 2 && state != .resetIdle {
+                    Path { path in
+                        let x = width / CGFloat(count)
+                        path.move(to: CGPoint(x: x, y: -2))
+                        path.addLine(to: CGPoint(x: x, y: 8))
+                    }
+                    .stroke(palette.secondary.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                }
+            }
+        }
+        .frame(height: 6)
+        .help(state == .resetIdle ? "已刷新，本期暂未消耗" :
+            "已用 \(formatPercent(used))" + (count >= 2 ? " · 虚线为人均 \(formatPercent(1 / Double(count)))" : ""))
+    }
+}
+
+private struct CycleMembers: View {
+    let participants: [RemoteCycleParticipant]
+    let buckets: [RemoteCycleBucket]
+    let now: Date
+    @State private var memberFamily = "all"
+    @State private var showAllMembers = false
+    @Environment(\.palette) private var palette
+
+    private var header: some View {
+        let title = Text("本期成员 · \(participants.count)")
+            .font(.system(size: 11.5))
+            .foregroundStyle(palette.muted)
+        let items = [("all", "全部")] + buckets.map { ($0.family, $0.group.label) }
+        let picker = PanelSegmented(items: items, selection: $memberFamily, compact: true)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("按模型族查看本期成员")
+        return ViewThatFits(in: .horizontal) {
+            if buckets.count > 1 {
+                HStack(spacing: 6) { title.fixedSize(); Spacer(minLength: 0); picker.fixedSize() }
+                VStack(alignment: .leading, spacing: 5) { title; picker }
+            } else {
+                title
+            }
+        }
+    }
+
+    var body: some View {
+        let selected = buckets.first { $0.family == memberFamily }
+        let sorted = participants.sorted {
+            let lhs = $0.tokens(in: selected)
+            let rhs = $1.tokens(in: selected)
+            return lhs != rhs ? lhs > rhs : $0.userName.localizedStandardCompare($1.userName) == .orderedAscending
+        }
+        let visible = sorted.enumerated().filter { showAllMembers || $0.offset < 5 || $0.element.isSelf }
+        let emptyBucket = selected ?? (buckets.count == 1 ? buckets.first : nil)
+        let idle = emptyBucket?.state(at: now) == .resetIdle
+        let lacksLogs = !idle && ((emptyBucket?.usedFraction ?? 0) > 0 || (emptyBucket?.cycleTokens ?? 0) > 0
+            || emptyBucket?.state(at: now) == .exhausted)
+        VStack(alignment: .leading, spacing: 0) {
+            PanelSeparator().padding(.horizontal, -14).padding(.top, 10)
+            header.padding(.top, 9)
+            if (selected != nil && idle) || (sorted.first?.tokens(in: selected) ?? 0) == 0 {
+                let name = emptyBucket.map { "\($0.group.label) " } ?? ""
+                VStack(spacing: 3) {
+                    let message = idle ? "已刷新 · 本期暂未消耗" : "本期暂未消耗"
+                    Text(name + (lacksLogs ? "已使用 · 暂缺成员上报日志" : message))
+                        .font(.system(size: 12)).foregroundStyle(palette.muted)
+                    if let previous = emptyBucket?.previous(at: now) {
+                        Text(previous.caption).font(.system(size: 11)).foregroundStyle(palette.faint)
+                            .lineLimit(1).help(previous.detail)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .accessibilityElement(children: .combine)
+            } else {
+                ForEach(visible, id: \.element.id) { index, member in
+                    CycleMemberRow(member: member, rank: index + 1, selected: selected, buckets: buckets)
+                }
+                if sorted.count > visible.count || (showAllMembers && sorted.count > 5) {
+                    Button {
+                        withAnimation(Motion.ease(0.34)) { showAllMembers.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(showAllMembers ? "收起" : "展开其余 \(sorted.count - visible.count) 人")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .rotationEffect(.degrees(showAllMembers ? 180 : 0))
+                        }
+                        .font(.system(size: 12)).foregroundStyle(palette.muted)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .onChange(of: buckets.map(\.family)) {
+            if selected == nil || buckets.count < 2 { memberFamily = "all" }
+        }
+    }
+}
+
+private extension RemoteCycleParticipant {
+    func tokens(in bucket: RemoteCycleBucket?) -> Int {
+        guard let bucket else { return cycleTokens }
+        return byFamily[bucket.family]?.tokens ?? 0
     }
 }
 
 private struct CycleMemberRow: View {
     let member: RemoteCycleParticipant
     let rank: Int
-    let total: Int
-    let palette: PanelPalette
+    let selected: RemoteCycleBucket?
+    let buckets: [RemoteCycleBucket]
+    @Environment(\.palette) private var palette
+
+    private var quotas: [(family: CycleFamily, value: Double)] {
+        buckets.compactMap { bucket in
+            guard let stats = member.byFamily[bucket.family], stats.tokens > 0,
+                  let quota = stats.shareOfQuota else { return nil }
+            return (bucket.group, quota)
+        }
+    }
 
     var body: some View {
-        let share = total > 0 ? Double(member.cycleTokens) / Double(total) : 0
-        let isZero = member.cycleTokens == 0
+        let tokens = member.tokens(in: selected)
+        let isZero = tokens == 0
+        let stats = selected.flatMap { member.byFamily[$0.family] }
+        let share = selected == nil ? member.shareOfUsed : stats?.shareOfUsed ?? 0
+        let quota = buckets.count < 2 ? quotas.first?.value ?? member.shareOfWeeklyQuota : stats?.shareOfQuota
+        let detail = selected.map { "占 \($0.group.label) 已用" } ?? "占总用量"
+        let weekly = quota.map { "占整周 \(cyclePercent($0))" }
+        let spoken = weekly ?? quotas.map { "\($0.family.label) 占整周 \(cyclePercent($0.value))" }.joined(separator: "，")
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("\(rank)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(isZero ? palette.faint : palette.foreground)
+                Text("\(rank)").font(.system(size: 10.5, design: .monospaced))
                     .frame(width: 14, alignment: .trailing)
                 Circle()
-                    .strokeBorder(isZero ? palette.faint : palette.memberColor(for: member.userColor), lineWidth: isZero ? 1 : 0)
+                    .strokeBorder(palette.faint, lineWidth: isZero ? 1 : 0)
                     .background(Circle().fill(isZero ? .clear : palette.memberColor(for: member.userColor)))
                     .frame(width: 7, height: 7)
-                Text(member.userName)
-                    .font(.system(size: 12.5, weight: member.isSelf ? .semibold : .medium))
-                    .foregroundStyle(isZero ? palette.faint : palette.foreground)
-                    .lineLimit(1)
+                Text(member.userName).font(.system(size: 12.5, weight: member.isSelf ? .semibold : .medium))
                 if member.isSelf { TagLabel(text: "我", tinted: true) }
                 Spacer(minLength: 4)
-                Text("占总用量 \(formatPercent(share))")
+                Text((selected == nil ? "占总用量 " : "占已用 ") + formatPercent(share))
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(member.isSelf ? palette.accent : (isZero ? palette.faint : palette.foreground))
-                    .monospacedDigit()
+                    .foregroundStyle(isZero ? palette.faint : member.isSelf ? palette.accent : palette.foreground)
+                    .fixedSize()
             }
-            HStack {
-                Text("\(TokenFormatter.compact(Decimal(member.cycleTokens))) tokens")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.muted)
-                    .monospacedDigit()
-                Spacer()
-                if let quota = member.shareOfWeeklyQuota, !isZero {
-                    Text("占整周 \(formatPercent(quota))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.faint)
-                        .monospacedDigit()
+            .foregroundStyle(isZero ? palette.faint : palette.foreground)
+            HStack(spacing: 6) {
+                Text("\(TokenFormatter.exact(tokens)) tokens").foregroundStyle(isZero ? palette.faint : palette.muted)
+                Spacer(minLength: 0)
+                if let weekly, !isZero || selected != nil {
+                    Text(weekly)
+                } else if selected == nil, !isZero {
+                    ForEach(quotas.prefix(2), id: \.family) { item in
+                        HStack(spacing: 3) {
+                            Circle().fill(item.family.tint(palette)).frame(width: 5, height: 5)
+                            Text(cyclePercent(item.value))
+                        }
+                        .help("\(item.family.label) 占整周 \(cyclePercent(item.value))")
+                    }
+                    if quotas.count > 2 { Text("+\(quotas.count - 2)") }
                 }
             }
+            .font(.system(size: 11)).foregroundStyle(palette.faint)
             ShareBar(share: share, tint: palette.memberColor(for: member.userColor), progress: 1)
-                .padding(.leading, 29)
-                .padding(.top, 5)
-                .padding(.bottom, 2)
+                .padding(.leading, 29).padding(.top, 5).padding(.bottom, 2)
         }
+        .lineLimit(1)
+        .monospacedDigit()
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
         .background(member.isSelf ? palette.accentSoft.opacity(0.55) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(member.userName)，本期 \(member.cycleTokens) tokens，占总用量 \(formatPercent(share))\(member.shareOfWeeklyQuota.map { "，占整周 \(formatPercent($0))" } ?? "")")
+        .accessibilityLabel("\(member.userName)\(member.isSelf ? "（我）" : "")，本期 \(tokens) tokens，\(detail) \(formatPercent(share))，\(spoken)")
     }
 }

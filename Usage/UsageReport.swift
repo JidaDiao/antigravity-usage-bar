@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum UsageCalendar {
@@ -15,6 +16,133 @@ enum UsageCalendar {
         let daysFromMonday = (day + 5) % 7
         return shanghai.date(byAdding: .day, value: -daysFromMonday, to: shanghai.startOfDay(for: date))
             ?? shanghai.startOfDay(for: date)
+    }
+}
+
+/// Same quota aliases as Panel/backend/app/pricing.py, independent of display grouping.
+enum CycleFamily: String, CaseIterable, Codable, Sendable {
+    case gemini, claudeGPT = "claude_gpt", other
+
+    init(model: String) {
+        let key = model.lowercased()
+        if ["gemini", "argon", "carbon", "neon", "hydrogen", "orchestrator"].contains(where: key.contains) {
+            self = .gemini
+        } else if ["claude", "gpt", "codex", "openai", "third-party", "third_party"].contains(where: key.contains)
+            || key.range(of: #"(?<![a-z0-9])3p(?![a-z0-9])|(?:^|[ -])o[134]"#, options: .regularExpression) != nil {
+            self = .claudeGPT
+        } else {
+            self = .other
+        }
+    }
+}
+
+struct LocalCycleWindow: Codable, Equatable, Sendable {
+    let state: CycleState
+    let start: Date
+    var resetAt: Date? = nil
+    var exhaustedAt: Date? = nil
+    var accountKey: Data? = nil
+
+    func contains(_ time: Date, now: Date) -> Bool {
+        state != .resetIdle && time >= start && time <= now && time <= (exhaustedAt ?? now)
+    }
+}
+
+struct LocalCycleWindows: Codable, Equatable, Sendable {
+    private var weekly: [CycleFamily: LocalCycleWindow] = [:]
+    private let monday: Date
+
+    init(pool: RemoteCyclePool, now: Date, generatedAt: Date? = nil) {
+        monday = UsageCalendar.startOfISOWeek(for: now)
+        for bucket in pool.buckets {
+            let family = CycleFamily(model: bucket.family)
+            let state = bucket.state(at: now)
+            let reset = bucket.resetDate
+            var start = bucket.cycleStart.flatMap(RemoteSyncDateFormatting.parseISO8601)
+                ?? reset?.addingTimeInterval(-7 * 86_400) ?? monday
+            if state == .calendarWeek { start = monday }
+            if state == .resetIdle, let reset, reset <= now { start = reset }
+            // Legacy summaries have no exhausted_at. Freeze at the observation, never at each poll.
+            let cutoff = bucket.exhaustedAt.flatMap(RemoteSyncDateFormatting.parseISO8601)
+                ?? pool.observedAt.flatMap(RemoteSyncDateFormatting.parseISO8601) ?? generatedAt
+            weekly[family] = LocalCycleWindow(
+                state: state, start: start, resetAt: reset, exhaustedAt: state == .exhausted ? cutoff : nil
+            )
+        }
+        if pool.buckets.isEmpty, pool.cycleSource == "live_quota",
+           let start = pool.cycleStart.flatMap(RemoteSyncDateFormatting.parseISO8601) {
+            let reset = pool.cycleResetAt.flatMap(RemoteSyncDateFormatting.parseISO8601)
+            let expired = reset.map { $0 <= now } ?? false
+            weekly[.other] = LocalCycleWindow(state: expired ? .resetIdle : .active, start: start, resetAt: reset)
+        }
+    }
+
+    init(accounts: [AppAccountIdentity], now: Date, previous: Self? = nil) {
+        monday = UsageCalendar.startOfISOWeek(for: now)
+        let week: TimeInterval = 7 * 86_400
+        var latest: [CycleFamily: Date] = [:]
+        // Probe completion order varies. Pick deterministically when timestamps tie.
+        for account in accounts.sorted(by: { $0.email < $1.email }) {
+            guard let snapshot = account.quota else { continue }
+            let observed = min(now, RemoteSyncDateFormatting.parseISO8601(snapshot.observedAt) ?? now)
+            let key = Data(SHA256.hash(data: Data(account.email.lowercased().utf8)))
+            for bucket in snapshot.buckets where ["weekly", "week"].contains(bucket.window.lowercased()) {
+                let family = CycleFamily(model: "\(bucket.bucketID) \(bucket.label)")
+                guard observed >= (latest[family] ?? .distantPast) else { continue }
+                let prior = previous?.weekly[family]
+                let old = prior?.accountKey == key ? prior : nil
+                let reset = bucket.resetTime.flatMap(RemoteSyncDateFormatting.parseISO8601)
+                let window: LocalCycleWindow
+                if let reset, reset <= now {
+                    guard now.timeIntervalSince(reset) < week else { continue }
+                    window = LocalCycleWindow(state: .resetIdle, start: reset)
+                } else if reset == nil && bucket.remainingFraction >= 0.9999 {
+                    let start = old?.state == .resetIdle ? old?.start : old?.resetAt.flatMap { $0 <= now ? $0 : nil }
+                    window = LocalCycleWindow(state: .resetIdle, start: start ?? observed)
+                } else if reset != nil || bucket.remainingFraction == 0 {
+                    // An exhausted snapshot can lose its reset time after the last call.
+                    let retainedReset = old?.resetAt.flatMap { $0 > now ? $0 : nil }
+                    let reset = reset ?? retainedReset
+                    let sameCycle: Bool
+                    if let reset, let last = old?.resetAt {
+                        sameCycle = abs(last.timeIntervalSince(reset)) <= 600
+                    } else {
+                        sameCycle = reset == nil && old?.resetAt == nil && old?.start == monday
+                    }
+                    var start = reset.map { min(observed, $0.addingTimeInterval(-week)) } ?? monday
+                    if let old, old.state == .resetIdle { start = max(start, old.start) }
+                    if let old, sameCycle { start = old.start }
+                    let locked = sameCycle ? old?.exhaustedAt : nil
+                    let exhausted = locked ?? (bucket.remainingFraction == 0 ? observed : nil)
+                    window = LocalCycleWindow(state: exhausted == nil ? .active : .exhausted,
+                                              start: start, resetAt: reset, exhaustedAt: exhausted)
+                } else {
+                    continue
+                }
+                latest[family] = observed
+                weekly[family] = window
+                weekly[family]?.accountKey = key
+            }
+        }
+    }
+
+    var hasWeekly: Bool { !weekly.isEmpty }
+
+    subscript(_ family: CycleFamily) -> LocalCycleWindow {
+        // A lone legacy "All Models" bucket covers every family.
+        if weekly.count == 1, let shared = weekly[.other] { return shared }
+        return weekly[family] ?? LocalCycleWindow(state: .calendarWeek, start: monday)
+    }
+
+    var chartStart: Date {
+        CycleFamily.allCases.map { self[$0] }.filter { $0.state != .resetIdle }.map(\.start).min() ?? monday
+    }
+
+    func containsPrompt(_ time: Date, families: Set<CycleFamily>?, now: Date) -> Bool {
+        // USER_INPUT has no model. Count once across its session's applicable windows.
+        if let families { return families.contains { self[$0].contains(time, now: now) } }
+        if weekly.isEmpty { return self[.other].contains(time, now: now) }
+        return weekly.values.contains { $0.contains(time, now: now) }
     }
 }
 
@@ -181,11 +309,13 @@ struct UsageReport: Equatable, Sendable {
         sessionMetadata: [SessionKey: SessionMetadata] = [:],
         range: UsageRange,
         now: Date,
-        cycleStart: Date? = nil
+        cycleStart: Date? = nil,
+        cycleWindows: LocalCycleWindows? = nil
     ) {
         let calendar = UsageCalendar.shanghai
+        let windows = range == .cycle ? cycleWindows : nil
         let resolvedCycleStart = range == .cycle
-            ? (cycleStart ?? UsageCalendar.startOfISOWeek(for: now))
+            ? (windows?.chartStart ?? cycleStart ?? UsageCalendar.startOfISOWeek(for: now))
             : cycleStart
         let interval = range.interval(containing: now, calendar: calendar, cycleStart: resolvedCycleStart)
         var overall = UsageSubtotal()
@@ -195,13 +325,18 @@ struct UsageReport: Equatable, Sendable {
         var sessions: [SessionKey: SessionAccumulator] = [:]
         var sessionPrompts: [SessionKey: Int] = [:]
 
-        for input in userInputs where interval?.contains(input.time) ?? true {
-            overall.userPrompts += 1
-            let key = SessionKey(source: input.source, sessionID: input.sessionID)
-            sessionPrompts[key, default: 0] += 1
-        }
-
-        for (sequence, response) in responses.enumerated() where interval?.contains(response.time) ?? true {
+        var modelFamilies: [String?: CycleFamily] = [:]
+        var sessionFamilies: [SessionKey: Set<CycleFamily>] = [:]
+        for (sequence, response) in responses.enumerated() {
+            let key = SessionKey(source: response.source, sessionID: response.sessionID)
+            if let windows {
+                let family = modelFamilies[response.model] ?? CycleFamily(model: response.model ?? "")
+                modelFamilies[response.model] = family
+                sessionFamilies[key, default: []].insert(family)
+                guard windows[family].contains(response.time, now: now) else { continue }
+            } else if interval?.contains(response.time) == false || (range == .cycle && response.time > now) {
+                continue
+            }
             let toolCount = response.toolCalls.count
             overall.add(response.tokens, toolCalls: toolCount)
             models[response.model, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
@@ -211,7 +346,6 @@ struct UsageReport: Equatable, Sendable {
                 buckets[start, default: UsageSubtotal()].add(response.tokens, toolCalls: toolCount)
             }
 
-            let key = SessionKey(source: response.source, sessionID: response.sessionID)
             let stepID = "\(response.source.rawValue):\(response.sessionID):\(response.stepIndex ?? sequence):\(sequence)"
             let step = UsageStep(
                 id: stepID,
@@ -238,6 +372,17 @@ struct UsageReport: Equatable, Sendable {
                 accumulator.subtotal.add(response.tokens, toolCalls: toolCount)
                 sessions[key] = accumulator
             }
+        }
+
+        for input in userInputs {
+            let key = SessionKey(source: input.source, sessionID: input.sessionID)
+            if let windows {
+                guard windows.containsPrompt(input.time, families: sessionFamilies[key], now: now) else { continue }
+            } else if interval?.contains(input.time) == false || (range == .cycle && input.time > now) {
+                continue
+            }
+            overall.userPrompts += 1
+            sessionPrompts[key, default: 0] += 1
         }
 
         for (key, promptCount) in sessionPrompts {

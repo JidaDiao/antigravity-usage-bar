@@ -222,9 +222,9 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertEqual(usage.summary.week.overall.totalTokens, 470 + 15 + 300)
         XCTAssertEqual(usage.summary.all.overall.totalTokens, 470 + 15 + 300 + 1000)
 
-        // 48h window includes tCurrentHour (2 buckets) and tYesterdayHour (1 bucket), excludes tOutside48h & tOutside90d
-        XCTAssertEqual(usage.buckets.hourlyWindowHours, 48)
-        XCTAssertEqual(usage.buckets.hourly.count, 3)
+        // The 192h window now includes the older Claude response.
+        XCTAssertEqual(usage.buckets.hourlyWindowHours, 192)
+        XCTAssertEqual(usage.buckets.hourly.count, 4)
         XCTAssertEqual(usage.buckets.hourlyPrompts.count, 2)
 
         // 90d window (2026-01-11 .. 2026-04-10) excludes tOutside90d (2026-01-10)
@@ -1427,6 +1427,164 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertFalse(status.scriptInstalled)
     }
 
+    func testHourlyWindowIncludesExactly192HoursForResponsesAndPrompts() throws {
+        XCTAssertEqual(RemoteSyncProtocol.hourlyWindowHours, 192)
+        let now = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601("2026-04-10T15:30:00+08:00"))
+        let start = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601("2026-04-02T16:00:00+08:00"))
+        let times = [start.addingTimeInterval(-1), start, now]
+        let responses = times.map { UsageResponse(time: $0, model: "gemini", source: .app, tokens: TokenCounts()) }
+        let prompts = times.map { UsageUserInput(time: $0, source: .app, sessionID: "s") }
+        let usage = RemoteUsageBuilder.build(responses: responses, userInputs: prompts, fileCount: 1, readFailures: 0, now: now)
+        XCTAssertEqual(usage.buckets.hourly.count, 2)
+        XCTAssertEqual(usage.buckets.hourlyPrompts.count, 2)
+        XCTAssertEqual(usage.buckets.hourly.first?.bucketStart, RemoteSyncDateFormatting.iso8601Shanghai(start))
+        XCTAssertEqual(usage.buckets.hourlyPrompts.first?.bucketStart, usage.buckets.hourly.first?.bucketStart)
+    }
+
+    private func multiFamilySummary() throws -> RemoteCycleSummary {
+        let json = #"""
+        {
+          "ok":true, "schema_version":1, "generated_at":"2026-01-02T00:00:00Z", "timezone":"Asia/Shanghai",
+          "group_name":"Test", "device_id":"dev-1", "default_pool_id":1, "can_switch_pools":true,
+          "pools":[{
+            "pool_id":1, "pool_name":"Ultra", "is_current_device_pool":true, "has_weekly_quota":true,
+            "cycle_total_tokens":105000, "cycle_api_cost_usd":5.25, "participant_count":1,
+            "overall_used_fraction":null, "overall_remaining_fraction":null,
+            "estimated_full_week_tokens":2000000,"estimated_full_week_api_cost_usd":100,
+            "is_partial_estimate":true,"low_confidence":false,
+            "buckets":[{
+              "bucket_id":"g","family":"gemini","label":"Gemini","cycle_state":"active",
+              "cycle_start":"2025-12-26T00:00:01Z","reset_time":"2026-01-02T00:00:01Z",
+              "remaining_fraction":0.9475,"used_fraction":0.0525,"cycle_tokens":105000,
+              "cycle_api_cost_usd":5.25,"estimated_full_week_tokens":2000000,
+              "estimated_full_week_api_cost_usd":100,"low_confidence":false
+            },{
+              "bucket_id":"c","family":"claude_gpt","label":"Claude","cycle_state":"reset_idle",
+              "cycle_start":"2026-01-01T11:00:00Z","cycle_tokens":0,"remaining_fraction":1,
+              "previous_cycle":{"cycle_start":"2025-12-25T11:00:00Z","cycle_end":"2026-01-01T11:00:00Z",
+                "cycle_tokens":200,"cycle_api_cost_usd":1.11,"used_fraction":1,"exhausted_at":"2026-01-01T10:00:00Z"}
+            }],
+            "participants":[{"user_id":1,"user_name":"A","is_self":true,"cycle_tokens":105000,
+              "cycle_api_cost_usd":5.25,"share_of_used":1,"share_of_weekly_quota":null,
+              "by_family":{"gemini":{"tokens":105000,"api_cost_usd":5.25,"share_of_used":1,"share_of_quota":0.0525},
+                "claude_gpt":{"tokens":0,"api_cost_usd":0,"share_of_used":0,"share_of_quota":null}}}]
+          },{
+            "pool_id":2,"pool_name":"Pro","cycle_total_tokens":12,"participant_count":0,
+            "buckets":[{"bucket_id":"all","family":"other","label":"All Models","cycle_state":"exhausted",
+              "cycle_start":"2025-12-31T23:59:59Z","is_exhausted":true,"exhausted_at":"2026-01-01T22:00:00Z",
+              "cycle_tokens":12,"cycle_api_cost_usd":0.21}]
+          }]
+        }
+        """#
+        return try JSONDecoder().decode(RemoteCycleSummary.self, from: Data(json.utf8))
+    }
+
+    func testMultiFamilySummaryKeepsTrueSharesAndProjectsAtReset() throws {
+        let summary = try multiFamilySummary()
+        let now = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601(summary.generatedAt))
+        let pool = try XCTUnwrap(summary.selectedPool)
+        XCTAssertNil(pool.overallUsedFraction)
+        XCTAssertNil(pool.overallRemainingFraction)
+        XCTAssertEqual(pool.cycleAPICostUSD, 5.25)
+        XCTAssertEqual(pool.estimatedFullWeekTokens, 2_000_000)
+        XCTAssertEqual(pool.estimatedFullWeekAPICostUSD, 100)
+        XCTAssertTrue(pool.isPartialEstimate)
+        let member = try XCTUnwrap(pool.participants.first)
+        XCTAssertNil(member.shareOfWeeklyQuota)
+        XCTAssertEqual(member.cycleAPICostUSD, 5.25)
+        XCTAssertEqual(member.byFamily["gemini"]?.shareOfQuota, 0.0525)
+        XCTAssertNil(member.byFamily["claude_gpt"]?.shareOfQuota)
+        let bucket = pool.buckets[0]
+        XCTAssertEqual(bucket.estimatedFullWeekAPICostUSD, 100)
+        XCTAssertEqual(bucket.state(at: now), .active)
+        XCTAssertEqual(pool.buckets[1].previousCycle?.cycleAPICostUSD, 1.11)
+        let windows = LocalCycleWindows(pool: pool, now: now)
+        XCTAssertEqual(windows[.claudeGPT].state, .resetIdle)
+        XCTAssertEqual(windows[.gemini].start, now.addingTimeInterval(-604799))
+        XCTAssertFalse(windows[.claudeGPT].contains(now.addingTimeInterval(-60), now: now))
+        XCTAssertEqual(pool.currentUsage(at: now).total, 105000)
+        let reset = now.addingTimeInterval(1)
+        XCTAssertEqual(bucket.state(at: reset), .resetIdle)
+        XCTAssertEqual(bucket.previous(at: reset)?.cycleTokens, 105000)
+        XCTAssertEqual(LocalCycleWindows(pool: pool, now: reset)[.gemini].state, .resetIdle)
+        let projected = pool.currentUsage(at: reset)
+        XCTAssertEqual(projected.total, 0)
+        XCTAssertEqual(projected.members.first?.cycleTokens, 0)
+        XCTAssertNil(projected.members.first?.byFamily["gemini"])
+    }
+
+    func testPartialExpiryPreservesOtherFamilyAndRecomputesParticipantShares() throws {
+        let json = #"""
+        {
+          "pool_id":3, "pool_name":"Multi", "cycle_total_tokens":100, "participant_count":2,
+          "buckets":[
+            {"bucket_id":"g","family":"gemini","label":"Gemini","cycle_state":"active",
+             "cycle_tokens":75,"reset_time":"2026-01-02T00:00:01Z"},
+            {"bucket_id":"c","family":"claude_gpt","label":"Claude","cycle_state":"active",
+             "cycle_tokens":25,"reset_time":"2026-01-02T00:00:00Z"}
+          ],
+          "participants":[
+            {"user_id":1,"user_name":"A","cycle_tokens":75,"share_of_used":0.75,
+             "by_family":{"gemini":{"tokens":75,"api_cost_usd":1.22,"share_of_used":1,"share_of_quota":0.0525}}},
+            {"user_id":2,"user_name":"B","cycle_tokens":25,"share_of_used":0.25,
+             "by_family":{"claude_gpt":{"tokens":25,"api_cost_usd":2.31,"share_of_used":1,"share_of_quota":0.11}}}
+          ]
+        }
+        """#
+        let pool = try JSONDecoder().decode(RemoteCyclePool.self, from: Data(json.utf8))
+        let now = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601("2026-01-02T00:00:00Z"))
+        let usage = pool.currentUsage(at: now)
+        XCTAssertEqual(usage.total, 75)
+        XCTAssertEqual(usage.members.map(\.cycleTokens), [75, 0])
+        XCTAssertEqual(usage.members.map(\.shareOfUsed), [1, 0])
+        XCTAssertEqual(usage.members[0].byFamily["gemini"]?.shareOfQuota, 0.0525)
+        XCTAssertTrue(usage.members[1].byFamily.isEmpty)
+        XCTAssertEqual(pool.currentUsage(at: now.addingTimeInterval(-1)).total, 100)
+    }
+
+    func testManagerSwitchesPoolAndFreezesAllModelsUntilDisabled() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "cycle-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RemoteSyncConfigStore(fileURL: dir.appending(path: "config.json"))
+        var config = RemoteSyncConfig.defaultConfig(deviceID: "dev-1")
+        config.enabled = true
+        config.token = "test-only"
+        config.endpointURL = "https://panel.example.org/push"
+        try store.save(config)
+        let cache = CycleSummaryStore(fileURL: dir.appending(path: "summary.json"))
+        let summary = try multiFamilySummary()
+        try cache.save(summary)
+        XCTAssertEqual(cache.load(), summary)
+        let paths = QuotaGuardPaths(guardDir: dir, hooksFileURL: dir.appending(path: "hooks.json"))
+        let manager = RemoteSyncManager(configStore: store, policyStore: QuotaPolicyStore(paths: paths),
+                                        guardInstaller: QuotaGuardInstaller(paths: paths), cycleSummaryStore: cache)
+        let now = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601(summary.generatedAt))
+        XCTAssertEqual(manager.cycleWindows(at: now)?[.gemini].state, .active)
+        manager.selectCyclePool(2)
+        let windows = try XCTUnwrap(manager.cycleWindows(at: now))
+        XCTAssertEqual(manager.selectedCyclePool?.buckets.first?.isExhausted, true)
+        XCTAssertEqual(windows[.gemini].state, .exhausted)
+        XCTAssertEqual(windows[.claudeGPT].exhaustedAt, now.addingTimeInterval(-7200))
+        XCTAssertFalse(windows[.gemini].contains(now, now: now))
+        manager.updateConfig { $0.enabled = false }
+        XCTAssertNil(manager.cycleWindows(at: now))
+    }
+
+    func testLegacyCycleStateFallbacksAndCalendarPriority() throws {
+        let now = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601("2026-01-02T00:00:00Z"))
+        func state(_ fields: String) throws -> CycleState {
+            let json = #"{"bucket_id":"c","family":"claude_gpt","label":"Claude",\#(fields)}"#
+            return try JSONDecoder().decode(RemoteCycleBucket.self, from: Data(json.utf8)).state(at: now)
+        }
+        XCTAssertEqual(try state(#""cycle_source":"calendar_week","is_expired":true"#), .calendarWeek)
+        XCTAssertEqual(try state(#""is_expired":true"#), .resetIdle)
+        XCTAssertEqual(try state(#""remaining_fraction":0.9999"#), .resetIdle)
+        XCTAssertEqual(try state(#""remaining_fraction":0"#), .exhausted)
+        XCTAssertEqual(try state(#""remaining_fraction":0.2"#), .active)
+        XCTAssertEqual(try state(#""remaining_fraction":1,"cycle_state":"active""#), .active)
+        XCTAssertEqual(try state(#""remaining_fraction":0,"cycle_reset_at":"2026-01-02T00:00:00Z""#), .resetIdle)
+    }
+
     func testCycleSummaryURLAndAtomicStorePermissions() throws {
         let push = try XCTUnwrap(URL(string: "https://panel.example.com/api/v1/usage/push?keep=1"))
         let summaryURL = try XCTUnwrap(RemoteSyncProtocol.cycleSummaryURL(from: push, deviceID: "dev-1"))
@@ -1479,6 +1637,10 @@ final class RemoteSyncTests: XCTestCase {
         """#
         let summary = try JSONDecoder().decode(RemoteCycleSummary.self, from: Data(json.utf8))
         let participant = try XCTUnwrap(summary.pools.first?.participants.first)
+        XCTAssertTrue(participant.byFamily.isEmpty)
+        XCTAssertFalse(summary.pools[0].lowConfidence)
+        let usage = summary.pools[0].currentUsage(at: try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601(summary.generatedAt)))
+        XCTAssertEqual(usage.members.first?.byFamily["gemini"]?.shareOfQuota, 0.1)
         XCTAssertNil(participant.userID)
         XCTAssertEqual(participant.userName, "待分配设备")
         let segment = try XCTUnwrap(summary.pools.first?.buckets.first?.segments.first)

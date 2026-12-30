@@ -1065,7 +1065,7 @@ final class UsageTests: XCTestCase {
     func testISOWeekFallbackStartsMondayInShanghai() throws {
         for dateText in ["2026-12-25T12:00:00+08:00", "2026-12-27T12:00:00+08:00"] {
             let date = try XCTUnwrap(RemoteSyncDateFormatting.parseISO8601(dateText))
-            let window = AppAccountIdentity.weeklyCycleWindow(accounts: [], now: date)
+            let window = LocalCycleWindows(accounts: [], now: date)[.other]
             XCTAssertEqual(RemoteSyncDateFormatting.iso8601Shanghai(window.start), "2026-12-21T00:00:00+08:00")
         }
     }
@@ -1092,16 +1092,104 @@ final class UsageTests: XCTestCase {
             )
         }
 
-        let beforeReset = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: futureReset)], now: now)
-        XCTAssertEqual(beforeReset.source, "live_quota")
+        let beforeReset = LocalCycleWindows(accounts: [account(reset: futureReset)], now: now)[.gemini]
+        XCTAssertEqual(beforeReset.state, .active)
         XCTAssertEqual(beforeReset.start, min(futureReset.addingTimeInterval(-7 * 86_400), now))
 
-        let afterReset = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: recentReset)], now: now)
+        let afterReset = LocalCycleWindows(accounts: [account(reset: recentReset)], now: now)[.gemini]
+        XCTAssertEqual(afterReset.state, .resetIdle)
         XCTAssertEqual(afterReset.start, recentReset)
 
-        let fallback = AppAccountIdentity.weeklyCycleWindow(accounts: [account(reset: oldReset)], now: now)
-        XCTAssertEqual(fallback.source, "calendar_week")
+        let fallback = LocalCycleWindows(accounts: [account(reset: oldReset)], now: now)[.gemini]
+        XCTAssertEqual(fallback.state, .calendarWeek)
         XCTAssertEqual(fallback.start, UsageCalendar.startOfISOWeek(for: now))
+    }
+
+    private func localWindows(remaining: Double, reset: Date?, observed: Date, previous: LocalCycleWindows? = nil) -> LocalCycleWindows {
+        let bucket = AppAccountQuotaBucket(
+            bucketID: "3p-weekly", label: "Claude", window: "weekly", remainingFraction: remaining,
+            resetTime: reset.map { RemoteSyncDateFormatting.iso8601Shanghai($0) }
+        )
+        let quota = AppAccountQuotaSnapshot(
+            observedAt: RemoteSyncDateFormatting.iso8601Shanghai(observed), source: "test",
+            buckets: [
+                bucket,
+                AppAccountQuotaBucket(bucketID: "gemini", label: "Gemini", window: "week", remainingFraction: 0.9475,
+                                      resetTime: RemoteSyncDateFormatting.iso8601Shanghai(now.addingTimeInterval(7 * 86_400 - 70))),
+                AppAccountQuotaBucket(bucketID: "3p", label: "Claude", window: "5h", remainingFraction: 0, resetTime: nil)
+            ]
+        )
+        return LocalCycleWindows(accounts: [AppAccountIdentity(name: "A", email: "a@example.org", quota: quota)],
+                                 now: now, previous: previous)
+    }
+
+    private func cycleResponse(_ model: String, _ seconds: TimeInterval) -> UsageResponse {
+        UsageResponse(time: now.addingTimeInterval(seconds), model: model, source: .app,
+                      tokens: TokenCounts(input: 10, output: 2, cache: 0), sessionID: model, toolCalls: ["test"])
+    }
+
+    func testLocalCycleFiltersEachFamilyAtExactBoundariesAndKeepsTotals() throws {
+        let windows = localWindows(remaining: 0, reset: now.addingTimeInterval(7 * 86_400 - 50),
+                                   observed: now.addingTimeInterval(-10))
+        let responses = [
+            cycleResponse("argon", -71), cycleResponse("argon", -70), cycleResponse("gemini", 0),
+            cycleResponse("gemini", 0.1), cycleResponse("gpt", -51), cycleResponse("claude", -50),
+            cycleResponse("codex", -10), cycleResponse("openai", -9), cycleResponse("o3", 0),
+            cycleResponse("other", -100)
+        ]
+        let report = UsageReport(responses: responses, range: .cycle, now: now, cycleWindows: windows)
+        XCTAssertEqual(report.overall.responses, 5)
+        XCTAssertEqual(report.overall.tokens.total, 60)
+        XCTAssertEqual(report.overall.toolCalls, 5)
+        XCTAssertEqual(report.models.compactMap(\.id).sorted(), ["argon", "claude", "codex", "gemini", "other"])
+        XCTAssertEqual(report.chart(range: .cycle, now: now).buckets.reduce(0) { $0 + $1.subtotal.tokens.total }, 60)
+        XCTAssertEqual(UsageReport(responses: responses, range: .all, now: now, cycleWindows: windows).overall.responses, 10)
+    }
+
+    func testLocalResetIdleRejectsMondayHistoryAndSessionPrompts() {
+        let windows = localWindows(remaining: 0.9999, reset: nil, observed: now)
+        XCTAssertEqual(windows[.claudeGPT].state, .resetIdle)
+        XCTAssertEqual(windows[.other].start, UsageCalendar.startOfISOWeek(for: now))
+        let inputs = ["claude", "gemini"].map { UsageUserInput(time: now, source: .app, sessionID: $0) }
+        let report = UsageReport(responses: [cycleResponse("claude", -20), cycleResponse("gemini", -20)],
+                                 userInputs: inputs, range: .cycle, now: now, cycleWindows: windows)
+        XCTAssertEqual(report.overall.tokens.total, 12)
+        XCTAssertEqual(report.overall.userPrompts, 1)
+        XCTAssertEqual(report.models.first?.id, "gemini")
+    }
+
+    func testFirstExhaustionSurvivesReloadAndNextCycleUnlocks() throws {
+        let reset = now.addingTimeInterval(86_400)
+        let first = localWindows(remaining: 0, reset: reset, observed: now.addingTimeInterval(-600))
+        let saved = try JSONEncoder().encode(first)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("a@example.org"))
+        let previous = try JSONDecoder().decode(LocalCycleWindows.self, from: saved)
+        let again = localWindows(remaining: 0, reset: reset.addingTimeInterval(30), observed: now, previous: previous)
+        XCTAssertEqual(again[.claudeGPT].exhaustedAt, now.addingTimeInterval(-600))
+        let missing = localWindows(remaining: 0, reset: nil, observed: now, previous: again)
+        XCTAssertEqual(missing[.claudeGPT].exhaustedAt, now.addingTimeInterval(-600))
+        let next = localWindows(remaining: 0.95, reset: reset.addingTimeInterval(86_400), observed: now, previous: again)
+        XCTAssertEqual(next[.claudeGPT].state, .active)
+        XCTAssertNil(next[.claudeGPT].exhaustedAt)
+    }
+
+    func testScannerRebuildsOnFamilyChangeAndFutureEventWithoutFileChanges() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = TranscriptScanner(geminiRoot: root)
+        let stamp = RemoteSyncDateFormatting.iso8601Shanghai(now.addingTimeInterval(1))
+        try write(response(stamp, fields: #","input_tokens":10"#) + "\n",
+                  to: "antigravity-cli/logs/transcript_full.jsonl", under: root)
+        let idle = localWindows(remaining: 1, reset: nil, observed: now)
+        let active = localWindows(remaining: 0.5, reset: now.addingTimeInterval(86_400), observed: now)
+        let initial = await scanner.refresh(now: now, cycleWindows: idle)
+        XCTAssertEqual(initial?.reports[.cycle]?.overall.responses, 0)
+        let changed = await scanner.refresh(now: now, cycleWindows: active)
+        XCTAssertNotNil(changed)
+        let stable = await scanner.refresh(now: now, cycleWindows: active)
+        XCTAssertNil(stable)
+        let tick = await scanner.refresh(now: now.addingTimeInterval(1), cycleWindows: active)
+        XCTAssertEqual(tick?.reports[.cycle]?.overall.responses, 1)
     }
 
     private func response(_ timestamp: String, fields: String) -> String {

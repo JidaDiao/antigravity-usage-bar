@@ -33,6 +33,8 @@ actor TranscriptScanner {
     private var previousDay: Date?
     private var previousHour: Date?
     private var previousCycleStart: Date?
+    private var previousCycleWindows: LocalCycleWindows?
+    private var nextEvent: Date?
     private var previousFailures = 0
 
     init(geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini")) {
@@ -41,12 +43,14 @@ actor TranscriptScanner {
         metadataReader = SessionMetadataReader(geminiRoot: geminiRoot)
     }
 
-    func refresh(now: Date = .now, cycleStart: Date? = nil) -> UsageSnapshot? {
+    func refresh(now: Date = .now, cycleStart: Date? = nil, cycleWindows: LocalCycleWindows? = nil) -> UsageSnapshot? {
         let (files, discoveryFailures) = discover()
         let (sessionMetadata, metadataChanged) = metadataReader.refresh()
         var failures = discoveryFailures
         var nextCache: [Transcript: CachedTranscript] = [:]
         var changed = metadataChanged || cycleStart != previousCycleStart
+        changed = changed || previousCycleWindows != cycleWindows || nextEvent.map { $0 <= now } == true
+        previousCycleWindows = cycleWindows
         previousCycleStart = cycleStart
 
         for file in files {
@@ -81,6 +85,10 @@ actor TranscriptScanner {
 
         let responses = cache.values.flatMap(\.responses)
         let userInputs = cache.values.flatMap(\.userInputs)
+        nextEvent = [
+            responses.lazy.map(\.time).filter { $0 > now }.min(),
+            userInputs.lazy.map(\.time).filter { $0 > now }.min()
+        ].compactMap { $0 }.min()
         let reports = Dictionary(uniqueKeysWithValues: UsageRange.allCases.map { range in
             (
                 range,
@@ -90,7 +98,8 @@ actor TranscriptScanner {
                     sessionMetadata: sessionMetadata,
                     range: range,
                     now: now,
-                    cycleStart: cycleStart
+                    cycleStart: cycleStart,
+                    cycleWindows: cycleWindows
                 )
             )
         })
@@ -98,7 +107,7 @@ actor TranscriptScanner {
     }
 
     /// Builds a fresh remote-push usage payload on demand using the current clock `now`,
-    /// ensuring `generated_at` and sliding 48h/90d windows never go stale during idle periods
+    /// ensuring `generated_at` and sliding 192h/90d windows never go stale during idle periods
     /// while avoiding aggregation work when remote push is disabled.
     func remoteUsage(now: Date = .now) -> RemoteUsageData {
         let responses = cache.values.flatMap(\.responses)

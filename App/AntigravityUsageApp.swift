@@ -65,10 +65,8 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         remoteSync.usageProvider = { [weak store] now in
             await store?.currentRemoteUsage(now: now) ?? RemoteUsageData.empty(now: now)
         }
-        remoteSync.onCycleStartChange = { [weak store] start in
-            store?.setRemoteCycleStart(start)
-        }
-        store.setRemoteCycleStart(remoteSync.selectedCycleStart)
+        store.remoteWindows = { [weak remoteSync] now in remoteSync?.cycleWindows(at: now) }
+        remoteSync.onCycleChange = { [weak store] in store?.cycleDidChange() }
         store.onDataUpdate = { [weak remoteSync] snapshot, accounts in
             remoteSync?.updateObservedData(snapshot: snapshot, accounts: accounts)
         }
@@ -134,8 +132,11 @@ final class UsageStore {
     private var activeRefreshTask: Task<Void, Never>?
     private var isPanelVisible = false
     private var pendingForceAccount = false
-    private var remoteCycleStart: Date?
-    private var localAccountCycleStart: Date?
+    private var pendingCycleRefresh = false
+    private static let cycleKey = "localWeeklyCycleWindows"
+    private var lastLocalWindows = UserDefaults.standard.data(forKey: UsageStore.cycleKey)
+        .flatMap { try? JSONDecoder().decode(LocalCycleWindows.self, from: $0) }
+    var remoteWindows: (@MainActor (Date) -> LocalCycleWindows?)?
     private var lastAccountRefresh: ContinuousClock.Instant?
     private(set) var snapshot: UsageSnapshot?
     private(set) var appAccounts: [AppAccountIdentity]?
@@ -149,23 +150,30 @@ final class UsageStore {
     var onSnapshotChange: (@MainActor () -> Void)?
     var onDataUpdate: (@MainActor (_ snapshot: UsageSnapshot?, _ accounts: [AppAccountIdentity]?) -> Void)?
 
-    var effectiveCycleStart: Date? { remoteCycleStart ?? localAccountCycleStart }
-
     func start() {
         guard pollingTask == nil else { return }
         startPolling(immediateRefresh: true)
     }
 
-    func setCycleStart(_ start: Date?) {
-        setRemoteCycleStart(start)
-    }
-
-    func setRemoteCycleStart(_ start: Date?) {
-        guard remoteCycleStart != start else { return }
-        remoteCycleStart = start
-        if isPanelVisible {
+    func cycleDidChange() {
+        if isRefreshing {
+            pendingCycleRefresh = true
+        } else if isPanelVisible {
             Task { await refresh() }
         }
+    }
+
+    private func cycleWindows(at now: Date) -> LocalCycleWindows {
+        if let remote = remoteWindows?(now) { return remote }
+        let local = LocalCycleWindows(accounts: appAccounts ?? [], now: now, previous: lastLocalWindows)
+        if local.hasWeekly, local != lastLocalWindows {
+            // Retain first exhaustion across launches without saving names or email addresses.
+            lastLocalWindows = local
+            if let data = try? JSONEncoder().encode(local) {
+                UserDefaults.standard.set(data, forKey: Self.cycleKey)
+            }
+        }
+        return local
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -236,7 +244,9 @@ final class UsageStore {
             }
             async let accounts = shouldRefreshAccount ? accountReader.currentAccounts() : nil
             var updatedSnapshot = false
-            if let next = await scanner.refresh(cycleStart: effectiveCycleStart) {
+            let scanTime = Date.now
+            let windows = cycleWindows(at: scanTime)
+            if let next = await scanner.refresh(now: scanTime, cycleWindows: windows) {
                 let previousToday = snapshot?.reports[.today]?.overall.tokens.total
                 snapshot = next
                 snapshotTick += 1
@@ -251,16 +261,17 @@ final class UsageStore {
             var updatedAccounts = false
             if let accounts = await accounts {
                 appAccounts = accounts
-                localAccountCycleStart = AppAccountIdentity.weeklyCycleStart(accounts: accounts, now: .now)
+                pendingCycleRefresh = pendingCycleRefresh || windows != cycleWindows(at: .now)
                 updatedAccounts = true
             }
             if updatedSnapshot || updatedAccounts {
                 onDataUpdate?(updatedSnapshot ? snapshot : nil, updatedAccounts ? appAccounts : nil)
             }
 
-            if pendingForceAccount {
+            if pendingForceAccount || pendingCycleRefresh {
+                nextForceAccount = pendingForceAccount
                 pendingForceAccount = false
-                nextForceAccount = true
+                pendingCycleRefresh = false
                 continue
             }
             break

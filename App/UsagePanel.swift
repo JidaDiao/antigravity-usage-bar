@@ -227,7 +227,7 @@ struct UsagePanel: View {
             if state.range == .cycle {
                 CycleSummaryCard(
                     remoteSync: remoteSync,
-                    now: .now,
+                    now: store.lastChecked ?? .now,
                     onOpenRemoteSettings: {
                         state.setSettings(true)
                         state.remoteSyncFocusTick += 1

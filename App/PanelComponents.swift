@@ -335,16 +335,17 @@ struct IconTile: View {
 struct TagLabel: View {
     let text: String
     var tinted = false
+    var color: Color? = nil
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         Text(text)
             .font(.system(size: 10.5, weight: tinted ? .semibold : .regular))
-            .foregroundStyle(tinted ? palette.accent : palette.muted)
+            .foregroundStyle(color ?? (tinted ? palette.accent : palette.muted))
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(tinted ? palette.accentSoft : palette.segmentTrack, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .background(color?.opacity(0.14) ?? (tinted ? palette.accentSoft : palette.segmentTrack), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             .fixedSize()
     }
 }
