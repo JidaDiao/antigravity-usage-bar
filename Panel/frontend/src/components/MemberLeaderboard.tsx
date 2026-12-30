@@ -21,6 +21,9 @@ import {
   relativeTime,
 } from '../lib/format';
 import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
+import { isMultiFamily } from '../lib/cycle';
+import { FamilyMeter, hasQuotaTrack } from './ui/FamilyMeter';
+import { FamilyShareDots } from './ui/FamilyShareDots';
 import { useFlip } from '../lib/motion';
 import { FairShareTick } from './ui/FairShareTick';
 import { SegmentedControl } from './ui/SegmentedControl';
@@ -103,18 +106,18 @@ export function MemberLeaderboard({
   const listRef = useRef<HTMLDivElement>(null);
   useFlip(listRef, users.map((u) => u.id).join(','));
   const maxTotal = users.reduce((m, u) => Math.max(m, u.usage.total_tokens), 0);
-  const hasFairShareBar =
-    range === 'week' &&
-    users.some((u) => {
-      const assigned = u.pools.filter((p) => p.pool_id !== null);
-      const hasUnassigned = u.pools.some((p) => p.pool_id === null && p.total_tokens > 0);
-      return (
-        !hasUnassigned &&
-        assigned.length === 1 &&
-        assigned[0].weekly_quota_share != null &&
-        computeFairShareReference(assigned[0].pool_member_count) !== null
-      );
-    });
+  const weeklyRows = users.map((user) => {
+    if (range !== 'week' && range !== 'cycle') return null;
+    const assigned = user.pools.filter((p) => p.pool_id !== null);
+    if (assigned.length !== 1 || user.pools.some((p) => p.pool_id === null && p.total_tokens > 0)) return null;
+    const pool = assigned[0];
+    const families = pool.weekly_by_family ?? [];
+    const multi = isMultiFamily(families);
+    if (!multi && (pool.weekly_quota_share == null || families[0]?.cycle_state === 'calendar_week')) return null;
+    const hasTick = families.length === 0 || families.some((f) => f.user_share_of_quota != null && hasQuotaTrack(f.cycle_state));
+    return { pool, multi, families, fairShare: hasTick ? computeFairShareReference(pool.pool_member_count) : null };
+  });
+  const hasFairShareBar = weeklyRows.some((row) => row?.fairShare);
 
   return (
     <section className="panel-card overflow-hidden anim-rise" style={{ ['--i' as string]: 3 }}>
@@ -161,18 +164,9 @@ export function MemberLeaderboard({
               ? formatCurrency(user.estimated_cost, costCurrency)
               : null;
             const relWidth = maxTotal > 0 ? (total / maxTotal) * 100 : 0;
-            const assignedPools = user.pools.filter((p) => p.pool_id !== null);
-            const hasUnassignedPoolUsage = user.pools.some((p) => p.pool_id === null && p.total_tokens > 0);
-            const singleWeeklyPool =
-              (range === 'week' || range === 'cycle') &&
-              !hasUnassignedPoolUsage &&
-              assignedPools.length === 1 &&
-              assignedPools[0].weekly_quota_share != null
-                ? assignedPools[0]
-                : null;
-            const fairShare = singleWeeklyPool
-              ? computeFairShareReference(singleWeeklyPool.pool_member_count)
-              : null;
+            const weekly = weeklyRows[index];
+            const singleWeeklyPool = weekly && !weekly.multi ? weekly.pool : null;
+            const fairShare = weekly?.fairShare ?? null;
 
             return (
               <div
@@ -182,7 +176,7 @@ export function MemberLeaderboard({
                 tabIndex={0}
                 onClick={() => onSelectUser(user.id)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     onSelectUser(user.id);
                   }
@@ -255,7 +249,7 @@ export function MemberLeaderboard({
                         </div>
                       </div>
 
-                      <div className="text-right tabular-nums shrink-0 flex items-start gap-1.5">
+                      <div className="text-right tabular-nums shrink-0 max-w-[60%] sm:max-w-none flex items-start gap-1.5">
                         <div>
                           <div
                             className="text-[16px] font-semibold text-[var(--fg)] leading-tight"
@@ -282,7 +276,9 @@ export function MemberLeaderboard({
                     </div>
 
                     {/* Full weekly quota bar (when user maps cleanly to one weekly pool) or trackless rank comparison bar */}
-                    {range === 'cycle' ? (
+                    {weekly?.multi ? (
+                      <FamilyMeter items={weekly.families} color={colorCss} fairShare={fairShare} />
+                    ) : range === 'cycle' && !singleWeeklyPool ? (
                       <div
                         className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden"
                         title={`占总用量 ${formatPercent(user.share, 1)} · ${formatExact(total)} Token`}
@@ -337,7 +333,9 @@ export function MemberLeaderboard({
                         {user.pools.map((p) => {
                           const poolShare = p.pool_share ?? p.share;
                           const chipFairShare = computeFairShareReference(p.pool_member_count);
-                          const hasWeeklyShare = p.pool_id !== null && p.weekly_quota_share != null;
+                          const multi = isMultiFamily(p.weekly_by_family);
+                          const hasWeeklyShare = !multi && p.pool_id !== null && p.weekly_quota_share != null
+                            && p.weekly_by_family?.[0]?.cycle_state !== 'calendar_week';
                           const showWeightedHint =
                             p.cost_split_mode === 'weighted_usage' &&
                             Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
@@ -359,7 +357,12 @@ export function MemberLeaderboard({
                               />
                               <span className="truncate max-w-[140px]">{p.pool_id !== null ? p.pool_name : '待归池账号'}</span>
                               {p.pool_id !== null ? (
-                                hasWeeklyShare ? (
+                                multi && p.weekly_by_family && (range === 'week' || range === 'cycle') ? (
+                                  <>
+                                    <span className="font-semibold text-[var(--fg)]">池内 {formatPercent(poolShare, 1)}</span>
+                                    <FamilyShareDots source={p.weekly_by_family} />
+                                  </>
+                                ) : hasWeeklyShare ? (
                                   range === 'week' || range === 'cycle' ? (
                                     <>
                                       <span className="font-semibold text-[var(--fg)]">池内 {formatPercent(poolShare, 1)}</span>
@@ -402,7 +405,7 @@ export function MemberLeaderboard({
                                 e.stopPropagation();
                                 onSelectPool(p.pool_id!);
                               }}
-                              className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer max-w-full"
+                              className="press inline-flex whitespace-nowrap items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer max-w-full"
                             >
                               {content}
                             </button>

@@ -11,7 +11,8 @@ import {
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { AnimatedNumber } from './ui/AnimatedNumber';
 import { formatDurationZh } from '../lib/quota';
-import { formatCycleDateShanghai } from '../lib/cycle';
+import { FamilyDot } from './ui/FamilyShareDots';
+import { familyLabel, formatCycleDateShanghai, projectBucket, sortFamilies } from '../lib/cycle';
 
 interface OverviewHeroProps {
   data: OverviewResponse;
@@ -20,6 +21,8 @@ interface OverviewHeroProps {
   nowMs: number;
   onToggleCompact: () => void;
 }
+
+const cycleChip = 'inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--bg-tint)] text-[11.5px] text-[var(--muted)] whitespace-nowrap shrink-0';
 
 const RANGE_TITLE: Record<string, string> = {
   cycle: '本期',
@@ -64,45 +67,39 @@ export function OverviewHero({ data, viewMode, compact, nowMs, onToggleCompact }
 
   const cycleMeta = useMemo(() => {
     if (data.range.key !== 'cycle') return null;
-    const start = formatCycleDateShanghai(data.range.cycle_start);
-    const resetAt = data.range.cycle_reset_at ? Date.parse(data.range.cycle_reset_at) : NaN;
-    const resetLabel = formatCycleDateShanghai(data.range.cycle_reset_at);
-    const futureResets = data.pools
-      .flatMap((pool) => {
-        const weekly = pool.weekly_quota;
-        const candidates = [weekly?.cycle_reset_at, ...(weekly?.buckets ?? []).map((bucket) => bucket.cycle_reset_at)];
-        return candidates
-          .filter((value): value is string => Boolean(value))
-          .map((value) => ({ pool: pool.name, value, time: Date.parse(value) }))
-          .filter((item) => Number.isFinite(item.time) && item.time > nowMs);
+    const entries = data.pools.flatMap((pool) =>
+      sortFamilies(pool.weekly_quota?.buckets ?? []).map((bucket) => {
+        const b = projectBucket(bucket, nowMs);
+        const start = formatCycleDateShanghai(b.cycle_start);
+        const reset = formatCycleDateShanghai(b.reset_time);
+        const status = b.cycle_state === 'active' ? (start ? `${start} 起` : '本期起点未知')
+          : b.cycle_state === 'reset_idle' ? '已刷新 · 暂未消耗'
+          : b.cycle_state === 'exhausted' ? '已用完' : '按自然周';
+        const detail = [start && `${start} 起`, reset && `${reset} 重置`,
+          b.cycle_state !== 'active' && status, b.cycle_state !== 'calendar_week' && `已用 ${formatPercent(b.used_fraction)}`];
+        return {
+          key: `${pool.id}-${b.family}`, pool: pool.name, family: b.family, state: b.cycle_state,
+          start: Date.parse(b.cycle_start), reset: Date.parse(b.reset_time ?? ''), status,
+          title: `${pool.name} · ${familyLabel(b.family)}：${detail.filter(Boolean).join(' · ')}`,
+        };
       })
-      .sort((a, b) => a.time - b.time);
-    const effectiveReset = Number.isFinite(resetAt) && resetAt > nowMs ? resetAt : futureResets[0]?.time ?? NaN;
-    const duration = Number.isFinite(effectiveReset)
-      ? formatDurationZh(Math.max(0, Math.ceil((effectiveReset - nowMs) / 1000)))
-      : '';
+    );
+    const starts = entries.map((e) => e.start);
+    const uniform = entries.length > 0 && entries.every((e) => e.state === 'active' && e.reset === entries[0].reset)
+      && Math.max(...starts) - Math.min(...starts) <= 600_000;
+    const start = formatCycleDateShanghai(uniform ? new Date(Math.min(...starts)).toISOString() : data.range.cycle_start);
     const base = start ? `${start} 起` : '本期起点未知';
-    if (data.range.cycle_source === 'calendar_week') {
-      return { text: `${base} · 按自然周统计`, chip: '暂无实时周额度，按自然周一 00:00 起算', title: '' };
+    if (data.range.cycle_source === 'calendar_week' && entries.every((e) => e.state === 'calendar_week')) {
+      return { text: `${base} · 按自然周统计`, chip: '暂无实时周额度，按自然周一 00:00 起算' };
     }
-    if (data.range.has_multiple_cycles) {
-      const poolLines = Array.from(new Map(futureResets.map((item) => [`${item.pool}|${item.value}`, item])).values())
-        .map((item) => `${item.pool}：${formatCycleDateShanghai(item.value) ?? item.value} 重置`)
-        .join('\n');
-      return {
-        text: `${base} · ${duration ? `${duration}后重置` : '等待新周期数据'}`,
-        chip: '各订阅池重置时间不同',
-        title: poolLines,
-      };
+    const reset = entries.length ? Math.min(...entries.map((e) => e.reset).filter((t) => t > nowMs))
+      : Date.parse(data.range.cycle_reset_at ?? '');
+    const duration = formatDurationZh((reset - nowMs) / 1000);
+    if (entries.length && !uniform) {
+      return { text: `各模型族独立起算${duration ? ` · 最近一次重置 ${duration}后` : ''}`, entries };
     }
-    if (Number.isFinite(resetAt) && resetAt <= nowMs) {
-      return { text: `${base} · 已到重置时间，等待新周期数据`, chip: null, title: '' };
-    }
-    return {
-      text: `${base}${duration ? ` · ${duration}后重置${resetLabel ? `（${resetLabel}）` : ''}` : ''}`,
-      chip: null,
-      title: '',
-    };
+    const resetLabel = duration ? formatCycleDateShanghai(new Date(reset).toISOString()) : null;
+    return { text: `${base}${duration ? ` · ${duration}后重置（${resetLabel}）` : reset <= nowMs ? ' · 已到重置时间，等待新周期数据' : ''}` };
   }, [data, nowMs]);
 
   useEffect(() => {
@@ -190,10 +187,26 @@ export function OverviewHero({ data, viewMode, compact, nowMs, onToggleCompact }
                 ? cycleMeta?.text
                 : `${data.range.from} ~ ${data.range.to}`}
             </p>
+            {!scrubBucket && cycleMeta?.entries && (
+              <div className="scroll-rail mt-2 flex flex-nowrap sm:flex-wrap gap-1.5 pr-7 sm:pr-0" tabIndex={0} aria-label="各模型族周期">
+                {cycleMeta.entries.slice(0, cycleMeta.entries.length > 4 ? 3 : 4).map((e) => (
+                  <span key={e.key} title={e.title} className={cycleChip}>
+                    <FamilyDot family={e.family} />
+                    {data.pools.length > 1 && <><span className="max-w-[8em] truncate">{e.pool}</span> · </>}
+                    {familyLabel(e.family, true)} ·
+                    <span className={e.state === 'exhausted' ? 'text-[var(--red)]' : undefined}>{e.status}</span>
+                  </span>
+                ))}
+                {cycleMeta.entries.length > 4 && (
+                  <span className={cycleChip} title={cycleMeta.entries.map((e) => e.title).join('\n')}>
+                    +{cycleMeta.entries.length - 3}
+                  </span>
+                )}
+              </div>
+            )}
             {!scrubBucket && cycleMeta?.chip && (
               <span
                 className="mt-2 inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--bg-tint)] text-[11.5px] text-[var(--muted)]"
-                title={cycleMeta.title || undefined}
               >
                 <Info className="w-3 h-3 text-[var(--faint)]" aria-hidden="true" />
                 {cycleMeta.chip}

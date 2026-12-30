@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Calculator,
+  Lock,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -26,34 +27,15 @@ import {
 import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { groupLiveQuotaBuckets } from './LiveQuotaPanel';
 import { FairShareTick } from './ui/FairShareTick';
+import { CycleReading, CycleStateTag, SampleHint } from './ui/CycleStateTag';
+import { FamilyDot } from './ui/FamilyShareDots';
+import { hasQuotaTrack, remainingTone } from './ui/FamilyMeter';
+import { formatCycleDateShanghai, computeLiveBucketTiming, familyLabel, isMultiFamily, projectWeeklyQuota } from '../lib/cycle';
+export { computeLiveBucketTiming, type LiveBucketTiming } from '../lib/cycle';
 
-export interface LiveBucketTiming {
-  isExpired: boolean;
-  resetInSeconds: number | null;
-}
-
-export function computeLiveBucketTiming(
-  resetTime: string | null,
-  fallbackExpired: boolean,
-  fallbackSeconds: number | null,
-  nowMs: number
-): LiveBucketTiming {
-  if (resetTime) {
-    const resetMs = Date.parse(resetTime);
-    if (!Number.isNaN(resetMs)) {
-      if (resetMs <= nowMs) {
-        return { isExpired: true, resetInSeconds: 0 };
-      }
-      return {
-        isExpired: false,
-        resetInSeconds: Math.max(0, Math.floor((resetMs - nowMs) / 1000)),
-      };
-    }
-  }
-  return {
-    isExpired: fallbackExpired,
-    resetInSeconds: fallbackSeconds,
-  };
+function usedTone(used: number) {
+  return used >= 0.8 ? 'font-semibold text-[var(--red)]'
+    : used >= 0.5 ? 'font-semibold text-[var(--amber)]' : 'font-semibold text-[var(--fg)]';
 }
 
 export interface WeeklyBarLayout {
@@ -141,7 +123,7 @@ interface WeeklyQuotaDistributionProps {
 }
 
 export function WeeklyQuotaDistribution({
-  weeklyQuota,
+  weeklyQuota: snapshot,
   liveQuota,
   monthlyCost,
   costCurrency,
@@ -152,9 +134,16 @@ export function WeeklyQuotaDistribution({
   onSelectUser,
 }: WeeklyQuotaDistributionProps) {
   const [show5h, setShow5h] = useState(false);
-  const fairShare = computeFairShareReference(
-    Math.max(participantCount ?? 0, weeklyQuota.participants.length)
-  );
+  const weeklyQuota = projectWeeklyQuota(snapshot, nowMs);
+  const { buckets } = weeklyQuota;
+  const active = buckets.some((b) => b.cycle_state === 'active');
+  const hasTrack = buckets.some((b) => hasQuotaTrack(b.cycle_state));
+  const summaryTokens = active ? weeklyQuota.estimated_full_week_tokens : weeklyQuota.cycle_total_tokens;
+  const summaryUsd = active ? weeklyQuota.estimated_full_week_api_cost_usd : weeklyQuota.cycle_api_cost_usd;
+  const estimateTone = active && weeklyQuota.low_confidence ? 'font-medium text-[var(--secondary)]' : 'font-semibold text-[var(--fg)]';
+  const fairShare = hasTrack
+    ? computeFairShareReference(Math.max(participantCount ?? 0, weeklyQuota.participants.length))
+    : null;
 
   // Consolidate 5h buckets (handles legacy 7-row snapshots cleanly when expanded)
   const fiveHourDisplayBuckets: Array<{
@@ -250,19 +239,17 @@ export function WeeklyQuotaDistribution({
                 bucket.reset_in_seconds,
                 nowMs
               );
-              const layout = computeWeeklyBarLayout(bucket, timing.isExpired);
-              const isTinyUsed = !timing.isExpired && layout.usedWidthPct > 0 && layout.usedWidthPct < 1;
-              const usedPctInt = Math.round(layout.usedWidthPct);
-              const remPctInt = Math.max(0, 100 - usedPctInt);
-              const usedPctLabel = isTinyUsed ? '<1%' : `${usedPctInt}%`;
-              const remPctLabel = isTinyUsed ? '>99%' : `${remPctInt}%`;
-              const usedTone = timing.isExpired
-                ? 'text-[var(--faint)]'
-                : usedPctInt >= 80
-                ? 'text-[var(--red)]'
-                : usedPctInt >= 50
-                ? 'text-[var(--amber)]'
-                : 'text-[var(--fg)]';
+              const state = bucket.cycle_state;
+              const idle = state === 'reset_idle';
+              const exhausted = state === 'exhausted';
+              const label = familyLabel(bucket.family);
+              const layout = computeWeeklyBarLayout(bucket, idle);
+              const usedPctLabel = formatPercent(bucket.used_fraction);
+              const remPctLabel = formatPercent(bucket.remaining_fraction);
+              const time = formatCycleDateShanghai(bucket.exhausted_at);
+              const title = idle ? `${label} 已刷新，本期暂未消耗`
+                : exhausted ? `${label} 本期已用完${time ? `（${time}）` : ''}`
+                : `${label}：已用 ${usedPctLabel}，剩余 ${remPctLabel}${fairShare ? `（${fairShare.label}）` : ''}`;
 
               return (
                 <div
@@ -271,72 +258,66 @@ export function WeeklyQuotaDistribution({
                 >
                   {/* Bucket title + Used/Remaining % + Reset countdown */}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] tabular-nums">
-                    <span className="font-semibold text-[var(--fg)]">{bucket.label}</span>
-                    <div className="flex items-center gap-1.5 text-[12px]">
-                      {timing.isExpired ? (
-                        <span className="text-[var(--faint)]">已重置</span>
-                      ) : (
+                    <span className="font-semibold text-[var(--fg)]">{label}</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <CycleStateTag state={state} />
+                      {idle && <span className="text-[var(--green)]">剩 100% · 暂未消耗</span>}
+                      {state === 'active' && (
                         <>
-                          <span className={`font-semibold ${usedTone}`}>已用 {usedPctLabel}</span>
-                          <span className="text-[var(--faint)]">·</span>
-                          <span className="text-[var(--muted)]">剩 {remPctLabel}</span>
-                          {timing.resetInSeconds !== null && timing.resetInSeconds > 0 && (
-                            <span className="text-[var(--faint)]">
-                              · {formatCountdown(timing.resetInSeconds)}
-                            </span>
-                          )}
+                          <span className={usedTone(bucket.used_fraction)}>已用 {usedPctLabel}</span> ·
+                          <span className={remainingTone(layout.remainingPct, false)}>剩 {remPctLabel}</span>
                         </>
                       )}
-                    </div>
-                  </div>
-
-                  {/* Signature 100%-wide Weekly Bar: colored used segments + gray remaining */}
-                  <div className="relative py-[2px]">
-                    <div
-                      className="h-3 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative flex"
-                      title={
-                        timing.isExpired
-                          ? `${bucket.label} 周窗口已重置`
-                          : `${bucket.label}：已用 ${usedPctLabel}，剩余 ${remPctLabel}${fairShare ? `（${fairShare.label}）` : ''}`
-                      }
-                    >
-                      {layout.usedWidthPct > 0 && (
-                        <div
-                          className="h-full flex overflow-hidden transition-all duration-300"
-                          style={{
-                            width: `${layout.usedWidthPct}%`,
-                            borderTopLeftRadius: '9999px',
-                            borderBottomLeftRadius: '9999px',
-                            borderTopRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
-                            borderBottomRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
-                          }}
-                        >
-                          {layout.unattributed ? (
-                            <div
-                              className="h-full w-full bg-[var(--accent)]/45"
-                              title={`已用 ${usedPctLabel}（暂缺对应模型上报日志，未细分到成员）`}
-                            />
-                          ) : (
-                            layout.segments.map((seg) => (
-                              <div
-                                key={seg.key}
-                                className="h-full border-r border-[var(--card)]/75 last:border-r-0 transition-all duration-300"
-                                style={{
-                                  width: `${seg.widthPctInsideUsed}%`,
-                                  backgroundColor: memberColorVar(seg.userColor),
-                                }}
-                        title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占总用量 ${formatPercent(seg.shareOfUsed, 1)} · 占整周 ${formatQuotaPercent(seg.shareOfQuota)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
-                              />
-                            ))
-                          )}
-                        </div>
+                      {hasQuotaTrack(state) && timing.resetInSeconds != null && timing.resetInSeconds > 0 && (
+                        <span className="text-[var(--faint)]">· {formatCountdown(timing.resetInSeconds)}</span>
                       )}
                     </div>
-                    {!timing.isExpired && <FairShareTick fairShare={fairShare} />}
                   </div>
 
+                  {state !== 'calendar_week' && (
+                    <div className="relative py-[2px]">
+                      <div
+                        className={`h-3 w-full rounded-full overflow-hidden relative flex ${exhausted ? 'bg-[var(--red-soft)]' : 'bg-[var(--segment-track)]'}`}
+                        title={title}
+                      >
+                        {layout.usedWidthPct > 0 && (
+                          <div
+                            className="h-full flex overflow-hidden transition-all duration-300"
+                            style={{
+                              width: `${layout.usedWidthPct}%`,
+                              borderTopLeftRadius: '9999px',
+                              borderBottomLeftRadius: '9999px',
+                              borderTopRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
+                              borderBottomRightRadius: layout.usedWidthPct >= 99.5 ? '9999px' : '3px',
+                            }}
+                          >
+                            {layout.unattributed ? (
+                              <div
+                                className="h-full w-full bg-[var(--accent)]/45"
+                                title={`已用 ${usedPctLabel}（暂缺对应模型上报日志，未细分到成员）`}
+                              />
+                            ) : (
+                              layout.segments.map((seg) => (
+                                <div
+                                  key={seg.key}
+                                  className="h-full border-r border-[var(--card)]/75 last:border-r-0 transition-all duration-300"
+                                  style={{
+                                    width: `${seg.widthPctInsideUsed}%`,
+                                    backgroundColor: memberColorVar(seg.userColor),
+                                  }}
+                                  title={`${seg.userName}${seg.isSelf ? '（我）' : ''}：占已用 ${formatPercent(seg.shareOfUsed, 1)} · 占整周 ${formatQuotaPercent(seg.shareOfQuota)} · ${formatExact(seg.tokens)} Token（API 约 ${formatCurrency(seg.apiCostUsd, 'USD')}）`}
+                                />
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      {!idle && <FairShareTick fairShare={fairShare} />}
+                    </div>
+                  )}
+
                   {/* Per-user colored legend chips for this weekly bucket */}
-                  {!timing.isExpired && layout.segments.length > 0 && (
+                  {hasQuotaTrack(state) && layout.segments.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
                       {layout.segments.map((seg) => {
                         const content = (
@@ -354,7 +335,7 @@ export function WeeklyQuotaDistribution({
                               </span>
                             )}
                             <span className={seg.isSelf ? 'font-semibold text-[var(--accent)]' : 'font-semibold text-[var(--fg)]'}>
-                              占总用量 {formatPercent(seg.shareOfUsed, 1)}
+                              占已用 {formatPercent(seg.shareOfUsed, 1)}
                             </span>
                             <span className="text-[var(--faint)]">
                               (占整周 {formatQuotaPercent(seg.shareOfQuota)} · {formatTokens(seg.tokens, compact)})
@@ -367,7 +348,7 @@ export function WeeklyQuotaDistribution({
                               key={seg.key}
                               type="button"
                               onClick={() => onSelectUser(seg.userId!)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--separator)] bg-[var(--card)] hover:border-[var(--accent)]/45 transition-colors cursor-pointer"
+                              className="inline-flex max-w-full flex-wrap items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--separator)] bg-[var(--card)] hover:border-[var(--accent)]/45 transition-colors cursor-pointer"
                             >
                               {content}
                             </button>
@@ -376,7 +357,7 @@ export function WeeklyQuotaDistribution({
                         return (
                           <span
                             key={seg.key}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                            className={`inline-flex max-w-full flex-wrap items-center gap-1 px-2 py-0.5 rounded-md border ${
                               seg.isSelf
                                 ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]/35'
                                 : 'border-[var(--separator)] bg-[var(--card)]'
@@ -389,88 +370,41 @@ export function WeeklyQuotaDistribution({
                     </div>
                   )}
 
-                  {/* Per-family Full-Week (100%) Projection line */}
-                  {bucket.estimated_full_week_tokens !== null && !timing.isExpired && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--separator)]/70 text-[12px] text-[var(--muted)] tabular-nums">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="inline-flex items-center gap-1 text-[var(--secondary)] font-medium">
-                          <Calculator className="w-3 h-3 text-[var(--accent)]" />
-                          满周估算
-                        </span>
-                        <span
-                          className="font-semibold text-[var(--fg)]"
-                          title={`估算满周精确值：${formatExact(bucket.estimated_full_week_tokens)} Token`}
-                        >
-                          ≈ {formatTokens(bucket.estimated_full_week_tokens, compact)}
-                        </span>
-                        <span className="text-[var(--faint)]">·</span>
-                        <span className="font-semibold text-[var(--accent)]">
-                          ≈ {formatCurrency(bucket.estimated_full_week_api_cost_usd, 'USD')}
-                        </span>
-                        <span className="text-[var(--faint)]">
-                          （已用 {formatTokens(bucket.cycle_tokens, compact)} /{' '}
-                          {formatCurrency(bucket.cycle_api_cost_usd, 'USD')}）
-                        </span>
-                        {bucket.low_confidence && (
-                          <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px]">
-                            样本&lt;5%
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )}
+                  <CycleReading bucket={bucket} compact={compact} />
                 </div>
               );
             })}
           </div>
 
           {/* Combined Full-Week Projection Summary Card */}
-          <div className="rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/25 p-3.5 space-y-2">
+          <div className="@container rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/25 px-2 sm:px-3.5 py-3.5 space-y-2">
             <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-[var(--fg)]">
-              <Calculator className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>满周估算</span>
-              {weeklyQuota.is_partial_estimate && (
+              {active && <Calculator className="w-3.5 h-3.5 text-[var(--accent)]" />}
+              {!active && buckets.some((b) => b.cycle_state === 'exhausted') && <Lock className="w-3.5 h-3.5" />}
+              <span>{active ? '满周估算' : '本期实耗'}</span>
+              {active && weeklyQuota.is_partial_estimate && (
                 <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
                   部分估算
                 </span>
               )}
-              {weeklyQuota.low_confidence && (
-                <span className="px-1.5 py-0.2 rounded bg-[var(--amber-soft)] text-[var(--amber)] text-[11px] font-medium">
-                  样本&lt;5%
-                </span>
-              )}
+              {active && weeklyQuota.low_confidence && <SampleHint />}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+            <div className="grid grid-cols-2 @min-[600px]:grid-cols-4 gap-2.5 tabular-nums">
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[11px] text-[var(--muted)]">满周 Token</div>
-                <div
-                  className="text-[15px] font-semibold text-[var(--fg)] mt-0.5"
-                  title={
-                    weeklyQuota.estimated_full_week_tokens !== null
-                      ? `${formatExact(weeklyQuota.estimated_full_week_tokens)} Token`
-                      : undefined
-                  }
-                >
-                  {weeklyQuota.estimated_full_week_tokens !== null
-                    ? `≈ ${formatTokens(weeklyQuota.estimated_full_week_tokens, compact)}`
-                    : '—'}
+                <div className="text-[11px] text-[var(--muted)]">{active ? '满周' : '本期'} Token</div>
+                <div className={`text-[15px] mt-0.5 break-all ${estimateTone}`}
+                  title={summaryTokens == null ? undefined : `${formatExact(summaryTokens)} Token`}>
+                  {summaryTokens == null ? '—' : `${active ? '≈ ' : ''}${formatTokens(summaryTokens, compact)}`}
                 </div>
-                <div className="text-[11px] text-[var(--faint)] truncate">
-                  已用 {formatTokens(weeklyQuota.cycle_total_tokens, compact)}
-                </div>
+                {active && <div className="text-[11px] text-[var(--faint)] truncate">已用 {formatTokens(weeklyQuota.cycle_total_tokens, compact)}</div>}
               </div>
-
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
-                <div className="text-[11px] text-[var(--muted)]">满周 API 价值</div>
-                <div className="text-[15px] font-semibold text-[var(--accent)] mt-0.5">
-                  {weeklyQuota.estimated_full_week_api_cost_usd !== null
-                    ? `≈ ${formatCurrency(weeklyQuota.estimated_full_week_api_cost_usd, 'USD')}`
-                    : '—'}
+                <div className="text-[11px] text-[var(--muted)]">{active ? '满周' : '本期'} API 价值</div>
+                <div className={`text-[15px] mt-0.5 break-all ${estimateTone}`}>
+                  {summaryUsd == null ? '—' : `${active ? '≈ ' : ''}${formatCurrency(summaryUsd, 'USD')}`}
                 </div>
-                <div className="text-[11px] text-[var(--faint)] truncate">
-                  已用 {formatCurrency(weeklyQuota.cycle_api_cost_usd, 'USD')}
-                </div>
+                {active && <div className="text-[11px] text-[var(--faint)] truncate">已用 {formatCurrency(weeklyQuota.cycle_api_cost_usd, 'USD')}</div>}
               </div>
 
               <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
@@ -489,18 +423,31 @@ export function WeeklyQuotaDistribution({
                 </div>
               </div>
 
-              <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-3 py-2">
+              <div className="rounded-lg bg-[var(--card)]/90 border border-[var(--separator)] px-1.5 sm:px-3 py-2">
                 <div className="text-[11px] text-[var(--muted)]">周已用</div>
-                <div className="text-[15px] font-semibold text-[var(--fg)] mt-0.5">
-                  {weeklyQuota.overall_used_fraction !== null
-                    ? formatPercent(weeklyQuota.overall_used_fraction)
-                    : '—'}
-                </div>
-                <div className="text-[11px] text-[var(--faint)] truncate">
-                  {weeklyQuota.overall_remaining_fraction !== null
-                    ? `剩 ${formatPercent(weeklyQuota.overall_remaining_fraction)}`
-                    : '—'}
-                </div>
+                {isMultiFamily(buckets) ? (
+                  <div className="mt-1 space-y-0.5" title={buckets.map((b) => `${familyLabel(b.family)} ${
+                    b.cycle_state === 'reset_idle' ? '已刷新，暂未消耗' : b.cycle_state === 'calendar_week' ? '按自然周'
+                      : `已用 ${formatPercent(b.used_fraction)} · 剩 ${formatPercent(b.remaining_fraction)}`
+                  }`).join('\n')}>
+                    {buckets.map((b) => (
+                      <div key={b.family} className="flex items-center justify-between gap-1 text-[12px] leading-[18px]">
+                        <span className="flex gap-1 items-center min-w-0 text-[var(--secondary)]">
+                          <FamilyDot family={b.family} /><span className="truncate">{familyLabel(b.family, true)}</span>
+                        </span>
+                        <span className={`shrink-0 ${hasQuotaTrack(b.cycle_state) ? usedTone(b.used_fraction) : 'text-[var(--faint)]'}`}>
+                          {b.cycle_state === 'active' ? formatPercent(b.used_fraction)
+                            : b.cycle_state === 'reset_idle' ? '待消耗' : b.cycle_state === 'exhausted' ? '已用完' : '自然周'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : buckets[0]?.cycle_state === 'calendar_week' ? '按自然周' : (
+                  <>
+                    <div className="text-[15px] font-semibold text-[var(--fg)] mt-0.5">{formatPercent(weeklyQuota.overall_used_fraction)}</div>
+                    <div className="text-[11px] text-[var(--faint)] truncate">剩 {formatPercent(weeklyQuota.overall_remaining_fraction)}</div>
+                  </>
+                )}
               </div>
             </div>
           </div>

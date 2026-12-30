@@ -18,6 +18,9 @@ import {
   planTypeLabel,
 } from '../lib/format';
 import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
+import { isMultiFamily, projectWeeklyQuota } from '../lib/cycle';
+import { FamilyMeter, hasQuotaTrack } from './ui/FamilyMeter';
+import { FamilyShareDots } from './ui/FamilyShareDots';
 import { useFlip } from '../lib/motion';
 import { FairShareTick } from './ui/FairShareTick';
 import { SegmentedControl } from './ui/SegmentedControl';
@@ -84,6 +87,7 @@ export function PoolLeaderboard({
   viewMode,
   range,
   compact,
+  nowMs,
   onViewModeChange,
   onSelectPool,
   onSelectUser,
@@ -212,14 +216,16 @@ export function PoolLeaderboard({
               pool.quota_monthly?.level === 'exceeded';
             const members = pool.user_breakdown.filter((u) => u.usage.total_tokens > 0);
             const hasCost = pool.monthly_cost !== null && pool.monthly_cost > 0;
-            const wq = pool.weekly_quota ?? null;
+            const wq = pool.weekly_quota && projectWeeklyQuota(pool.weekly_quota, nowMs);
+            const multi = isMultiFamily(wq?.buckets);
+            const singleState = wq?.buckets[0]?.cycle_state;
             const useWeeklyBar =
-              (range === 'week' || range === 'cycle') && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+              (range === 'week' || range === 'cycle') && Boolean(wq?.has_weekly_quota && (multi || (wq.overall_used_fraction !== null && singleState !== 'calendar_week')));
             const fairShare = computeFairShareReference(
               Math.max(pool.participant_count, wq?.participants.length ?? 0)
             );
             const weeklyRemainingFrac =
-              wq?.has_weekly_quota && wq.overall_remaining_fraction !== null && wq.overall_remaining_fraction !== undefined
+              !multi && singleState !== 'calendar_week' && wq?.has_weekly_quota && wq.overall_remaining_fraction !== null && wq.overall_remaining_fraction !== undefined
                 ? wq.overall_remaining_fraction
                 : null;
             const weeklyRemainingPctInt = weeklyRemainingFrac !== null ? Math.round(weeklyRemainingFrac * 100) : null;
@@ -231,7 +237,7 @@ export function PoolLeaderboard({
                   tabIndex={0}
                   onClick={() => onSelectPool(pool.id)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                       e.preventDefault();
                       onSelectPool(pool.id);
                     }
@@ -282,7 +288,7 @@ export function PoolLeaderboard({
                           </p>
                         </div>
 
-                        <div className="text-right tabular-nums shrink-0 flex items-start gap-1.5">
+                        <div className="text-right tabular-nums shrink-0 max-w-[60%] sm:max-w-none flex items-start gap-1.5">
                           <div>
                             <div className="text-[16px] font-semibold text-[var(--fg)] leading-tight" title={`精确值：${formatExact(total)} Token`}>
                               {formatTokens(total, compact)}
@@ -301,7 +307,9 @@ export function PoolLeaderboard({
                       </div>
 
                       {/* Weekly quota progress bar (in week view with weekly quota) or range consumption composition bar */}
-                      {useWeeklyBar && wq ? (
+                      {useWeeklyBar && wq && multi ? (
+                        <FamilyMeter items={wq.buckets} color={colorCss} fairShare={fairShare} />
+                      ) : useWeeklyBar && wq ? (
                         (() => {
                           const usedFrac = Math.max(0, Math.min(1, wq.overall_used_fraction ?? 0));
                           const usedPct = usedFrac > 0 ? Math.min(Math.max(usedFrac * 100, 1), 100) : 0;
@@ -335,7 +343,7 @@ export function PoolLeaderboard({
                                   </div>
                                 )}
                               </div>
-                              <FairShareTick fairShare={fairShare} />
+                              {hasQuotaTrack(singleState) && <FairShareTick fairShare={fairShare} />}
                             </div>
                           );
                         })()
@@ -365,7 +373,7 @@ export function PoolLeaderboard({
                                 hasCost && breakdownUser && breakdownUser.estimated_cost !== null
                                   ? breakdownUser.estimated_cost
                                   : null;
-                              const chipTitle = `${p.user_name}：池内 ${formatPercent(p.share_of_used, 1)} · 占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)} · ${formatExact(p.cycle_tokens)} Token${
+                              const chipTitle = `${p.user_name}：池内 ${formatPercent(p.share_of_used, 1)}${multi ? '' : ` · 占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)}`} · ${formatExact(p.cycle_tokens)} Token${
                                 chipCost !== null ? ` · 预计 AA ${formatCurrency(chipCost, pool.cost_currency)}` : ''
                               }`;
                               const content = (
@@ -374,10 +382,12 @@ export function PoolLeaderboard({
                                     className="w-2 h-2 rounded-full shrink-0"
                                     style={{ backgroundColor: memberColorVar(p.user_color) }}
                                   />
-                                  <span>{p.user_name}</span>
+                                  <span className="truncate">{p.user_name}</span>
                                   <span className={p.cycle_tokens > 0 ? 'font-semibold text-[var(--fg)]' : 'text-[var(--faint)]'}>
-                                    池内 {formatPercent(p.share_of_used, 1)} · 占整周 {formatQuotaPercent(p.share_of_weekly_quota, 0)}
+                                    池内 {formatPercent(p.share_of_used, 1)}
+                                    {!multi && ` · 占整周 ${formatQuotaPercent(p.share_of_weekly_quota, 0)}`}
                                   </span>
+                                  {multi && <FamilyShareDots source={p.by_family} />}
                                   {chipCost !== null && (
                                     <span className="text-[var(--accent)] font-medium">
                                       {formatCurrency(chipCost, pool.cost_currency)}
@@ -394,7 +404,7 @@ export function PoolLeaderboard({
                                     e.stopPropagation();
                                     onSelectUser(p.user_id!);
                                   }}
-                                  className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
+                                  className="press inline-flex max-w-full whitespace-nowrap items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
                                 >
                                   {content}
                                 </button>
@@ -402,7 +412,7 @@ export function PoolLeaderboard({
                                 <span
                                   key={p.user_id ?? 'unassigned'}
                                   title={chipTitle}
-                                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
+                                  className="inline-flex max-w-full whitespace-nowrap items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
                                 >
                                   {content}
                                 </span>
@@ -431,7 +441,7 @@ export function PoolLeaderboard({
                                     e.stopPropagation();
                                     onSelectUser(u.user_id!);
                                   }}
-                                  className="press inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
+                                  className="press inline-flex max-w-full whitespace-nowrap items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums hover:bg-[var(--segment-track)] cursor-pointer"
                                 >
                                   {content}
                                 </button>
@@ -439,7 +449,7 @@ export function PoolLeaderboard({
                                 <span
                                   key={u.user_id ?? 'unassigned'}
                                   title={chipTitle}
-                                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
+                                  className="inline-flex max-w-full whitespace-nowrap items-center gap-1.5 h-7 px-2.5 rounded-full bg-[var(--bg-tint)] text-[12px] text-[var(--secondary)] tabular-nums"
                                 >
                                   {content}
                                 </span>

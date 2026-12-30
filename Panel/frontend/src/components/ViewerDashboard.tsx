@@ -13,7 +13,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import type { SeriesBucket, ViewerPersonalDashboardResponse } from '../types/api';
+import type { CostCurrency, SeriesBucket, ViewerPersonalDashboardResponse } from '../types/api';
 import {
   detectModelFamily,
   familyColorVar,
@@ -32,7 +32,11 @@ import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { QuotaChargeStrip, type ChargeSource } from './QuotaCharge';
 import { AnimatedNumber } from './ui/AnimatedNumber';
 import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
-import { formatCycleDateShanghai } from '../lib/cycle';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { PreviousCycle, SampleHint } from './ui/CycleStateTag';
+import { FamilyShareDots } from './ui/FamilyShareDots';
+import { hasQuotaTrack } from './ui/FamilyMeter';
+import { familyLabel, isMultiFamily, projectWeeklyQuota, formatCycleDateShanghai } from '../lib/cycle';
 
 interface ViewerDashboardProps {
   data: ViewerPersonalDashboardResponse;
@@ -429,19 +433,16 @@ export function ViewerDashboard({
             {data.subscriptions.map((sub) => {
               const pColor = memberColorVar(sub.pool_color);
               const showMonthlyCost = sub.monthly_cost !== null && sub.monthly_cost > 0;
-              const wk = sub.weekly_quota ?? null;
-                  const useWeekly = Boolean(wk?.has_weekly_quota && (data.range.key === 'week' || data.range.key === 'cycle'));
+              const wk = sub.weekly_quota && projectWeeklyQuota(sub.weekly_quota, nowMs);
+              const multi = isMultiFamily(wk?.buckets);
+              const useWeekly = Boolean(wk?.has_weekly_quota && (data.range.key === 'week' || data.range.key === 'cycle'));
               const wkParticipants = useWeekly ? (wk?.participants ?? []) : [];
               const myWk = useWeekly ? (wkParticipants.find((p) => p.is_self) ?? null) : null;
-              const myDisplayedShare = useWeekly && myWk ? myWk.share_of_used : sub.my_share;
+              const myDisplayedShare = useWeekly ? myWk?.share_of_used ?? 0 : sub.my_share;
               const myQuotaShare = useWeekly && myWk ? myWk.share_of_weekly_quota : null;
-              const myDisplayedTokens = useWeekly && myWk ? myWk.cycle_tokens : sub.my_usage.total_tokens;
+              const myDisplayedTokens = useWeekly ? myWk?.cycle_tokens ?? 0 : sub.my_usage.total_tokens;
               const poolDisplayedTokens = useWeekly && wk ? wk.cycle_total_tokens : sub.pool_total_tokens;
               const myDisplayedAa = useWeekly ? (myWk?.estimated_weekly_aa_cost ?? null) : sub.my_estimated_cost;
-              const overallUsedPct =
-                useWeekly && wk?.overall_used_fraction !== null && wk?.overall_used_fraction !== undefined
-                  ? Math.max(0, Math.min(100, wk.overall_used_fraction * 100))
-                  : null;
               const displayedParticipantCount = Math.max(
                 sub.participant_count,
                 useWeekly && wkParticipants.length > 0 ? wkParticipants.length : sub.participants.length
@@ -490,9 +491,15 @@ export function ViewerDashboard({
                         <div className="text-[20px] leading-tight font-semibold text-[var(--accent)]">
                           {formatPercent(myDisplayedShare, 1)}
                         </div>
-                        {useWeekly && myQuotaShare !== null && (
+                        {useWeekly && multi ? (
                           <div className="text-[11px] text-[var(--muted)]">
-                            {myQuotaShare !== null ? `占整周 ${formatQuotaPercent(myQuotaShare)}` : '本订阅本期合计'}
+                            {myWk && myWk.cycle_tokens > 0
+                              ? <FamilyShareDots source={myWk.by_family} separator={false} />
+                              : '本期暂未消耗'}
+                          </div>
+                        ) : useWeekly && myQuotaShare !== null && wk?.buckets[0]?.cycle_state !== 'calendar_week' && (
+                          <div className="text-[11px] text-[var(--muted)]">
+                            占整周 {formatQuotaPercent(myQuotaShare)}
                             {fairShare ? ` · ${fairShare.label}` : ''}
                           </div>
                         )}
@@ -523,9 +530,9 @@ export function ViewerDashboard({
 
                   {/* Body: Weekly Quota Colored-By-User Bars + Full-Week Estimates + Co-sharer Table */}
                   <div className="p-5 space-y-4">
-                    {wk && (
+                    {sub.weekly_quota && (
                       <WeeklyQuotaDistribution
-                        weeklyQuota={wk}
+                        weeklyQuota={sub.weekly_quota}
                         liveQuota={sub.live_quota}
                         monthlyCost={sub.monthly_cost}
                         costCurrency={sub.cost_currency}
@@ -536,195 +543,89 @@ export function ViewerDashboard({
                       />
                     )}
 
-                    {/* Co-sharers Breakdown Table */}
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
-                        <span>同车成员</span>
-                        {useWeekly && <FairShareLegendBadge fairShare={fairShare} />}
-                      </div>
-                      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
-                        {(useWeekly && wkParticipants.length > 0
-                          ? wkParticipants.map((p) => {
-                              const participantColor = memberColorVar(p.user_color);
-                              const barPct =
-                                p.share_of_weekly_quota !== null
-                                  ? Math.min(Math.max(p.share_of_weekly_quota * 100, p.cycle_tokens > 0 ? 0.8 : 0), 100)
-                                  : Math.min(Math.max(p.share_of_used * 100, p.cycle_tokens > 0 ? 1.5 : 0), 100);
-                              return (
-                                <div
-                                  key={p.user_id ?? 'unassigned'}
-                                  className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
-                                    p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
-                                  }`}
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <span
-                                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                                        style={{ backgroundColor: participantColor }}
-                                      />
-                                      <span
-                                        className={`truncate ${
-                                          p.is_self
-                                            ? 'font-semibold text-[var(--fg)]'
-                                            : 'font-medium text-[var(--secondary)]'
-                                        }`}
-                                      >
-                                        {p.user_name}
-                                      </span>
-                                      {p.is_self && (
-                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium shrink-0">
-                                          我
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums shrink-0 text-[12px]">
-                                      <span
-                                        className="text-[var(--muted)]"
-                                        title={`精确值：${formatExact(p.cycle_tokens)} Token`}
-                                      >
-                                        {formatTokens(p.cycle_tokens, compact)}
-                                      </span>
-                                      {p.share_of_weekly_quota !== null ? (
-                                        <>
-                                          <span
-                                            className={`font-semibold ${
-                                              p.is_self
-                                                ? 'text-[var(--accent)]'
-                                                : p.cycle_tokens > 0
-                                                ? 'text-[var(--fg)]'
-                                                : 'text-[var(--faint)]'
-                                            }`}
-                                          >
-                                            占总用量 {formatPercent(p.share_of_used, 1)}
-                                          </span>
-                                          <span className="text-[11px] text-[var(--muted)]">
-                                            · 占整周 {formatQuotaPercent(p.share_of_weekly_quota)}
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <span
-                                          className={`font-semibold ${
-                                            p.is_self
-                                              ? 'text-[var(--accent)]'
-                                              : p.cycle_tokens > 0
-                                              ? 'text-[var(--fg)]'
-                                              : 'text-[var(--faint)]'
-                                          }`}
-                                        >
-                                          占总用量 {formatPercent(p.share_of_used, 1)}
-                                        </span>
-                                      )}
-                                      {p.cycle_api_cost_usd > 0 && (
-                                        <span className="text-[11px] text-[var(--faint)]" title="按公开 API 参考价估算的本周消耗价值">
-                                          API {formatCurrency(p.cycle_api_cost_usd, 'USD')}
-                                        </span>
-                                      )}
-                                      {showMonthlyCost && p.estimated_weekly_aa_cost !== null && (
-                                        <span className="text-[12px] font-medium text-[var(--secondary)]">
-                                          周AA {formatCurrency(p.estimated_weekly_aa_cost, sub.cost_currency)}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                  <div
-                                    className="relative py-[2px]"
-                                    title={
-                                      p.share_of_weekly_quota !== null
-                                        ? `${p.user_name}：占总用量 ${formatPercent(p.share_of_used, 1)} · 占整周额度 ${formatQuotaPercent(p.share_of_weekly_quota)}${fairShare ? ` · ${fairShare.label}` : ''}`
-                                        : `${p.user_name}：占总用量 ${formatPercent(p.share_of_used, 1)}`
-                                    }
-                                  >
-                                    <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
-                                      {overallUsedPct !== null && overallUsedPct > 0 && (
-                                        <div
-                                          className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
-                                          style={{ width: `${overallUsedPct}%` }}
-                                        />
-                                      )}
-                                      <div
-                                        className="h-full rounded-full relative transition-all duration-300"
-                                        style={{
-                                          width: `${barPct}%`,
-                                          backgroundColor: participantColor,
-                                        }}
-                                      />
-                                    </div>
-                                    {p.share_of_weekly_quota !== null && <FairShareTick fairShare={fairShare} />}
-                                  </div>
-                                </div>
-                              );
-                            })
-                          : sub.participants.map((p) => {
-                              const pSharePct = Math.min(
-                                Math.max(p.share * 100, p.usage.total_tokens > 0 ? 1.5 : 0),
-                                100
-                              );
-                              const participantColor = memberColorVar(p.user_color);
-                              return (
-                                <div
-                                  key={p.user_id ?? 'unassigned'}
-                                  className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
-                                    p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <span
-                                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                                        style={{ backgroundColor: participantColor }}
-                                      />
-                                      <span
-                                        className={`truncate ${
-                                          p.is_self
-                                            ? 'font-semibold text-[var(--fg)]'
-                                            : 'font-medium text-[var(--secondary)]'
-                                        }`}
-                                      >
-                                        {p.user_name}
-                                      </span>
-                                      {p.is_self && (
-                                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium shrink-0">
-                                          我
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center gap-3 tabular-nums shrink-0">
-                                      <span
-                                        className="text-[12px] text-[var(--muted)]"
-                                        title={`精确值：${formatExact(p.usage.total_tokens)} Token`}
-                                      >
-                                        {formatTokens(p.usage.total_tokens, compact)}
-                                      </span>
-                                      <span
-                                        className={`text-[13px] font-semibold ${
-                                          p.is_self
-                                            ? 'text-[var(--accent)]'
-                                            : p.usage.total_tokens > 0
-                                            ? 'text-[var(--fg)]'
-                                            : 'text-[var(--faint)]'
-                                        }`}
-                                      >
-                                        占总用量 {formatPercent(p.share, 1)}
-                                      </span>
-                                      {showMonthlyCost && p.estimated_cost !== null && (
-                                        <span className="text-[12px] font-medium text-[var(--secondary)]">
-                                          AA {formatCurrency(p.estimated_cost, sub.cost_currency)}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                  <div className="h-1.5 w-full overflow-hidden" title="本期已消耗占比（非额度上限）">
-                                    <div
-                                      className="h-full rounded-full transition-all duration-300"
-                                      style={{ width: `${pSharePct}%`, backgroundColor: participantColor }}
+                    {useWeekly && wk ? (
+                      <WeeklyMembers
+                        key={data.range.key}
+                        wk={wk}
+                        count={displayedParticipantCount}
+                        compact={compact}
+                        currency={showMonthlyCost ? sub.cost_currency : null}
+                      />
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="text-[12px] text-[var(--muted)]">同车成员</div>
+                        <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
+                          {sub.participants.map((p) => {
+                            const pSharePct = Math.min(
+                              Math.max(p.share * 100, p.usage.total_tokens > 0 ? 1.5 : 0),
+                              100
+                            );
+                            const participantColor = memberColorVar(p.user_color);
+                            return (
+                              <div
+                                key={p.user_id ?? 'unassigned'}
+                                className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
+                                  p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span
+                                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                                      style={{ backgroundColor: participantColor }}
                                     />
+                                    <span
+                                      className={`truncate ${
+                                        p.is_self
+                                          ? 'font-semibold text-[var(--fg)]'
+                                          : 'font-medium text-[var(--secondary)]'
+                                      }`}
+                                    >
+                                      {p.user_name}
+                                    </span>
+                                    {p.is_self && (
+                                      <span className="px-1.5 py-0.2 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium shrink-0">
+                                        我
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-3 tabular-nums shrink-0">
+                                    <span
+                                      className="text-[12px] text-[var(--muted)]"
+                                      title={`精确值：${formatExact(p.usage.total_tokens)} Token`}
+                                    >
+                                      {formatTokens(p.usage.total_tokens, compact)}
+                                    </span>
+                                    <span
+                                      className={`text-[13px] font-semibold ${
+                                        p.is_self
+                                          ? 'text-[var(--accent)]'
+                                          : p.usage.total_tokens > 0
+                                          ? 'text-[var(--fg)]'
+                                          : 'text-[var(--faint)]'
+                                      }`}
+                                    >
+                                      占总用量 {formatPercent(p.share, 1)}
+                                    </span>
+                                    {showMonthlyCost && p.estimated_cost !== null && (
+                                      <span className="text-[12px] font-medium text-[var(--secondary)]">
+                                        AA {formatCurrency(p.estimated_cost, sub.cost_currency)}
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
-                              );
-                            }))}
+                                <div className="h-1.5 w-full overflow-hidden" title="本期已消耗占比（非额度上限）">
+                                  <div
+                                    className="h-full rounded-full transition-all duration-300"
+                                    style={{ width: `${pSharePct}%`, backgroundColor: participantColor }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {sub.note && (
                       <div className="flex items-start gap-1.5 text-[12px] text-[var(--muted)]">
@@ -852,6 +753,131 @@ export function ViewerDashboard({
           </div>
         </section>
       )}
+    </div>
+  );
+}
+
+function WeeklyMembers({ wk, count, compact, currency }: {
+  wk: ReturnType<typeof projectWeeklyQuota>;
+  count: number;
+  compact: boolean;
+  currency: CostCurrency | null;
+}) {
+  const [selected, setSelected] = useState('all');
+  const multi = isMultiFamily(wk.buckets);
+  const bucket = multi ? wk.buckets.find((b) => b.family === selected) : wk.buckets[0];
+  const family = bucket && familyLabel(bucket.family);
+  const filtered = multi && !!bucket;
+  const selectionMissing = !multi || !bucket;
+  const idle = bucket?.cycle_state === 'reset_idle';
+  const exhausted = bucket?.cycle_state === 'exhausted';
+  const quota = bucket && hasQuotaTrack(bucket.cycle_state);
+
+  useEffect(() => {
+    if (selectionMissing && selected !== 'all') setSelected('all');
+  }, [selectionMissing, selected]);
+
+  const rows = wk.participants.map((p) => {
+    const stats = filtered ? p.by_family?.[bucket.family] : null;
+    return {
+      p,
+      tokens: filtered ? stats?.tokens ?? 0 : p.cycle_tokens,
+      cost: filtered ? stats?.api_cost_usd ?? 0 : p.cycle_api_cost_usd,
+      used: filtered ? stats?.share_of_used ?? 0 : p.share_of_used,
+      share: !quota ? null : filtered ? stats?.share_of_quota ?? null : p.share_of_weekly_quota,
+    };
+  }).sort((a, b) => b.tokens - a.tokens || a.p.user_name.localeCompare(b.p.user_name, 'zh-CN'));
+  const fairShare = rows.some((row) => row.share != null) ? computeFairShareReference(count) : null;
+  const empty = idle || !rows.some((row) => row.tokens > 0);
+  const fullTokens = exhausted ? bucket.cycle_tokens : bucket?.estimated_full_week_tokens;
+  const missingUsage = bucket && quota && bucket.used_fraction > 0;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span>同车成员</span>
+          {multi && (
+            <SegmentedControl
+              size="sm"
+              className="max-w-full overflow-x-auto"
+              ariaLabel="按模型族查看"
+              options={[{ key: 'all', label: '全部' }, ...wk.buckets.map((b) => ({ key: b.family, label: familyLabel(b.family) }))]}
+              value={bucket?.family ?? 'all'}
+              onChange={setSelected}
+            />
+          )}
+        </div>
+        {!empty && <FairShareLegendBadge fairShare={fairShare} />}
+      </div>
+      {bucket && quota && !empty && (
+        <div className="text-[11.5px] text-[var(--muted)] tabular-nums">
+          {family} {exhausted ? '已用完' : `已用 ${formatPercent(bucket.used_fraction)}`}
+          {fullTokens != null && (
+            <span className={bucket.low_confidence ? 'font-medium text-[var(--secondary)]' : undefined}>
+              <span className="inline-block">{exhausted ? ' · 实耗 ' : ' · 满周估 ≈ '}{formatTokens(fullTokens, compact)} Token</span>
+              {count > 0 && (
+                <span className="inline-block"> · 人均 {exhausted ? '' : '≈ '}{formatTokens(Math.round(fullTokens / count), compact)} Token</span>
+              )}
+              {bucket.low_confidence && <SampleHint />}
+            </span>
+          )}
+        </div>
+      )}
+      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)] overflow-hidden">
+        {empty ? (
+          <div role="status" className="py-5 px-2 text-center text-[12.5px] text-[var(--muted)]">
+            {missingUsage ? `已用 ${formatPercent(bucket.used_fraction)}，暂缺对应上报日志，未细分到成员`
+              : bucket ? `${family} ${bucket.cycle_state === 'calendar_week' ? '按自然周' : '已刷新'} · 本期暂未消耗`
+              : '本期暂未消耗'}
+            {bucket?.previous_cycle && (
+              <div className="mt-1 truncate text-[11.5px]"><PreviousCycle prev={bucket.previous_cycle} compact={compact} /></div>
+            )}
+          </div>
+        ) : rows.map(({ p, tokens, cost, used, share }) => {
+          const color = memberColorVar(p.user_color);
+          const width = share == null ? used * 100 : share * 100;
+          return (
+            <div key={p.user_id ?? 'unassigned'} className={`px-3.5 py-2.5 space-y-1.5 text-[12.5px] ${
+              p.is_self ? 'bg-[var(--accent-soft)]/30' : 'bg-[var(--card)]'
+            }`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: color }} />
+                  <span className={`truncate ${tokens ? 'font-semibold' : 'text-[var(--faint)]'}`}>{p.user_name}</span>
+                  {p.is_self && <span className="px-1.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] shrink-0">我</span>}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
+                  {!tokens ? <span className="text-[var(--faint)]">本期未用 {family}</span> : (
+                    <>
+                      <span title={`精确值：${formatExact(tokens)} Token`}>{formatTokens(tokens, compact)} Token</span>
+                      <span className={`text-[13px] font-semibold ${p.is_self ? 'text-[var(--accent)]' : 'text-[var(--fg)]'}`}>
+                        {filtered ? '占已用' : '占总用量'} {formatPercent(used)}
+                      </span>
+                      {multi && !filtered && <FamilyShareDots source={p.by_family} />}
+                      {share != null && <span>· 占整周 {formatQuotaPercent(share)}</span>}
+                      {cost > 0 && <span>API {formatCurrency(cost, 'USD')}</span>}
+                      {!filtered && currency && p.estimated_weekly_aa_cost != null && (
+                        <span>周AA {formatCurrency(p.estimated_weekly_aa_cost, currency)}</span>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="relative py-[2px]">
+                <div className="relative h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                  {share != null && bucket && (
+                    <div className={`absolute inset-y-0 ${exhausted ? 'bg-[var(--red-soft)]' : 'bg-[var(--fg)]/10'}`}
+                      style={{ width: `${bucket.used_fraction * 100}%` }} />
+                  )}
+                  <div className="relative h-full rounded-full fill-transition" style={{ width: `${width}%`, backgroundColor: color }} />
+                </div>
+                {share != null && <FairShareTick fairShare={fairShare} />}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

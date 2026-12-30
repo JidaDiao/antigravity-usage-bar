@@ -18,6 +18,8 @@ import {
 } from '../lib/format';
 import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart } from './TrendChart';
+import { isMultiFamily } from '../lib/cycle';
+import { FamilyMeter, hasQuotaTrack } from './ui/FamilyMeter';
 import { FairShareTick } from './ui/FairShareTick';
 import { OverlayShell } from './ui/OverlayShell';
 
@@ -234,7 +236,9 @@ export function MemberDrawer({
                       参与的订阅与额度占比（共 {detail.user.subscribed_pool_count} 个订阅）
                     </h4>
                     <span className="text-[11px] text-[var(--faint)]">
-                      {detail.pools.some((p) => p.weekly_quota_share != null)
+                      {detail.pools.some((p) => isMultiFamily(p.weekly_by_family))
+                        ? '主显占总用量，按模型族附带占整周 · 虚线为人均参考'
+                        : detail.pools.some((p) => p.weekly_quota_share != null)
                         ? '主显占总用量，附带占整周额度 · 虚线为人均参考'
                         : '百分比 = 本人 ÷ 该池本期总用量'}
                     </span>
@@ -243,8 +247,11 @@ export function MemberDrawer({
                     {detail.pools.map((p) => {
                       const poolShare = p.pool_share ?? p.share;
                       const pColor = memberColorVar(p.pool_color);
-                      const hasWeeklyShare = p.pool_id !== null && p.weekly_quota_share != null;
-                      const fairShare = hasWeeklyShare
+                      const families = p.weekly_by_family ?? [];
+                      const multi = isMultiFamily(families);
+                      const hasWeeklyShare = !multi && p.pool_id !== null && p.weekly_quota_share != null
+                        && families[0]?.cycle_state !== 'calendar_week';
+                      const fairShare = multi || (hasWeeklyShare && hasQuotaTrack(families[0]?.cycle_state))
                         ? computeFairShareReference(p.pool_member_count)
                         : null;
                       const showWeighted =
@@ -252,7 +259,7 @@ export function MemberDrawer({
                         Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
                       return (
                         <div key={p.pool_id ?? 'unassigned'} className="px-3.5 py-3 space-y-2 text-[12.5px]">
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2 min-w-0">
                               <span
                                 className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -304,7 +311,9 @@ export function MemberDrawer({
                           </div>
 
                           {p.pool_id !== null &&
-                            (hasWeeklyShare ? (
+                            (multi ? (
+                              <FamilyMeter items={families} color={memberColorVar(detail.user.color)} fairShare={fairShare} drawer />
+                            ) : hasWeeklyShare ? (
                               <div
                                 className="relative py-[2px]"
                                 title={`占整周额度 ${formatQuotaPercent(p.weekly_quota_share)}（全池本周已用 ${formatQuotaPercent(p.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}）`}

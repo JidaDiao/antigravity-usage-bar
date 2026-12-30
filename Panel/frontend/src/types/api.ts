@@ -81,7 +81,22 @@ export interface WeeklyQuotaSegment {
   share_of_quota: number;
 }
 
+export type CycleState = 'active' | 'reset_idle' | 'exhausted' | 'calendar_week';
+
+export interface PreviousCycleSummary {
+  cycle_start: string;
+  cycle_end: string;
+  cycle_tokens: number;
+  cycle_api_cost_usd: number;
+  used_fraction: number;
+  exhausted_at: string | null;
+}
+
 export interface WeeklyQuotaBucketBreakdown {
+  cycle_state?: CycleState;
+  is_exhausted?: boolean;
+  exhausted_at?: string | null;
+  previous_cycle?: PreviousCycleSummary | null;
   bucket_id: string;
   label: string;
   family: string;
@@ -191,7 +206,19 @@ export interface CurrencyCostSummary {
   idle_pool_count: number;
 }
 
+export interface UserPoolWeeklyFamilyItem {
+  family: string;
+  label: string;
+  cycle_state: CycleState;
+  used_fraction: number;
+  remaining_fraction: number;
+  user_share_of_quota: number;
+  user_share_of_used: number;
+  user_tokens: number;
+}
+
 export interface UserPoolBadge {
+  weekly_by_family?: UserPoolWeeklyFamilyItem[];
   pool_id: number | null;
   pool_name: string;
   pool_color: string;
