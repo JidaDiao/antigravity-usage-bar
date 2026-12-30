@@ -89,7 +89,7 @@ export function formatPreviousCycle(prev: PreviousCycleSummary, compact: boolean
 }
 
 export function resolveBucketCycleState(bucket: WeeklyQuotaBucketBreakdown, nowMs: number): CycleState {
-  if (bucket.cycle_state && bucket.cycle_state !== 'active') return bucket.cycle_state;
+  if (bucket.cycle_state === 'reset_idle' || bucket.cycle_state === 'calendar_week') return bucket.cycle_state;
   if (!bucket.cycle_state && bucket.cycle_source === 'calendar_week') return 'calendar_week';
   const reset = bucket.reset_time ?? bucket.cycle_reset_at ?? null;
   const timing = computeLiveBucketTiming(reset, !bucket.cycle_state && bucket.is_expired, bucket.reset_in_seconds, nowMs);
@@ -108,6 +108,7 @@ export function projectBucket(bucket: WeeklyQuotaBucketBreakdown, nowMs: number)
   const expired = reset && Date.parse(reset) <= nowMs && bucket.cycle_state !== 'reset_idle';
   return {
     ...bucket, cycle_state, cycle_start: expired ? reset : bucket.cycle_start,
+    is_exhausted: false, exhausted_at: null,
     reset_time: null, cycle_reset_at: null, reset_in_seconds: null,
     remaining_fraction: 1, used_fraction: 0, cycle_tokens: 0, cycle_api_cost_usd: 0, segments: [],
     estimated_full_week_tokens: null, estimated_full_week_api_cost_usd: null, low_confidence: false,

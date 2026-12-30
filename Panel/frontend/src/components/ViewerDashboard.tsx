@@ -848,7 +848,7 @@ function WeeklyMembers({ wk, count, compact, currency }: {
                   {p.is_self && <span className="px-1.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] shrink-0">我</span>}
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--muted)] tabular-nums">
-                  {!tokens ? <span className="text-[var(--faint)]">本期未用 {family}</span> : (
+                  {!tokens ? <span className="text-[var(--faint)]">{family ? `本期未用 ${family}` : '本期暂未消耗'}</span> : (
                     <>
                       <span title={`精确值：${formatExact(tokens)} Token`}>{formatTokens(tokens, compact)} Token</span>
                       <span className={`text-[13px] font-semibold ${p.is_self ? 'text-[var(--accent)]' : 'text-[var(--fg)]'}`}>

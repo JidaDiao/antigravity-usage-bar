@@ -1128,6 +1128,26 @@ final class UsageTests: XCTestCase {
                       tokens: TokenCounts(input: 10, output: 2, cache: 0), sessionID: model, toolCalls: ["test"])
     }
 
+    func testShortActiveCyclesStayHourlyUntilCalendarUsageIsIncluded() {
+        let monday = UsageCalendar.startOfISOWeek(for: now)
+        XCTAssertGreaterThan(now.timeIntervalSince(monday), 48 * 3600)
+        let windows = localWindows(remaining: 0.7, reset: now.addingTimeInterval(7 * 86_400 - 50), observed: now)
+        let start = now.addingTimeInterval(-70)
+        let responses = [cycleResponse("gemini", -70), cycleResponse("claude", -20)]
+        let report = UsageReport(responses: responses, range: .cycle, now: now, cycleWindows: windows)
+        XCTAssertEqual(windows.chartStart, start)
+        XCTAssertEqual(report.cycleStart, start)
+        XCTAssertEqual(report.chartInterval?.lowerBound, start)
+        XCTAssertEqual(report.chart(range: .cycle, now: now).unit, .hour)
+
+        let mixed = UsageReport(responses: responses + [cycleResponse("other", -3600)],
+                                range: .cycle, now: now, cycleWindows: windows)
+        XCTAssertEqual(mixed.chartInterval?.lowerBound, monday)
+        let chart = mixed.chart(range: .cycle, now: now)
+        XCTAssertEqual(chart.unit, .day)
+        XCTAssertEqual(chart.buckets.reduce(0) { $0 + $1.subtotal.tokens.total }, 36)
+    }
+
     func testLocalCycleFiltersEachFamilyAtExactBoundariesAndKeepsTotals() throws {
         let windows = localWindows(remaining: 0, reset: now.addingTimeInterval(7 * 86_400 - 50),
                                    observed: now.addingTimeInterval(-10))

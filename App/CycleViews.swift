@@ -575,7 +575,7 @@ private struct CycleMembers: View {
                 .accessibilityElement(children: .combine)
             } else {
                 ForEach(visible, id: \.element.id) { index, member in
-                    CycleMemberRow(member: member, rank: index + 1, selected: selected, buckets: buckets)
+                    CycleMemberRow(member: member, rank: index + 1, selected: selected, buckets: buckets, now: now)
                 }
                 if sorted.count > visible.count || (showAllMembers && sorted.count > 5) {
                     Button {
@@ -612,11 +612,13 @@ private struct CycleMemberRow: View {
     let rank: Int
     let selected: RemoteCycleBucket?
     let buckets: [RemoteCycleBucket]
+    let now: Date
     @Environment(\.palette) private var palette
 
     private var quotas: [(family: CycleFamily, value: Double)] {
         buckets.compactMap { bucket in
-            guard let stats = member.byFamily[bucket.family], stats.tokens > 0,
+            guard bucket.state(at: now) != .calendarWeek,
+                  let stats = member.byFamily[bucket.family], stats.tokens > 0,
                   let quota = stats.shareOfQuota else { return nil }
             return (bucket.group, quota)
         }
@@ -629,8 +631,10 @@ private struct CycleMemberRow: View {
         let share = selected == nil ? member.shareOfUsed : stats?.shareOfUsed ?? 0
         let quota = buckets.count < 2 ? quotas.first?.value ?? member.shareOfWeeklyQuota : stats?.shareOfQuota
         let detail = selected.map { "占 \($0.group.label) 已用" } ?? "占总用量"
-        let weekly = quota.map { "占整周 \(cyclePercent($0))" }
-        let spoken = weekly ?? quotas.map { "\($0.family.label) 占整周 \(cyclePercent($0.value))" }.joined(separator: "，")
+        let quotaBucket = selected ?? (buckets.count == 1 ? buckets.first : nil)
+        let weekly = quotaBucket?.state(at: now) == .calendarWeek ? nil : quota.map { "占整周 \(cyclePercent($0))" }
+        let spoken = weekly ?? (selected == nil ? quotas : [])
+            .map { "\($0.family.label) 占整周 \(cyclePercent($0.value))" }.joined(separator: "，")
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text("\(rank)").font(.system(size: 10.5, design: .monospaced))

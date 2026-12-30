@@ -760,6 +760,29 @@ def test_cycle_idle_activation_exhaustion_projection_and_frozen_statement(app, c
     assert next_bucket["previous_cycle"] == previous and next_bucket["cycle_tokens"] == 10_000
 
 
+def test_active_cycle_keeps_estimates_after_expired_snapshot(app, client):
+    db = app.state.runtime.db
+    _clock_pool(client)
+    at = _stable_now()
+    reset = at + timedelta(days=6)
+    _push_at(db, at, _weekly("gemini", 0.8, reset), hours=[(at, 50_000)])
+    active = _pool_at(db, at)["buckets"][0]
+    assert active["estimated_full_week_tokens"] == 250_000
+    assert active["estimated_full_week_api_cost_usd"] > 0
+
+    later = at + timedelta(minutes=5)
+    expired = _weekly("gemini", 0, reset - timedelta(days=7))
+    _push_at(db, later, expired)
+    with db.read_connection() as conn:
+        raw = conn.execute("SELECT last_quota_json FROM accounts WHERE email = 'clock@example.com'").fetchone()[0]
+        assert json.loads(raw)["buckets"][0]["reset_time"] == expired["reset_time"]
+    bucket = _pool_at(db, later)["buckets"][0]
+    assert bucket["cycle_state"] == "active" and bucket["cycle_reset_at"] == reset.isoformat()
+    assert not bucket["is_expired"]
+    assert bucket["estimated_full_week_tokens"] == active["estimated_full_week_tokens"]
+    assert bucket["estimated_full_week_api_cost_usd"] == active["estimated_full_week_api_cost_usd"]
+
+
 def test_cycle_new_reset_seals_backfill_and_rejects_late_family_account(app, client):
     db = app.state.runtime.db
     _, pid = _clock_pool(client)

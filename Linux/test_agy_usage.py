@@ -1385,6 +1385,16 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(report["cycle"]["windows"]["other"]["start"], monday.isoformat())
         self.assertIn("已用完 · 实耗 3K · $1.23", self.cli("--range", "cycle", "--plain"))
 
+    def test_explicit_calendar_week_preserves_usage_despite_expired_quota(self):
+        self.gem.update(cycle_state="calendar_week", is_expired=True, remaining_fraction=1.0, reset_time=None)
+        pool = usage.normalize_cycle_summary(self.summary, self.now)["pools"][1]
+        bucket = pool["buckets"][0]
+        self.assertEqual(bucket["cycle_state"], "calendar_week")
+        self.assertEqual(bucket["cycle_start"], usage._week_start(self.now).isoformat())
+        self.assertEqual(bucket["cycle_tokens"], 105000)
+        self.assertEqual(pool["cycle_total_tokens"], 105000)
+        self.assertEqual(pool["participants"][0]["cycle_tokens"], 105000)
+
     def test_legacy_segments_no_false_average_and_projection_at_reset(self):
         self.gem.pop("cycle_state")
         self.gem.pop("estimated_full_week_tokens")
@@ -1641,6 +1651,7 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(sum(report["trend"]["values"]), expected)
         directory = usage.runtime_directory(create=True)
         usage.write_snapshot(directory, dict(snapshot, version=4))
+        self.assertIsNotNone(usage.cached_report(self.gemini, current, "all", "today"))
         self.assertIsNone(usage.cached_report(self.gemini, current, "all", "cycle", cycle=cycle))
         self.assertGreater(usage.SNAPSHOT_VERSION, 4)
         usage.write_snapshot(directory, snapshot)

@@ -50,7 +50,7 @@ struct LocalCycleWindow: Codable, Equatable, Sendable {
 
 struct LocalCycleWindows: Codable, Equatable, Sendable {
     private var weekly: [CycleFamily: LocalCycleWindow] = [:]
-    private let monday: Date
+    fileprivate let monday: Date
 
     init(pool: RemoteCyclePool, now: Date, generatedAt: Date? = nil) {
         monday = UsageCalendar.startOfISOWeek(for: now)
@@ -135,7 +135,7 @@ struct LocalCycleWindows: Codable, Equatable, Sendable {
     }
 
     var chartStart: Date {
-        CycleFamily.allCases.map { self[$0] }.filter { $0.state != .resetIdle }.map(\.start).min() ?? monday
+        weekly.values.filter { $0.state != .resetIdle }.map(\.start).min() ?? monday
     }
 
     func containsPrompt(_ time: Date, families: Set<CycleFamily>?, now: Date) -> Bool {
@@ -314,9 +314,24 @@ struct UsageReport: Equatable, Sendable {
     ) {
         let calendar = UsageCalendar.shanghai
         let windows = range == .cycle ? cycleWindows : nil
-        let resolvedCycleStart = range == .cycle
+        var modelFamilies: [String?: CycleFamily] = [:]
+        func family(for model: String?) -> CycleFamily {
+            if let cached = modelFamilies[model] { return cached }
+            let family = CycleFamily(model: model ?? "")
+            modelFamilies[model] = family
+            return family
+        }
+        var resolvedCycleStart = range == .cycle
             ? (windows?.chartStart ?? cycleStart ?? UsageCalendar.startOfISOWeek(for: now))
             : cycleStart
+        // Only actual calendar-week usage can widen a short cycle. Decide before grouping by hour or day.
+        if let windows, let start = resolvedCycleStart, start > windows.monday,
+           responses.contains(where: { response in
+               response.time >= windows.monday && response.time <= now
+                   && windows[family(for: response.model)].state == .calendarWeek
+           }) {
+            resolvedCycleStart = windows.monday
+        }
         let interval = range.interval(containing: now, calendar: calendar, cycleStart: resolvedCycleStart)
         var overall = UsageSubtotal()
         var models: [String?: UsageSubtotal] = [:]
@@ -325,13 +340,11 @@ struct UsageReport: Equatable, Sendable {
         var sessions: [SessionKey: SessionAccumulator] = [:]
         var sessionPrompts: [SessionKey: Int] = [:]
 
-        var modelFamilies: [String?: CycleFamily] = [:]
         var sessionFamilies: [SessionKey: Set<CycleFamily>] = [:]
         for (sequence, response) in responses.enumerated() {
             let key = SessionKey(source: response.source, sessionID: response.sessionID)
             if let windows {
-                let family = modelFamilies[response.model] ?? CycleFamily(model: response.model ?? "")
-                modelFamilies[response.model] = family
+                let family = family(for: response.model)
                 sessionFamilies[key, default: []].insert(family)
                 guard windows[family].contains(response.time, now: now) else { continue }
             } else if interval?.contains(response.time) == false || (range == .cycle && response.time > now) {

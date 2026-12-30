@@ -41,6 +41,19 @@ describe('bucket clocks', () => {
     expect(state({ cycle_state: 'exhausted', cycle_source: 'calendar_week' })).toBe('exhausted');
   });
 
+  it('projects exhausted usage to idle at and after the reset boundary', () => {
+    const exhausted = {
+      ...bucket, cycle_state: 'exhausted' as const, remaining_fraction: 0, used_fraction: 1,
+      is_exhausted: true, exhausted_at: '2026-11-30T12:00:00Z',
+    };
+    expect(resolveBucketCycleState(exhausted, now - 1)).toBe('exhausted');
+    expect(resolveBucketCycleState(exhausted, now)).toBe('reset_idle');
+    expect(projectBucket(exhausted, now + 1)).toMatchObject({
+      cycle_state: 'reset_idle', cycle_tokens: 0, remaining_fraction: 1, is_exhausted: false, exhausted_at: null,
+      previous_cycle: { cycle_tokens: 2000, exhausted_at: exhausted.exhausted_at },
+    });
+  });
+
   it('moves active usage to the previous statement exactly at reset', () => {
     const active = { ...bucket, cycle_state: 'active' as const };
     expect(resolveBucketCycleState(active, now - 1)).toBe('active');

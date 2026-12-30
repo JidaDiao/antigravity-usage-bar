@@ -1024,7 +1024,7 @@ def load_snapshot(root, now):
             return None
         generated = datetime.fromisoformat(snapshot["generated_at"])
         now_hour = now.replace(minute=0, second=0, microsecond=0)
-        if (snapshot["version"] not in (1, 2, 3, SNAPSHOT_VERSION) or snapshot["gemini_root"] != str(root)
+        if (snapshot["version"] not in (1, 2, 3, 4, SNAPSHOT_VERSION) or snapshot["gemini_root"] != str(root)
                 or not isinstance(snapshot.get("reports"), dict)
                 or generated.replace(minute=0, second=0, microsecond=0) != now_hour):
             return None
@@ -2976,7 +2976,7 @@ def _cycle_bucket(raw, now, observed):
     previous = raw.get("previous_cycle")
     tokens = int(_number(raw.get("cycle_tokens")))
     cost = _number(raw.get("cycle_api_cost_usd"))
-    if expired or (remaining is not None and remaining >= .9999 and not reset):
+    if state != "calendar_week" and (expired or (remaining is not None and remaining >= 0.9999 and not reset)):
         if expired and reset and state != "reset_idle" and "cycle_tokens" in raw:
             previous = {"cycle_start": raw.get("cycle_start"), "cycle_end": reset.isoformat(),
                         "cycle_tokens": tokens, "cycle_api_cost_usd": cost, "used_fraction": used,

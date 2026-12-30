@@ -34,7 +34,8 @@ import { LiveQuotaCard } from './LiveQuotaPanel';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
 import { OverlayShell } from './ui/OverlayShell';
-import { formatCycleDateShanghai } from '../lib/cycle';
+import { formatCycleDateShanghai, resolveBucketCycleState } from '../lib/cycle';
+import { hasQuotaTrack } from './ui/FamilyMeter';
 
 interface PoolDrawerProps {
   poolId: number | null;
@@ -345,8 +346,10 @@ export function PoolDrawer({
               {/* Per-User Consumption & Pool AA Split */}
               {(() => {
                 const wq = detail.pool.weekly_quota ?? null;
+                const single = wq?.buckets.length === 1 ? wq.buckets[0] : null;
                 const useWeeklyContext =
-                  (range === 'week' || range === 'cycle') && Boolean(wq?.has_weekly_quota && wq.overall_used_fraction !== null);
+                  (range === 'week' || range === 'cycle') && wq?.has_weekly_quota && wq.overall_used_fraction != null &&
+                  single != null && hasQuotaTrack(resolveBucketCycleState(single, nowMs));
                 const wkParticipantById = new Map<number | null, WeeklyQuotaParticipant>();
                 for (const wp of wq?.participants ?? []) {
                   wkParticipantById.set(wp.user_id, wp);

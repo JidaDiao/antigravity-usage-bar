@@ -777,6 +777,7 @@ def _build_pool_weekly_breakdown(
 
         state = window["cycle_state"]
         exhausted = state == "exhausted"
+        bucket_expired = state == "calendar_week" and bool(bucket.get("is_expired"))
         remaining = round(window["remaining_fraction"], 4)
         used = round(1.0 - remaining, 4)
         reset = window["cycle_reset_at"]
@@ -803,7 +804,7 @@ def _build_pool_weekly_breakdown(
         low_confidence = False
         if exhausted:
             est_tokens, est_cost = family_tokens, round(family_api_usd, 2)
-        elif used > 0 and family_tokens > 0 and not bucket.get("is_expired"):
+        elif used > 0 and family_tokens > 0 and not bucket_expired:
             est_tokens = round(family_tokens / used)
             est_cost = round(family_api_usd / used, 2)
             low_confidence = used < 0.05
@@ -814,7 +815,7 @@ def _build_pool_weekly_breakdown(
             "remaining_fraction": remaining,
             "used_fraction": used,
             "reset_time": reset.isoformat(timespec="seconds") if reset else None,
-            "is_expired": state == "calendar_week" and bool(bucket.get("is_expired")),
+            "is_expired": bucket_expired,
             "reset_in_seconds": max(0, int((reset - current).total_seconds())) if reset else None,
             "cycle_start": window["cycle_start"].isoformat(timespec="seconds"),
             "cycle_reset_at": reset.isoformat(timespec="seconds") if reset else None,
