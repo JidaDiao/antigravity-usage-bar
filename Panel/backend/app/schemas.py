@@ -406,9 +406,9 @@ class UsageBucketsPayload(BaseModel):
 
     hourly_window_hours: int = Field(default=48, ge=1, le=720)
     daily_window_days: int = Field(default=90, ge=1, le=3650)
-    hourly: list[HourlyBucketPayload] = Field(default_factory=list, max_length=2000)
+    hourly: list[HourlyBucketPayload] = Field(default_factory=list, max_length=4000)
     daily: list[DailyBucketPayload] = Field(default_factory=list, max_length=5000)
-    hourly_prompts: list[HourlyPromptBucketPayload] = Field(default_factory=list, max_length=2000)
+    hourly_prompts: list[HourlyPromptBucketPayload] = Field(default_factory=list, max_length=4000)
     daily_prompts: list[DailyPromptBucketPayload] = Field(default_factory=list, max_length=5000)
 
 

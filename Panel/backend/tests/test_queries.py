@@ -1168,7 +1168,8 @@ def test_weekly_quota_breakdown_segments_by_user_and_estimates_full_week_tokens_
     assert wk["cycle_total_tokens"] == 1_380_000
     assert wk["estimated_full_week_tokens"] == 4_000_000
     assert wk["is_partial_estimate"] is False
-    assert wk["overall_used_fraction"] == round(1_380_000 / 4_000_000, 4)
+    assert wk["overall_used_fraction"] is wk["overall_remaining_fraction"] is None
+    assert all(p["share_of_weekly_quota"] is None for p in wk["participants"])
 
     # Legacy 5h-only pool gracefully disables weekly extrapolation while retaining 5h buckets
     wk_old = sub_by_id[pool_legacy_id]["weekly_quota"]
@@ -1666,9 +1667,9 @@ def test_user_pool_badge_weekly_quota_fields_parity(client: TestClient):
     assert act_pools[p_no_wk]["weekly_quota_share"] is None
     assert act_pools[p_no_wk]["pool_weekly_used_fraction"] is None
     assert act_pools[p_no_wk]["pool_weekly_remaining_fraction"] is None
-    assert act_pools[p_expired]["weekly_quota_share"] is None
-    assert act_pools[p_expired]["pool_weekly_used_fraction"] is None
-    assert act_pools[p_expired]["pool_weekly_remaining_fraction"] is None
+    assert act_pools[p_expired]["weekly_quota_share"] == 0.0
+    assert act_pools[p_expired]["pool_weekly_used_fraction"] == 0.0
+    assert act_pools[p_expired]["pool_weekly_remaining_fraction"] == 1.0
 
     zero_pools = {p["pool_id"]: p for p in ov_users[u_zero]["pools"]}
     assert zero_pools[p_active]["weekly_quota_share"] == 0.0

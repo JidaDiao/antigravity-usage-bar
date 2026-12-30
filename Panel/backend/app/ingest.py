@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
 import sqlite3
+from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.queries import _cycle_statement, _normalize_weekly_buckets, _parse_iso, _scope_key
 from app.schemas import AccountPayload, RemoteUsagePushPayload
 
 
@@ -34,27 +36,8 @@ def _normalize_hour_bucket(raw_iso: str, tz: ZoneInfo) -> tuple[str, str]:
 
 
 def _normalize_iso_timestamp(raw_iso: str | None, tz: ZoneInfo) -> str | None:
-    if not raw_iso:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(tz).isoformat(timespec="seconds")
-
-
-def _parse_iso_datetime(raw_iso: str | None, tz: ZoneInfo) -> datetime | None:
-    if not raw_iso:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(tz)
+    parsed = _parse_iso(raw_iso, tz)
+    return parsed.isoformat(timespec="seconds") if parsed else None
 
 
 def _quota_dict_has_weekly(raw_dict: object) -> bool:
@@ -87,7 +70,7 @@ def _unexpired_weekly_buckets(
     buckets = raw_dict.get("buckets")
     if not isinstance(buckets, list):
         return []
-    weekly_obs_dt = _parse_iso_datetime(
+    weekly_obs_dt = _parse_iso(
         str(raw_dict.get("weekly_observed_at") or "") or None,
         tz,
     ) or observed_dt
@@ -96,7 +79,7 @@ def _unexpired_weekly_buckets(
         if not isinstance(item, dict) or item.get("window") != "weekly":
             continue
         reset_raw = item.get("reset_time")
-        reset_dt = _parse_iso_datetime(reset_raw, tz) if isinstance(reset_raw, str) else None
+        reset_dt = _parse_iso(reset_raw, tz) if isinstance(reset_raw, str) else None
         if reset_dt is not None:
             if reset_dt > ref_dt:
                 kept.append(dict(item))
@@ -122,7 +105,7 @@ def _merge_non_weekly_buckets(
         label = str(bucket.get("label") or "Models")
         window = str(bucket.get("window") or "unknown")
         reset_raw = bucket.get("reset_time")
-        reset_dt = _parse_iso_datetime(reset_raw, tz) if isinstance(reset_raw, str) else None
+        reset_dt = _parse_iso(reset_raw, tz) if isinstance(reset_raw, str) else None
         key = (label, window)
         if key not in by_key:
             by_key[key] = (bucket, reset_dt)
@@ -157,8 +140,8 @@ def _resolve_account_quota_update(
     if not existing_json or not existing_observed_at:
         return incoming_dict, incoming_observed_at
 
-    existing_dt = _parse_iso_datetime(existing_observed_at, tz)
-    incoming_dt = _parse_iso_datetime(incoming_observed_at, tz)
+    existing_dt = _parse_iso(existing_observed_at, tz)
+    incoming_dt = _parse_iso(incoming_observed_at, tz)
     if existing_dt is None or incoming_dt is None:
         return (incoming_dict, incoming_observed_at) if incoming_observed_at >= existing_observed_at else None
 
@@ -235,12 +218,224 @@ def _should_replace_account_quota(
     )
 
 
+_RESET_TOLERANCE = timedelta(minutes=10)
+
+
+def _weekly_observations(
+    account: sqlite3.Row, current: datetime, tz: ZoneInfo, *, bootstrap: bool,
+) -> tuple[datetime, dict[str, dict[str, Any]]]:
+    try:
+        snapshot = json.loads(account["last_quota_json"])
+    except (TypeError, ValueError):
+        return current, {}
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("buckets"), list):
+        return current, {}
+    observed = (
+        _parse_iso(snapshot.get("weekly_observed_at"), tz)
+        or _parse_iso(account["quota_observed_at"], tz)
+        or _parse_iso(snapshot.get("observed_at"), tz)
+        or current
+    )
+    reference = current if bootstrap else observed
+    buckets = []
+    for item in snapshot["buckets"]:
+        if not isinstance(item, dict) or item.get("window") != "weekly":
+            continue
+        fraction = item.get("remaining_fraction")
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 <= fraction <= 1:
+            continue
+        reset = _parse_iso(item.get("reset_time"), tz)
+        buckets.append({**item, "reset": reset, "is_expired": reset is not None and reset <= reference})
+    return observed, _normalize_weekly_buckets(buckets)
+
+
+def _sync_quota_cycles_on_ingest(
+    conn: sqlite3.Connection,
+    *,
+    accounts: list[sqlite3.Row],
+    current: datetime,
+    tz: ZoneInfo,
+    bootstrap: bool = False,
+) -> None:
+    """Apply live snapshots in observation order inside the ledger write transaction."""
+    observations = []
+    latest_reset: dict[tuple[str, str], datetime] = {}
+    for account in accounts:
+        scope = _scope_key(account["pool_id"], account["id"])
+        observed, weekly = _weekly_observations(account, current, tz, bootstrap=bootstrap)
+        for family, bucket in weekly.items():
+            key = (scope, family)
+            reset = bucket["reset"]
+            if reset and reset > current:
+                latest_reset[key] = max(reset, latest_reset.get(key, reset))
+            observations.append((observed, key, account, bucket))
+
+    for observed, key, account, bucket in sorted(observations, key=lambda x: x[0]):
+        reset = bucket["reset"]
+        # Replaying a group's cache must not manufacture prior cycles from obsolete clocks.
+        if bootstrap and key in latest_reset and (
+            not reset or reset <= current or reset < latest_reset[key] - _RESET_TOLERANCE
+        ):
+            continue
+        _advance_cycle(
+            conn, account=account, family=key[1], remaining=float(bucket["remaining_fraction"]),
+            reset=reset, observed=observed, current=current, tz=tz, bootstrap=bootstrap,
+        )
+
+
+def _advance_cycle(
+    conn: sqlite3.Connection,
+    *,
+    account: sqlite3.Row,
+    family: str,
+    remaining: float,
+    reset: datetime | None,
+    observed: datetime,
+    current: datetime,
+    tz: ZoneInfo,
+    bootstrap: bool,
+) -> None:
+    pool_id, aid = account["pool_id"], account["id"]
+    scope = _scope_key(pool_id, aid)
+    row = conn.execute(
+        "SELECT * FROM quota_cycles WHERE scope_key = ? AND model_family = ? "
+        "AND status IN ('active', 'reset_idle', 'exhausted')",
+        (scope, family),
+    ).fetchone()
+    reference = current if bootstrap else observed
+    now_iso = current.isoformat(timespec="seconds")
+    obs_iso = observed.isoformat(timespec="seconds")
+    device_id = account["quota_observed_device_id"]
+    old_reset = _parse_iso(row["cycle_reset_at"], tz) if row else None
+    old_observed = _parse_iso(row["observed_at"], tz) if row else None
+    if reset and old_reset and reset < old_reset - _RESET_TOLERANCE:
+        return
+    if old_observed and observed < old_observed:
+        return
+
+    if reset is None or reset <= reference:
+        recent = reset is not None and reference - reset < timedelta(days=7)
+        if remaining < 0.9999 and not recent:
+            return
+        if row and row["status"] == "reset_idle":
+            conn.execute(
+                "UPDATE quota_cycles SET observed_at=?, observed_account_id=?, observed_device_id=?, "
+                "updated_at=? WHERE id=?",
+                (obs_iso, aid, device_id, now_iso, row["id"]),
+            )
+            return
+        if old_reset and old_reset > reference:
+            return
+        prior = old_reset or (reset if recent and (bootstrap or remaining < 0.9999) else None)
+        start = prior or observed
+        source = "prior_reset" if prior else "observed_reset"
+        status = "reset_idle"
+        reset = None
+        remaining = 1.0
+    else:
+        status = "exhausted" if remaining == 0 else "active"
+        if row and old_reset and abs(reset - old_reset) <= _RESET_TOLERANCE:
+            # Keep the original reset anchor and the first zero even if a later reading rebounds.
+            conn.execute(
+                """
+                UPDATE quota_cycles SET
+                    last_remaining_fraction=?, min_remaining_fraction=MIN(min_remaining_fraction, ?),
+                    observed_at=?, observed_account_id=?, observed_device_id=?, updated_at=?,
+                    status=CASE WHEN status='exhausted' OR ?=0 THEN 'exhausted' ELSE 'active' END,
+                    exhausted_at=COALESCE(exhausted_at, CASE WHEN ?=0 THEN ? END)
+                WHERE id=?
+                """,
+                (remaining, remaining, obs_iso, aid, device_id, now_iso, remaining, remaining, obs_iso, row["id"]),
+            )
+            return
+        start = min(reset - timedelta(days=7), observed)
+        source = "live_quota"
+        if row and row["status"] == "reset_idle":
+            # Idle is the empty beginning of this cycle. Do not replace the previous real period
+            # with a second, empty closing statement.
+            idle_start = _parse_iso(row["cycle_start"], tz)
+            if idle_start and row["start_source"] == "prior_reset" and reset <= idle_start + _RESET_TOLERANCE:
+                return
+            if idle_start and start < idle_start:
+                start = idle_start
+                source = row["start_source"]
+            conn.execute(
+                """
+                UPDATE quota_cycles SET status=?, cycle_start=?, cycle_reset_at=?, exhausted_at=?,
+                    last_remaining_fraction=?, min_remaining_fraction=?, observed_at=?,
+                    observed_account_id=?, observed_device_id=?, start_source=?, updated_at=? WHERE id=?
+                """,
+                (status, start.isoformat(timespec="seconds"), reset.isoformat(timespec="seconds"),
+                 obs_iso if remaining == 0 else None, remaining, remaining, obs_iso, aid, device_id,
+                 source, now_iso, row["id"]),
+            )
+            return
+
+    if row:
+        closed_at = max(observed, old_reset) if bootstrap and old_reset and status == "reset_idle" else observed
+        final = _cycle_statement(conn, row, end=closed_at, tz=tz)
+        conn.execute(
+            "UPDATE quota_cycles SET status='closed', closed_at=?, final_tokens=?, "
+            "final_api_cost_usd=?, updated_at=? WHERE id=?",
+            (closed_at.isoformat(timespec="seconds"), final["cycle_tokens"],
+             final["cycle_api_cost_usd"], now_iso, row["id"]),
+        )
+    conn.execute(
+        """
+        INSERT INTO quota_cycles (
+            scope_type, pool_id, account_id, scope_key, model_family, status, cycle_start,
+            cycle_reset_at, exhausted_at, last_remaining_fraction, min_remaining_fraction,
+            observed_at, observed_account_id, observed_device_id, start_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("pool" if pool_id is not None else "account", pool_id, None if pool_id is not None else aid,
+         scope, family, status, start.isoformat(timespec="seconds"),
+         reset.isoformat(timespec="seconds") if reset else None, obs_iso if status == "exhausted" else None,
+         remaining, remaining, obs_iso, aid, device_id, source, now_iso, now_iso),
+    )
+
+
+def refresh_quota_cycles(
+    conn: sqlite3.Connection, *, tz: ZoneInfo, pool_ids: set[int] | None = None,
+    account_ids: set[int] | None = None,
+) -> None:
+    """Bootstrap existing accounts or replay snapshots of just the affected scopes after a move."""
+    current = datetime.now(tz)
+    filters, params = [], []
+    if pool_ids is not None or account_ids is not None:
+        for column, ids in (("pool_id", pool_ids), ("id", account_ids)):
+            if ids:
+                filters.append(f"{column} IN ({','.join('?' for _ in ids)})")
+                params.extend(ids)
+        if not filters:
+            return
+        # Retire only unsealed clocks whose observer left their scope. Keep all closed history.
+        for pid in pool_ids or ():
+            conn.execute(
+                "DELETE FROM quota_cycles WHERE pool_id=? AND status!='closed' AND NOT EXISTS "
+                "(SELECT 1 FROM accounts WHERE pool_id=? AND id=quota_cycles.observed_account_id)",
+                (pid, pid),
+            )
+        for aid in account_ids or ():
+            conn.execute(
+                "DELETE FROM quota_cycles WHERE account_id=? AND status!='closed' AND EXISTS "
+                "(SELECT 1 FROM accounts WHERE id=? AND pool_id IS NOT NULL)", (aid, aid),
+            )
+    where = " AND (" + " OR ".join(filters) + ")" if filters else ""
+    rows = conn.execute(
+        "SELECT id, pool_id, last_quota_json, quota_observed_at, quota_observed_device_id "
+        "FROM accounts WHERE last_quota_json IS NOT NULL" + where + " ORDER BY id", params,
+    ).fetchall()
+    _sync_quota_cycles_on_ingest(conn, accounts=rows, current=current, tz=tz, bootstrap=True)
+
+
 def _upsert_observed_accounts(
     conn: sqlite3.Connection,
     *,
     payload: RemoteUsagePushPayload,
     tz: ZoneInfo,
     now_iso: str,
+    weekly_accounts: list[sqlite3.Row],
 ) -> int | None:
     """
     Auto-discover accounts into the decoupled `accounts` table without creating or mutating `users`.
@@ -269,15 +464,16 @@ def _upsert_observed_accounts(
             candidates.append(acc)
             seen_emails.add(em)
 
-    now_dt = _parse_iso_datetime(now_iso, tz) or datetime.now(tz)
+    now_dt = _parse_iso(now_iso, tz) or datetime.now(tz)
     max_quota_obs_dt = now_dt + timedelta(minutes=5)
 
     primary_account_id: int | None = None
     for acc in candidates:
         em = acc.email.strip().lower()
+        new_weekly = False
         has_live_quota = is_live and acc.quota is not None and len(acc.quota.buckets) > 0
         if has_live_quota and acc.quota is not None:
-            parsed_obs_dt = _parse_iso_datetime(acc.quota.observed_at, tz)
+            parsed_obs_dt = _parse_iso(acc.quota.observed_at, tz)
             clamped_obs_dt = min(parsed_obs_dt, max_quota_obs_dt) if parsed_obs_dt is not None else now_dt
             quota_observed_at: str | None = clamped_obs_dt.isoformat(timespec="seconds")
         else:
@@ -305,6 +501,7 @@ def _upsert_observed_accounts(
                     tz=tz,
                 )
             if resolved_update is not None:
+                new_weekly = _quota_dict_has_weekly(quota_dict)
                 final_quota_dict, final_obs_at = resolved_update
                 quota_json: str | None = json.dumps(final_quota_dict, ensure_ascii=False, separators=(",", ":"))
                 quota_observed_at = final_obs_at
@@ -362,10 +559,15 @@ def _upsert_observed_accounts(
                 now_iso,
             ),
         )
-        if primary_email is not None and em == primary_email:
-            row = conn.execute("SELECT id FROM accounts WHERE email = ?", (em,)).fetchone()
-            if row is not None:
+        if em == primary_email or new_weekly:
+            row = conn.execute(
+                "SELECT id, pool_id, last_quota_json, quota_observed_at, quota_observed_device_id "
+                "FROM accounts WHERE email = ?", (em,),
+            ).fetchone()
+            if em == primary_email:
                 primary_account_id = int(row["id"])
+            if new_weekly:
+                weekly_accounts.append(row)
 
     return primary_account_id
 
@@ -796,6 +998,18 @@ def reattribute_device_account_history(
     raise ValueError(f"unsupported history_mode: {history_mode}")
 
 
+def _historical_peak(
+    prev: tuple[int, int, int, int, int], incoming: tuple[int, int, int, int, int], *, stale: bool,
+) -> tuple[int, int, int, int, int]:
+    """Use one atomic token mix. A stale snapshot may only increase the total."""
+    old_total, new_total = sum(prev[:3]), sum(incoming[:3])
+    if new_total > old_total:
+        return incoming
+    if new_total < old_total or stale:
+        return prev
+    return (*incoming[:3], max(prev[3], incoming[3]), max(prev[4], incoming[4]))
+
+
 def ingest_usage_payload(
     conn: sqlite3.Connection,
     *,
@@ -856,7 +1070,7 @@ def ingest_usage_payload(
             raise DeviceOwnershipError("token is not authorized for this device")
 
     max_gen_dt = current + timedelta(minutes=5)
-    raw_incoming_gen_dt = _parse_iso_datetime(payload.usage.generated_at, tz)
+    raw_incoming_gen_dt = _parse_iso(payload.usage.generated_at, tz)
     incoming_gen_dt = min(raw_incoming_gen_dt, max_gen_dt) if raw_incoming_gen_dt is not None else None
     clamped_generated_at = (
         incoming_gen_dt.isoformat(timespec="seconds")
@@ -864,7 +1078,7 @@ def ingest_usage_payload(
         else payload.usage.generated_at
     )
     raw_prev_gen_dt = (
-        _parse_iso_datetime(existing_device["last_usage_generated_at"], tz)
+        _parse_iso(existing_device["last_usage_generated_at"], tz)
         if existing_device is not None
         else None
     )
@@ -905,6 +1119,7 @@ def ingest_usage_payload(
             if incoming_hourly_tot > stored_hourly_tot:
                 is_stale = False
 
+    weekly_accounts: list[sqlite3.Row] = []
     if is_stale:
         assert existing_device is not None
         # Stale out-of-order snapshots keep existing device ownership & account metadata untouched.
@@ -924,7 +1139,9 @@ def ingest_usage_payload(
         effective_account_id = manual_acc if manual_acc is not None else (stored_observed_acc or 0)
     else:
         # 2. Auto-discover accounts (never auto-creates or mutates users).
-        observed_account_id = _upsert_observed_accounts(conn, payload=payload, tz=tz, now_iso=now_iso)
+        observed_account_id = _upsert_observed_accounts(
+            conn, payload=payload, tz=tz, now_iso=now_iso, weekly_accounts=weekly_accounts,
+        )
 
         resolved_bound_user_id: int | None = None
         if bound_user_id is not None:
@@ -983,221 +1200,70 @@ def ingest_usage_payload(
     )
 
     if is_stale:
-        # Reject out-of-order stale snapshots from overwriting newer hourly/recent-daily counts.
-        # Keep device heartbeat fresh and allow strictly higher-total historical backfill (< yesterday).
+        # Stale snapshots may only backfill historical peaks, never recent facts or quota clocks.
         conn.execute(
             "UPDATE devices SET last_received_at = ? WHERE device_id = ?",
             (now_iso, device.device_id),
         )
-        daily_count = 0
-        for bucket in payload.usage.buckets.daily:
-            if bucket.date >= yesterday_str:
-                continue
-            model_key = bucket.model or ""
-            inc_vals = (
-                bucket.input_tokens,
-                bucket.output_tokens,
-                bucket.cache_read_tokens,
-                bucket.responses,
-                bucket.tool_calls,
-            )
-            inc_tot = inc_vals[0] + inc_vals[1] + inc_vals[2]
-            prev_row = conn.execute(
-                """
-                SELECT input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
-                FROM usage_daily
-                WHERE device_id = ? AND date = ? AND source = ? AND model_key = ?
-                """,
-                (device.device_id, bucket.date, bucket.source, model_key),
-            ).fetchone()
-            if prev_row is None:
-                prev_vals = (0, 0, 0, 0, 0)
-                auth_vals = inc_vals
-            else:
-                prev_vals = (
-                    int(prev_row["input_tokens"]),
-                    int(prev_row["output_tokens"]),
-                    int(prev_row["cache_read_tokens"]),
-                    int(prev_row["responses"]),
-                    int(prev_row["tool_calls"]),
-                )
-                prev_tot = int(prev_row["total_tokens"])
-                if inc_tot <= prev_tot:
-                    continue
-                auth_vals = inc_vals
-            auth_tot = auth_vals[0] + auth_vals[1] + auth_vals[2]
-            conn.execute(
-                """
-                INSERT INTO usage_daily (
-                    device_id, date, source, model_key, model, display_name,
-                    input_tokens, output_tokens, cache_read_tokens, total_tokens, responses, tool_calls
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(device_id, date, source, model_key) DO UPDATE SET
-                    model = excluded.model,
-                    display_name = excluded.display_name,
-                    input_tokens = excluded.input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    cache_read_tokens = excluded.cache_read_tokens,
-                    total_tokens = excluded.total_tokens,
-                    responses = excluded.responses,
-                    tool_calls = excluded.tool_calls
-                """,
-                (
-                    device.device_id,
-                    bucket.date,
-                    bucket.source,
-                    model_key,
-                    bucket.model,
-                    bucket.display_name,
-                    auth_vals[0],
-                    auth_vals[1],
-                    auth_vals[2],
-                    auth_tot,
-                    auth_vals[3],
-                    auth_vals[4],
-                ),
-            )
-            _apply_usage_ledger_bucket(
-                conn,
-                is_hourly=False,
-                device_id=device.device_id,
-                time_key=bucket.date,
-                date_key=None,
-                source=bucket.source,
-                model_key=model_key,
-                model=bucket.model,
-                display_name=bucket.display_name,
-                prev=prev_vals,
-                new=auth_vals,
-                effective_account_id=effective_account_id,
-            )
-            daily_count += 1
-
-        for bucket in payload.usage.buckets.daily_prompts:
-            if bucket.date >= yesterday_str:
-                continue
-            prev_row = conn.execute(
-                "SELECT user_prompts FROM prompts_daily WHERE device_id = ? AND date = ? AND source = ?",
-                (device.device_id, bucket.date, bucket.source),
-            ).fetchone()
-            prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
-            if bucket.user_prompts <= prev_prompts:
-                continue
-            conn.execute(
-                """
-                INSERT INTO prompts_daily (device_id, date, source, user_prompts)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(device_id, date, source) DO UPDATE SET
-                    user_prompts = excluded.user_prompts
-                """,
-                (device.device_id, bucket.date, bucket.source, bucket.user_prompts),
-            )
-            _apply_prompt_ledger_bucket(
-                conn,
-                is_hourly=False,
-                device_id=device.device_id,
-                time_key=bucket.date,
-                date_key=None,
-                source=bucket.source,
-                prev_prompts=prev_prompts,
-                new_prompts=bucket.user_prompts,
-                effective_account_id=effective_account_id,
-            )
-
+    else:
         conn.execute(
             """
-            INSERT INTO ingest_events (
-                event_id, device_id, user_id, account_id, trigger, sent_at, received_at, status, token_label
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'stale_ignored', ?)
+            INSERT INTO devices (
+                device_id, user_id, observed_account_id, manual_account_id, custom_label,
+                label, hostname, platform, os_version, arch, client_kind, client_version,
+                member_display_name, account_email, account_name, account_source,
+                account_observed_at, last_sent_at, last_received_at, last_trigger,
+                file_count, read_failures, last_summary_json, last_usage_generated_at
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                observed_account_id = excluded.observed_account_id,
+                label = excluded.label,
+                hostname = excluded.hostname,
+                platform = excluded.platform,
+                os_version = excluded.os_version,
+                arch = excluded.arch,
+                client_kind = excluded.client_kind,
+                client_version = excluded.client_version,
+                member_display_name = excluded.member_display_name,
+                account_email = COALESCE(excluded.account_email, devices.account_email),
+                account_name = COALESCE(excluded.account_name, devices.account_name),
+                account_source = excluded.account_source,
+                account_observed_at = COALESCE(excluded.account_observed_at, devices.account_observed_at),
+                last_sent_at = excluded.last_sent_at,
+                last_received_at = excluded.last_received_at,
+                last_trigger = excluded.last_trigger,
+                file_count = excluded.file_count,
+                read_failures = excluded.read_failures,
+                last_summary_json = excluded.last_summary_json,
+                last_usage_generated_at = excluded.last_usage_generated_at
             """,
             (
-                payload.event_id,
                 device.device_id,
                 user_id,
-                effective_account_id if effective_account_id > 0 else None,
-                payload.trigger,
+                stored_observed_acc,
+                manual_acc,
+                device.label,
+                device.hostname,
+                device.platform,
+                device.os_version,
+                device.arch,
+                device.client_kind,
+                device.client_version,
+                payload.member.display_name,
+                account_email,
+                account_name,
+                payload.member.account_source,
+                payload.member.account_observed_at,
                 payload.sent_at,
                 now_iso,
-                token_label,
+                payload.trigger,
+                payload.usage.file_count,
+                payload.usage.read_failures,
+                summary_json,
+                clamped_generated_at,
             ),
         )
-        conn.execute(
-            """
-            DELETE FROM ingest_events
-            WHERE event_id NOT IN (
-                SELECT event_id FROM ingest_events ORDER BY received_at DESC LIMIT 500
-            )
-            """
-        )
-        return IngestResult(
-            event_id=payload.event_id,
-            device_id=device.device_id,
-            user_id=user_id,
-            account_id=effective_account_id if effective_account_id > 0 else None,
-            duplicate=False,
-            hourly_upserted=0,
-            daily_upserted=daily_count,
-            stale=True,
-        )
-
-    conn.execute(
-        """
-        INSERT INTO devices (
-            device_id, user_id, observed_account_id, manual_account_id, custom_label,
-            label, hostname, platform, os_version, arch, client_kind, client_version,
-            member_display_name, account_email, account_name, account_source,
-            account_observed_at, last_sent_at, last_received_at, last_trigger,
-            file_count, read_failures, last_summary_json, last_usage_generated_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(device_id) DO UPDATE SET
-            user_id = excluded.user_id,
-            observed_account_id = excluded.observed_account_id,
-            label = excluded.label,
-            hostname = excluded.hostname,
-            platform = excluded.platform,
-            os_version = excluded.os_version,
-            arch = excluded.arch,
-            client_kind = excluded.client_kind,
-            client_version = excluded.client_version,
-            member_display_name = excluded.member_display_name,
-            account_email = COALESCE(excluded.account_email, devices.account_email),
-            account_name = COALESCE(excluded.account_name, devices.account_name),
-            account_source = excluded.account_source,
-            account_observed_at = COALESCE(excluded.account_observed_at, devices.account_observed_at),
-            last_sent_at = excluded.last_sent_at,
-            last_received_at = excluded.last_received_at,
-            last_trigger = excluded.last_trigger,
-            file_count = excluded.file_count,
-            read_failures = excluded.read_failures,
-            last_summary_json = excluded.last_summary_json,
-            last_usage_generated_at = excluded.last_usage_generated_at
-        """,
-        (
-            device.device_id,
-            user_id,
-            stored_observed_acc,
-            manual_acc,
-            device.label,
-            device.hostname,
-            device.platform,
-            device.os_version,
-            device.arch,
-            device.client_kind,
-            device.client_version,
-            payload.member.display_name,
-            account_email,
-            account_name,
-            payload.member.account_source,
-            payload.member.account_observed_at,
-            payload.sent_at,
-            now_iso,
-            payload.trigger,
-            payload.usage.file_count,
-            payload.usage.read_failures,
-            summary_json,
-            clamped_generated_at,
-        ),
-    )
 
     # Note: future Phase 2 per-request unattributed buckets should opt out of automatic backfill.
     if should_auto_backfill_unassigned and effective_account_id > 0:
@@ -1212,6 +1278,8 @@ def ingest_usage_payload(
     hourly_count = 0
     for bucket in payload.usage.buckets.hourly:
         norm_start, date_key = _normalize_hour_bucket(bucket.bucket_start, tz)
+        if is_stale and date_key >= yesterday_str:
+            continue
         model_key = bucket.model or ""
         new_vals = (
             bucket.input_tokens,
@@ -1241,6 +1309,8 @@ def ingest_usage_payload(
             if prev_row is not None
             else (0, 0, 0, 0, 0)
         )
+        if date_key < yesterday_str and prev_row is not None:
+            new_vals = _historical_peak(prev_vals, new_vals, stale=is_stale)
         if prev_row is not None and prev_vals == new_vals:
             continue
 
@@ -1296,12 +1366,16 @@ def ingest_usage_payload(
     # 4. Hourly prompt snapshots + delta ledger attribution.
     for bucket in payload.usage.buckets.hourly_prompts:
         norm_start, date_key = _normalize_hour_bucket(bucket.bucket_start, tz)
+        if is_stale and date_key >= yesterday_str:
+            continue
         prev_row = conn.execute(
             "SELECT user_prompts FROM prompts_hourly WHERE device_id = ? AND bucket_start = ? AND source = ?",
             (device.device_id, norm_start, bucket.source),
         ).fetchone()
         prev_prompts = int(prev_row["user_prompts"]) if prev_row is not None else 0
         new_prompts = bucket.user_prompts
+        if date_key < yesterday_str and new_prompts < prev_prompts:
+            continue
         if prev_row is not None and prev_prompts == new_prompts:
             continue
 
@@ -1330,6 +1404,8 @@ def ingest_usage_payload(
     # 5. Daily usage snapshots (recent overwrite / historical peak-preservation) + delta ledger.
     daily_count = 0
     for bucket in payload.usage.buckets.daily:
+        if is_stale and bucket.date >= yesterday_str:
+            continue
         model_key = bucket.model or ""
         inc_vals = (
             bucket.input_tokens,
@@ -1338,7 +1414,6 @@ def ingest_usage_payload(
             bucket.responses,
             bucket.tool_calls,
         )
-        inc_tot = inc_vals[0] + inc_vals[1] + inc_vals[2]
 
         prev_row = conn.execute(
             """
@@ -1360,23 +1435,9 @@ def ingest_usage_payload(
                 int(prev_row["responses"]),
                 int(prev_row["tool_calls"]),
             )
-            prev_tot = int(prev_row["total_tokens"])
-            if bucket.date >= yesterday_str:
-                auth_vals = inc_vals
-            else:
-                # Preserve the higher-total atomic snapshot for dates strictly before yesterday.
-                if inc_tot > prev_tot:
-                    auth_vals = inc_vals
-                elif inc_tot == prev_tot:
-                    auth_vals = (
-                        inc_vals[0],
-                        inc_vals[1],
-                        inc_vals[2],
-                        max(prev_vals[3], inc_vals[3]),
-                        max(prev_vals[4], inc_vals[4]),
-                    )
-                else:
-                    auth_vals = prev_vals
+            auth_vals = inc_vals if bucket.date >= yesterday_str else _historical_peak(
+                prev_vals, inc_vals, stale=is_stale,
+            )
 
         if prev_row is not None and prev_vals == auth_vals:
             continue
@@ -1431,6 +1492,8 @@ def ingest_usage_payload(
 
     # 6. Daily prompt snapshots + delta ledger.
     for bucket in payload.usage.buckets.daily_prompts:
+        if is_stale and bucket.date >= yesterday_str:
+            continue
         prev_row = conn.execute(
             "SELECT user_prompts FROM prompts_daily WHERE device_id = ? AND date = ? AND source = ?",
             (device.device_id, bucket.date, bucket.source),
@@ -1464,12 +1527,16 @@ def ingest_usage_payload(
             effective_account_id=effective_account_id,
         )
 
+    # Finalize against the updated ledger, including backfill delivered in this same push.
+    if weekly_accounts:
+        _sync_quota_cycles_on_ingest(conn, accounts=weekly_accounts, current=current, tz=tz)
+
     # 7. Audit log.
     conn.execute(
         """
         INSERT INTO ingest_events (
             event_id, device_id, user_id, account_id, trigger, sent_at, received_at, status, token_label
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             payload.event_id,
@@ -1479,6 +1546,7 @@ def ingest_usage_payload(
             payload.trigger,
             payload.sent_at,
             now_iso,
+            "stale_ignored" if is_stale else "ok",
             token_label,
         ),
     )
@@ -1501,4 +1569,5 @@ def ingest_usage_payload(
         duplicate=False,
         hourly_upserted=hourly_count,
         daily_upserted=daily_count,
+        stale=is_stale,
     )

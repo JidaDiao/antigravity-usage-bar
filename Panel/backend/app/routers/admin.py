@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.db import ACCOUNT_ROLES, MEMBER_COLOR_TOKENS, POOL_PLAN_TYPES, get_app_settings, pick_member_color
 from app.deps import get_runtime, is_https_request, require_admin
-from app.ingest import reattribute_device_account_history
+from app.ingest import reattribute_device_account_history, refresh_quota_cycles
 from app.queries import _account_display_name, _device_display_name, _effective_account_id, _parse_account_live_quota, _parse_iso
 from app.quota_policy import list_quota_rules_with_usage
 from app.tiers import check_tier_mismatch, infer_account_plan_type
@@ -511,7 +511,7 @@ def create_admin_pool(
         if color not in MEMBER_COLOR_TOKENS:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的颜色标签")
         if body.primary_account_id is not None:
-            acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
+            acc = conn.execute("SELECT id, pool_id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
             if acc is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的主账号不存在")
 
@@ -550,6 +550,10 @@ def create_admin_pool(
                 primary_account_id=body.primary_account_id,
                 now_iso=now_iso,
             )
+            refresh_quota_cycles(
+                conn, tz=runtime.settings.timezone, pool_ids={pool_id, acc["pool_id"]} - {None},
+                account_ids={body.primary_account_id},
+            )
 
     return {"id": pool_id, "name": body.name, "plan_type": body.plan_type, "color": color}
 
@@ -585,7 +589,7 @@ def update_admin_pool(
         if body.clear_primary_account:
             updates["primary_account_id"] = None
         elif body.primary_account_id is not None:
-            acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
+            acc = conn.execute("SELECT id, pool_id FROM accounts WHERE id = ?", (body.primary_account_id,)).fetchone()
             if acc is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的主账号不存在")
             updates["primary_account_id"] = body.primary_account_id
@@ -639,6 +643,10 @@ def update_admin_pool(
                 primary_account_id=body.primary_account_id,
                 now_iso=now_iso,
             )
+            refresh_quota_cycles(
+                conn, tz=runtime.settings.timezone, pool_ids={pool_id, acc["pool_id"]} - {None},
+                account_ids={body.primary_account_id},
+            )
 
     return {"ok": True, "pool_id": pool_id}
 
@@ -654,8 +662,10 @@ def delete_admin_pool(
         existing = conn.execute("SELECT id FROM subscription_pools WHERE id = ?", (pool_id,)).fetchone()
         if existing is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该主账号订阅池")
+        account_ids = {row["id"] for row in conn.execute("SELECT id FROM accounts WHERE pool_id=?", (pool_id,))}
         detached = conn.execute("UPDATE accounts SET pool_id = NULL WHERE pool_id = ?", (pool_id,)).rowcount
         conn.execute("DELETE FROM subscription_pools WHERE id = ?", (pool_id,))
+        refresh_quota_cycles(conn, tz=runtime.settings.timezone, account_ids=account_ids)
     return {"ok": True, "deleted_pool_id": pool_id, "detached_accounts": detached}
 
 
@@ -826,6 +836,12 @@ def update_admin_account(
                 now_iso=now_iso,
             )
 
+        if old_pool_id != next_pool_id:
+            refresh_quota_cycles(
+                conn, tz=runtime.settings.timezone, pool_ids={old_pool_id, next_pool_id} - {None},
+                account_ids={account_id},
+            )
+
         auto_claimed_devices = 0
         if body.default_user_id is not None and not body.clear_default_user:
             # Automatically claim currently unassigned devices whose effective account is this account.
@@ -856,7 +872,7 @@ def delete_admin_account(
 ) -> dict[str, object]:
     runtime = get_runtime(request)
     with runtime.db.write_connection() as conn:
-        existing = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        existing = conn.execute("SELECT id, pool_id FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if existing is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该账号")
 
@@ -938,6 +954,8 @@ def delete_admin_account(
         )
         conn.execute("UPDATE devices SET manual_account_id = NULL WHERE manual_account_id = ?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        if existing["pool_id"] is not None:
+            refresh_quota_cycles(conn, tz=runtime.settings.timezone, pool_ids={existing["pool_id"]})
 
     return {"ok": True, "deleted_account_id": account_id}
 

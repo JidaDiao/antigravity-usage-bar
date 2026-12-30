@@ -18,7 +18,8 @@ def _admin_login(client) -> None:
 
 
 def test_out_of_order_stale_snapshot_does_not_regress_usage_or_ledger(client, app_settings):
-    now = datetime.now(TZ).replace(minute=30, second=0, microsecond=0)
+    # Both readings must precede the server clock to avoid its future-skew clamp.
+    now = datetime.now(TZ).replace(microsecond=0)
     today_str = now.date().isoformat()
     hour_iso = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
 
@@ -845,7 +846,7 @@ def test_v1_to_v2_to_v3_migration_and_cascade_fk(tmp_path):
     db.init()
 
     with db.write_connection() as wconn:
-        assert int(wconn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
+        assert int(wconn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 4
         assert int(wconn.execute("SELECT total_tokens FROM usage_daily WHERE device_id = 'dev-v1'").fetchone()[0]) == 1234
         # Insert a device-scoped quota_rule and verify ON DELETE CASCADE when device is removed.
         wconn.execute(

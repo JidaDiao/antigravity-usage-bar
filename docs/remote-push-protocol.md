@@ -150,12 +150,16 @@ Authorization: Bearer <optional-token>
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `hourly_window_hours` | `integer` | 固定为 `48`：包含当前小时及之前 47 小时（按 `Asia/Shanghai` 整点对齐，覆盖今天与昨天） |
+| `hourly_window_hours` | `integer` | 新版为 `192`（8 天），按 `Asia/Shanghai` 整点对齐，包含当前小时和之前 191 小时。仍兼容第 4 节示例中的旧端 `48` |
 | `daily_window_days` | `integer` | 固定为 `90`：包含今天及之前 89 个自然日（按 `Asia/Shanghai` 零点对齐） |
 | `hourly` | `HourlyBucket[]` | 仅包含非空桶，按 `(bucket_start, source, model)` 升序；`bucket_start` 形如 `"2026-11-28T17:00:00+08:00"` |
 | `daily` | `DailyBucket[]` | 仅包含非空桶，按 `(date, source, model)` 升序；`date` 形如 `"2026-11-28"` |
-| `hourly_prompts` | `HourlyPromptBucket[]` | 48 小时内按 `(bucket_start, source)` 聚合的 `user_prompts`（仅含 `user_prompts > 0`） |
+| `hourly_prompts` | `HourlyPromptBucket[]` | 192 小时内按 `(bucket_start, source)` 聚合的 `user_prompts`（仅含 `user_prompts > 0`） |
 | `daily_prompts` | `DailyPromptBucket[]` | 90 天内按 `(date, source)` 聚合的 `user_prompts`（仅含 `user_prompts > 0`） |
+
+新版发送 `hourly_window_hours = 192`，以便在一周周期的起止日按小时统计。`hourly` 和 `hourly_prompts` 各允许最多 4000 项，请求体仍须满足服务端大小限制。Schema v1 的字段格式不变。
+
+服务端按本地日期保护 192 小时窗口内的历史峰值。今天及昨天允许新快照修正，早于昨天的小时桶和日桶执行同一规则。Token 总量较大的快照整组保留，避免把不同快照中的输入、输出和缓存峰值拼在一起。总量相同时允许更新组成，响应数和工具调用数取较高值。提示次数独立取峰值。迟到快照仅能补高历史峰值。客户端删除旧日志或省略空桶不会清除这些历史数据。
 
 ---
 
@@ -640,7 +644,7 @@ agy-sync://v1?url=https%3A%2F%2Fpanel.example.com%2Fapi%2Fv1%2Fusage%2Fpush&toke
 
 ## 9. 本期周期汇总（GET /api/v1/cycle/summary）
 
-macOS App 可使用该接口拉取当前设备所属拼车池的「本期」用量。周期优先使用服务端观测到的 weekly 配额桶，缺少有效桶时使用上海时区自然周一 00:00 作为起点。接口只返回汇总与成员显示名，不返回邮箱、账号标识或其他设备明细。
+macOS App 和 Linux CLI 可使用该接口拉取可见订阅池的本期用量。各模型族独立计算周期。接口只返回汇总与成员显示名，不返回邮箱、账号标识或其他设备明细。
 
 ### 9.1 请求
 
@@ -663,6 +667,8 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
 
 ### 9.2 响应
 
+下面的单池示例中，Gemini 已用 5.25%，Claude/GPT 刚刷新。小明使用了全部 Gemini Token，因此占 Gemini 整周额度的 5.25%。Claude/GPT 的 720,000 Token 只出现在上期摘要中。
+
 ```json
 {
   "ok": true,
@@ -671,10 +677,10 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
   "timezone": "Asia/Shanghai",
   "group_name": "Antigravity 拼车看板",
   "device_id": "7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12",
-  "current_user_id": 2,
+  "current_user_id": 1,
   "current_user_name": "小明",
   "default_pool_id": 1,
-  "can_switch_pools": true,
+  "can_switch_pools": false,
   "pools": [
     {
       "pool_id": 1,
@@ -688,28 +694,79 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
       "cycle_end": "2026-12-25T17:00:00+08:00",
       "cycle_reset_at": "2026-12-29T17:00:00+08:00",
       "reset_in_seconds": 345600,
-      "cycle_total_tokens": 1380000,
-      "overall_used_fraction": 0.345,
-      "overall_remaining_fraction": 0.655,
-      "observed_at": "2026-12-25T16:59:00+08:00",
-      "participant_count": 2,
+      "cycle_total_tokens": 105000,
+      "cycle_api_cost_usd": 0.34,
+      "estimated_full_week_tokens": 2000000,
+      "estimated_full_week_api_cost_usd": 6.41,
+      "is_partial_estimate": true,
+      "low_confidence": false,
+      "overall_used_fraction": null,
+      "overall_remaining_fraction": null,
+      "observed_at": "2026-12-25T17:00:00+08:00",
+      "participant_count": 1,
       "buckets": [
         {
           "bucket_id": "gemini:weekly",
           "label": "Gemini Models",
           "family": "gemini",
-          "remaining_fraction": 0.655,
-          "used_fraction": 0.345,
+          "remaining_fraction": 0.9475,
+          "used_fraction": 0.0525,
           "reset_time": "2026-12-29T17:00:00+08:00",
           "is_expired": false,
           "reset_in_seconds": 345600,
           "cycle_start": "2026-12-22T17:00:00+08:00",
           "cycle_reset_at": "2026-12-29T17:00:00+08:00",
           "cycle_source": "live_quota",
-          "cycle_tokens": 1380000,
+          "cycle_state": "active",
+          "is_exhausted": false,
+          "exhausted_at": null,
+          "previous_cycle": null,
+          "cycle_tokens": 105000,
+          "cycle_api_cost_usd": 0.34,
+          "estimated_full_week_tokens": 2000000,
+          "estimated_full_week_api_cost_usd": 6.41,
+          "low_confidence": false,
+          "unattributed_used_fraction": 0.0,
+          "segments": [
+            {
+              "user_id": 1,
+              "user_name": "小明",
+              "user_color": "indigo",
+              "is_self": true,
+              "tokens": 105000,
+              "api_cost_usd": 0.34,
+              "share_of_used": 1.0,
+              "share_of_quota": 0.0525
+            }
+          ]
+        },
+        {
+          "bucket_id": "claude_gpt:weekly",
+          "label": "Claude and GPT models",
+          "family": "claude_gpt",
+          "remaining_fraction": 1.0,
+          "used_fraction": 0.0,
+          "reset_time": null,
+          "is_expired": false,
+          "reset_in_seconds": null,
+          "cycle_start": "2026-12-25T16:00:00+08:00",
+          "cycle_reset_at": null,
+          "cycle_source": "live_quota",
+          "cycle_state": "reset_idle",
+          "is_exhausted": false,
+          "exhausted_at": null,
+          "previous_cycle": {
+            "cycle_start": "2026-12-18T16:00:00+08:00",
+            "cycle_end": "2026-12-25T16:00:00+08:00",
+            "cycle_tokens": 720000,
+            "cycle_api_cost_usd": 3.83,
+            "used_fraction": 1.0,
+            "exhausted_at": "2026-12-24T17:00:00+08:00"
+          },
+          "cycle_tokens": 0,
           "cycle_api_cost_usd": 0.0,
-          "estimated_full_week_tokens": 4000000,
-          "estimated_full_week_api_cost_usd": 0.0,
+          "estimated_full_week_tokens": null,
+          "estimated_full_week_api_cost_usd": null,
           "low_confidence": false,
           "unattributed_used_fraction": 0.0,
           "segments": []
@@ -717,22 +774,28 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
       ],
       "participants": [
         {
-          "user_id": 2,
+          "user_id": 1,
           "user_name": "小明",
           "user_color": "indigo",
           "is_self": true,
-          "cycle_tokens": 660000,
-          "share_of_used": 0.478261,
-          "share_of_weekly_quota": 0.165
-        },
-        {
-          "user_id": 3,
-          "user_name": "小红",
-          "user_color": "emerald",
-          "is_self": false,
-          "cycle_tokens": 720000,
-          "share_of_used": 0.521739,
-          "share_of_weekly_quota": 0.18
+          "cycle_tokens": 105000,
+          "cycle_api_cost_usd": 0.34,
+          "by_family": {
+            "gemini": {
+              "tokens": 105000,
+              "api_cost_usd": 0.34,
+              "share_of_used": 1.0,
+              "share_of_quota": 0.0525
+            },
+            "claude_gpt": {
+              "tokens": 0,
+              "api_cost_usd": 0.0,
+              "share_of_used": 0.0,
+              "share_of_quota": 0.0
+            }
+          },
+          "share_of_used": 1.0,
+          "share_of_weekly_quota": null
         }
       ]
     }
@@ -741,20 +804,75 @@ X-Device-Id: 7f3c8e20-6a9c-4f2d-9b2a-2f0f1a8c4e12
 }
 ```
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `schema_version` | `integer` | 当前为 `1` |
-| `current_user_id` / `current_user_name` | `integer | null` / `string | null` | 当前设备归属的使用人。未分配时为空 |
-| `default_pool_id` | `integer | null` | 当前设备有效账号所属池。全组 Token 用它作为首屏池 |
-| `can_switch_pools` | `boolean` | `pools` 中可见池数量大于 1 时为 `true` |
-| `cycle_source` | `string` | `"live_quota"` 或 `"calendar_week"` |
-| `cycle_start` / `cycle_end` / `cycle_reset_at` | `string | null` | 周期起点、当前统计终点和预计重置时刻 |
-| `cycle_total_tokens` | `integer` | 池内本期所有可见成员合计，等于 `participants[].cycle_tokens` 之和 |
-| `overall_used_fraction` / `overall_remaining_fraction` | `number | null` | 有未过期周配额时提供。刚重置且尚无新快照时保持 `null` |
-| `buckets` | `array<object>` | 周配额桶明细，包含 `family`、`remaining_fraction`、`used_fraction`、`cycle_start`、`cycle_reset_at`、`cycle_source` 等字段 |
-| `participants` | `array<object>` | 池内成员排行，包含零用量但仍参与该池的成员 |
-| `share_of_used` | `number` | `cycle_tokens / cycle_total_tokens`，本池成员合计为 `1`（无用量时为 `0`） |
-| `share_of_weekly_quota` | `number | null` | `overall_used_fraction * share_of_used`，无有效周配额时为 `null` |
-| `fallback_group` | `object | null` | 面板没有可见订阅池且使用全组 Token 时的全组成员汇总。个人 Token 不会通过该字段暴露其他成员。未分配设备用量会以 `user_id: null`、`user_name: "待分配设备"`、`user_color: "slate"` 的成员计入 |
+### 9.3 字段与兼容性
 
-绑定个人 Token 时，`pools` 仅包含该使用人参与的可见池。全组 Token 可返回多个可见池，客户端使用 `default_pool_id` 作为默认选择。所有周期账本按 `(pool_id, model_family)` 过滤，边界日对每台设备优先采用 hourly 桶，缺失时回退 daily 桶，避免跨重置日串账或重复计数。
+响应保持 Schema v1。时间使用带时区的 ISO 8601 字符串，`?` 表示允许 JSON `null`。比例范围为 0 到 1。旧服务端可能省略新增字段，客户端应允许缺省。金额为等值 API 费用（USD，保留两位小数），与订阅分摊金额分开。
+
+#### 顶层
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `ok` / `schema_version` | boolean / integer | 成功时分别为 `true` 和 `1` |
+| `generated_at` / `timezone` | string / string | 生成时间与服务端时区，默认 `Asia/Shanghai` |
+| `group_name` / `device_id` | string / string | 组名与本次请求的设备 ID |
+| `current_user_id` / `current_user_name` | integer? / string? | 当前使用人，未分配时为空 |
+| `default_pool_id` / `can_switch_pools` | integer? / boolean | 当前设备有效账号的可见池 ID，可见池多于一个时允许切换 |
+| `pools` | object[] | 个人 Token 仅返回该使用人参与的可见池，全组 Token 返回所有可见池 |
+| `fallback_group` | object? | 仅全组 Token 且无可见池时返回。含 `cycle_start`、`cycle_end`、`cycle_reset_at`、`cycle_source`、`cycle_total_tokens`、`participant_count` 和 `participants`。该兼容视图只提供成员身份、Token 和占已用比例，`share_of_weekly_quota` 为 `null` |
+
+#### 池 `pools[]`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `pool_id` / `pool_name` / `pool_color` / `plan_type` | integer / string / string / string | 池 ID、名称、颜色和套餐 |
+| `is_current_device_pool` / `has_weekly_quota` | boolean / boolean | 当前设备所属池、有无周桶 |
+| `observed_at` | string? | 池的配额快照观测时间 |
+| `cycle_start` / `cycle_end` | string / string | 跨族最早起点、统计时间。实际过滤应采用各桶的起点与耗尽时刻 |
+| `cycle_source` | string | `live_quota` 或 `calendar_week` |
+| `cycle_reset_at` / `reset_in_seconds` | string? / integer? | 仅有一个已知重置时间时返回该时间。倒计时取最近的已知重置时间，没有时为空 |
+| `cycle_total_tokens` / `cycle_api_cost_usd` | integer / number | 本期可见成员合计，包含未分配设备。等于各成员对应数值之和 |
+| `overall_used_fraction` / `overall_remaining_fraction` | number? / number? | 仅一个周桶时镜像其已用和剩余比例。零个或多个周桶时均为 `null` |
+| `estimated_full_week_tokens` / `estimated_full_week_api_cost_usd` | integer? / number? | 分别相加可估算的模型族，无可用值时均为 `null` |
+| `is_partial_estimate` / `low_confidence` | boolean / boolean | 有估算但未覆盖全部周桶、至少有一项估算置信度低 |
+| `buckets` / `participants` / `participant_count` | object[] / object[] / integer | 独立周桶、成员排行和成员数，含参与该池的零用量成员 |
+
+多族池的 `overall_used_fraction = null`、`overall_remaining_fraction = null` 和 `participants[].share_of_weekly_quota = null` 是有意保留的兼容行为。macOS v1.7.1 可隐藏汇总条。新版客户端按 `family` 展示各自比例，不能把 `null` 当作 0 或自行跨族求平均。
+
+#### 周桶 `pools[].buckets[]`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `bucket_id` / `label` / `family` | string / string / string | 桶标识、名称和模型族。族键为 `gemini`、`claude_gpt` 或 `other`。只有 All Models 时由 `other` 覆盖全部模型一次 |
+| `cycle_state` / `cycle_source` | string / string | 状态见下表。来源沿用 `live_quota` 或 `calendar_week` |
+| `cycle_start` / `cycle_reset_at` | string / string? | 本族起点和预计重置时刻 |
+| `reset_time` / `reset_in_seconds` / `is_expired` | string? / integer? / boolean | 本族重置时间、倒计时、是否为过期的回退快照。已刷新时无需推测下次重置 |
+| `used_fraction` / `remaining_fraction` | number / number | 本族已用、剩余周额度 |
+| `cycle_tokens` / `cycle_api_cost_usd` | integer / number | 本族本期实际归入统计的 Token 和费用 |
+| `is_exhausted` / `exhausted_at` | boolean / string? | 是否耗尽和本期首次观测到耗尽的时间 |
+| `estimated_full_week_tokens` / `estimated_full_week_api_cost_usd` | integer? / number? | 本族消耗完全部额度时的推算或实耗，无依据时为空 |
+| `low_confidence` | boolean | 有推算且已用比例低于 5% 时为 `true` |
+| `unattributed_used_fraction` / `segments` | number / object[] | 已用但没有可归属 Token 的比例、该族有用量的成员分段 |
+| `previous_cycle` | object? | 最近一期封账摘要。含 `cycle_start: string`、`cycle_end: string`、`cycle_tokens: integer`、`cycle_api_cost_usd: number`、`used_fraction: number` 和 `exhausted_at: string?`，没有上期时为空 |
+
+| `cycle_state` | 统计与预测规则 |
+| --- | --- |
+| `active` | 有未来重置时间。起点取重置前 7 天与首次观测时间的较早值，且不早于已观测到的刷新起点。统计到当前时间。有正用量和已用比例时，以实际消耗除以该族已用比例推算满周值 |
+| `reset_idle` | 满额（剩余 ≥ 0.9999）且没有未来重置时间，或旧周期已到期。起点优先取上期重置时间。本期 Token 和费用强制为 0，已用 0、剩余 1，满周估算为空。到期尚无新推送时也按此规则返回，并临时计算上期摘要 |
+| `exhausted` | 首次观测剩余为 0 时锁定 `exhausted_at`。同周期后续观测不延后截止时间，满周值直接等于实耗，已用 1、剩余 0 |
+| `calendar_week` | 缺少可确定周期的周额度信息时，按服务端时区自然周一 00:00 起算。无周桶的族仍计入总量，不虚构其周额度或成员分段 |
+
+#### 成员 `pools[].participants[]` 与分段
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `user_id` / `user_name` / `user_color` / `is_self` | integer? / string / string / boolean | 面板使用人 ID、显示名、颜色和是否本人。未分配设备合并为 ID 为空的成员 |
+| `cycle_tokens` / `cycle_api_cost_usd` | integer / number | 成员在池内的本期合计 |
+| `share_of_used` | number | 成员 Token 占池内本期总量的比例，总量为 0 时取 0 |
+| `share_of_weekly_quota` | number? | 仅单周桶池提供，等于成员在该桶的 `share_of_quota` |
+| `by_family` | object | 以周桶 `family` 为键。每项含 `tokens: integer`、`api_cost_usd: number`、`share_of_used: number`、`share_of_quota: number`，该族无用量时均为 0 |
+
+`segments[]` 共用成员身份字段和 `by_family[family]` 的四个数值字段。族内 `share_of_used` 为成员 Token 除以该族本期 Token，`share_of_quota` 为该占比乘以该族 `used_fraction`。比例按六位小数分配舍入余差。
+
+同一池内各账号共享该族时钟。未归池账号各自独立。重置时间相差不超过 10 分钟视为同一周期，迟到的旧周期不能覆盖新周期。只计一次 App 和 CLI 的合并用量。起点和耗尽日按设备、账号、来源及模型优先使用小时桶，缺失时兼容旧端日桶。服务端不能把同一个小时桶拆分到秒，耗尽所在小时可计入，后续小时不计入。
+
+面板概览和成员详情的 `pools[]` 同步提供 `weekly_by_family[]`。每项含 `family`、`label`、`cycle_state`（string），`used_fraction`、`remaining_fraction`、`user_share_of_quota`、`user_share_of_used`（number）及 `user_tokens`（integer）。多族时 `weekly_quota_share`、`pool_weekly_used_fraction`、`pool_weekly_remaining_fraction` 均为 `null`。

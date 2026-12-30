@@ -7,12 +7,13 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 from app.config import Settings
 from app.security import hash_password
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MEMBER_COLOR_TOKENS = (
     "indigo",
@@ -327,6 +328,66 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {str(r["name"]) for r in rows}
 
 
+def _migrate_v3_to_v4(conn: sqlite3.Connection, *, tz: ZoneInfo = ZoneInfo("Asia/Shanghai")) -> None:
+    """Install and seed the cycle ledger atomically, including on a fresh database."""
+    # Import lazily so bootstrap and admin changes use the same snapshot rules as ingestion.
+    from app.ingest import refresh_quota_cycles
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_cycles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope_type TEXT NOT NULL CHECK (scope_type IN ('pool', 'account')),
+                pool_id INTEGER REFERENCES subscription_pools(id) ON DELETE CASCADE,
+                account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+                scope_key TEXT NOT NULL,
+                model_family TEXT NOT NULL CHECK (model_family IN ('gemini', 'claude_gpt', 'other')),
+                status TEXT NOT NULL CHECK (status IN ('active', 'reset_idle', 'exhausted', 'closed')),
+                cycle_start TEXT NOT NULL,
+                cycle_reset_at TEXT,
+                exhausted_at TEXT,
+                closed_at TEXT,
+                last_remaining_fraction REAL NOT NULL CHECK (last_remaining_fraction BETWEEN 0 AND 1),
+                min_remaining_fraction REAL NOT NULL CHECK (min_remaining_fraction BETWEEN 0 AND 1),
+                observed_at TEXT NOT NULL,
+                observed_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                observed_device_id TEXT,
+                start_source TEXT NOT NULL CHECK (start_source IN ('live_quota', 'observed_reset', 'prior_reset')),
+                final_tokens INTEGER,
+                final_api_cost_usd REAL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK ((scope_type = 'pool' AND pool_id IS NOT NULL AND account_id IS NULL
+                        AND scope_key = 'pool:' || pool_id)
+                    OR (scope_type = 'account' AND account_id IS NOT NULL AND pool_id IS NULL
+                        AND scope_key = 'account:' || account_id)),
+                CHECK (min_remaining_fraction <= last_remaining_fraction),
+                CHECK (status != 'exhausted' OR exhausted_at IS NOT NULL),
+                CHECK (status != 'closed' OR
+                       (closed_at IS NOT NULL AND final_tokens IS NOT NULL AND final_api_cost_usd IS NOT NULL))
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quota_cycles_scope_family_status "
+            "ON quota_cycles(scope_key, model_family, status, id DESC)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_cycles_one_open "
+            "ON quota_cycles(scope_key, model_family) WHERE status IN ('active', 'reset_idle', 'exhausted')"
+        )
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 4:
+            refresh_quota_cycles(conn, tz=tz)
+            conn.execute("PRAGMA user_version = 4")
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
     """Idempotently migrate v2 schema to v3 (guard settings, device watermark/policy cache, quota_rules)."""
     conn.execute("BEGIN IMMEDIATE")
@@ -378,7 +439,7 @@ def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_quota_rules_enabled_scope ON quota_rules(enabled, scope_type, window_kind)"
         )
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.execute("PRAGMA user_version = 3;")
         conn.execute("COMMIT")
     except Exception:
         if conn.in_transaction:
@@ -849,8 +910,10 @@ class Database:
             else:
                 conn.executescript(SCHEMA_SQL)
                 conn.executescript(INDEX_SQL)
-                if version < SCHEMA_VERSION:
+                if version < 3:
                     _migrate_v2_to_v3(conn)
+            if version < SCHEMA_VERSION:
+                _migrate_v3_to_v4(conn, tz=self.settings.timezone)
         finally:
             conn.close()
 
@@ -900,6 +963,8 @@ class Database:
     def read_connection(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
+            # A dashboard response must read cycles, ledger and series from one WAL snapshot.
+            conn.execute("BEGIN")
             yield conn
         finally:
             conn.close()
