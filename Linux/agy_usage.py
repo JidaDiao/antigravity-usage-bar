@@ -64,8 +64,8 @@ SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 REPO_SLUG_RE = re.compile(r"^[0-9A-Za-z._-]+/[0-9A-Za-z._-]+$")
 
 TRANSCRIPT = "transcript_full.jsonl"
-RANGES = {"today": 0, "24h": "24h", "7d": 6, "30d": 29, "all": None}
-RANGE_LABELS = {"today": "今天", "24h": "近 24h", "7d": "7 天", "30d": "30 天", "all": "全部"}
+RANGES = {"cycle": "cycle", "today": 0, "24h": "24h", "7d": 6, "30d": 29, "all": None}
+RANGE_LABELS = {"cycle": "本期", "today": "今天", "24h": "近 24h", "7d": "7 天", "30d": "30 天", "all": "全部"}
 REMOTE_SUMMARY_RANGES = (("today", 0), ("7d", 6), ("30d", 29), ("all", None))
 SOURCES = {"app": "App", "cli": "CLI"}
 BREAKDOWNS = ("models", "tasks", "sources")
@@ -84,7 +84,7 @@ QUOTA_SUMMARY_BODY = b'{"metadata":{"ideName":"antigravity","extensionName":"ant
 ACCOUNT_LIMIT = 1024 * 1024
 INTERVAL = 5
 MAX_SNAPSHOT_AGE = 3 * INTERVAL
-SNAPSHOT_VERSION = 4
+SNAPSHOT_VERSION = 5
 ACCOUNT_INTERVAL = 30
 MAX_STORED_STEPS = 200
 HEARTBEAT_FILE = "heartbeat.json"
@@ -95,7 +95,9 @@ REPORT_FIELDS = ("overall", "models", "sources", "tasks", "file_count", "read_fa
 
 REMOTE_SYNC_SCHEMA_VERSION = 1
 REMOTE_SYNC_TIMEZONE = "Asia/Shanghai"
-REMOTE_SYNC_HOURLY_WINDOW_HOURS = 48
+REMOTE_SYNC_HOURLY_WINDOW_HOURS = 192
+CYCLE_REFRESH_INTERVAL = 30
+CYCLE_FAMILIES = {"gemini": "Gemini", "claude_gpt": "Claude/GPT", "other": "其他"}
 REMOTE_SYNC_DAILY_WINDOW_DAYS = 90
 REMOTE_SYNC_TIMEOUT = 10
 REMOTE_SYNC_MAX_ERROR_BYTES = 16 * 1024
@@ -513,9 +515,23 @@ def _sort_steps(entries):
     return [step for _, _, step in ordered[:MAX_STORED_STEPS]], len(ordered)
 
 
-def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None, *, now=None):
+def make_report(entries, days_back, today, file_count, read_failures, session_metadata=None, *,
+                now=None, cycle=None):
     session_metadata = session_metadata or {}
-    if days_back == "24h":
+    windows = None
+    next_event = None
+    if days_back == "cycle":
+        now = now or today
+        cycle = cycle or {"source": "calendar_week", "buckets": [], "participants": []}
+        windows = _cycle_windows(cycle, now)
+        model_windows = {}
+        quota_windows = [windows[b["family"]] for b in cycle["buckets"]]
+        earliest = min((start for state, start, _ in windows.values() if state != "reset_idle"), default=today)
+        trend_start = max(today - timedelta(days=29), min(today, earliest).replace(hour=0, minute=0, second=0, microsecond=0))
+        start, end = None, today + timedelta(days=1)
+        hourly = False
+        buckets = (today - trend_start).days + 1
+    elif days_back == "24h":
         ref = now if now is not None else today
         current_hour = ref.replace(minute=0, second=0, microsecond=0)
         start = current_hour - timedelta(hours=23)
@@ -555,14 +571,19 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
         else:
             source, session_id, responses, user_inputs = entry
 
-        for user_input in user_inputs:
-            if start is not None and not start <= user_input.time < end:
-                continue
-            overall.user_prompts += 1
-            session_prompts[(source, user_input.session_id or session_id)] += 1
-
+        session_windows = set()
         for response in responses:
-            if start is not None and not start <= response.time < end:
+            if windows:
+                if response.model not in model_windows:
+                    family = _cycle_family(response.model, format_model_display_name(response.model))
+                    model_windows[response.model] = windows[family]
+                state, lower, upper = model_windows[response.model]
+                session_windows.add((state, lower, upper))
+                if response.time > now and (next_event is None or response.time < next_event):
+                    next_event = response.time
+                if state == "reset_idle" or not lower <= response.time <= upper:
+                    continue
+            elif start is not None and not start <= response.time < end:
                 continue
             sequence += 1
             label = SOURCES[source]
@@ -606,6 +627,20 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
                 for trend in (overall_trend, model_trends[response.model], source_trends[label], acc["trend"]):
                     trend["values"][index] += step_total
                     trend["responses"][index] += 1
+
+        # USER_INPUT has no model. Count each prompt at most once in the union of
+        # its session's windows, even when that session switched model families.
+        for user_input in user_inputs:
+            if windows:
+                if user_input.time > now and (next_event is None or user_input.time < next_event):
+                    next_event = user_input.time
+                if not any(state != "reset_idle" and lower <= user_input.time <= upper
+                           for state, lower, upper in session_windows or quota_windows or windows.values()):
+                    continue
+            elif start is not None and not start <= user_input.time < end:
+                continue
+            overall.user_prompts += 1
+            session_prompts[(source, user_input.session_id or session_id)] += 1
 
     for key, count in session_prompts.items():
         if key in sessions:
@@ -716,7 +751,7 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
     tasks.sort(key=lambda item: item[:3])
     ordered_tasks = [item[3] for item in tasks]
 
-    return {
+    report = {
         "overall": overall.fields(),
         "models": groups(models, model_trends),
         "sources": groups(sources, source_trends),
@@ -725,6 +760,11 @@ def make_report(entries, days_back, today, file_count, read_failures, session_me
         "read_failures": read_failures,
         "trend": {"start": trend_start.isoformat(), **overall_trend},
     }
+    if windows:
+        report["cycle"] = _report_cycle(cycle, windows, models)
+        if next_event:
+            report["_next_event"] = next_event.isoformat()
+    return report
 
 
 @dataclass(frozen=True)
@@ -746,6 +786,8 @@ class Scanner:
         self.metadata_reader = SessionMetadataReader(root)
         self.previous_day = None
         self.previous_hour = None
+        self.previous_cycle_key = None
+        self.next_event = None
         self.previous_failures = None
         self.reports = None
         self.last_changed = True
@@ -793,7 +835,7 @@ class Scanner:
         except OSError:
             failures["cli"] += 1
 
-    def scan(self, now):
+    def scan(self, now, *, cycle=None):
         failures, next_cache, next_tail = Counter(), {}, {}
         session_metadata, metadata_changed = self.metadata_reader.refresh()
         changed = metadata_changed
@@ -888,8 +930,10 @@ class Scanner:
             or failures != self.previous_failures
             or self.reports is None
         )
-        self.last_changed = rebuilt
-        if rebuilt:
+        cycle_key = _cycle_key(cycle)
+        self.last_changed = (rebuilt or cycle_key != self.previous_cycle_key
+                             or (self.next_event is not None and now >= self.next_event))
+        if self.last_changed:
             self.previous_day = today
             self.previous_hour = current_hour
             self.previous_failures = failures
@@ -905,15 +949,18 @@ class Scanner:
             failure_counts = {**failures, "all": sum(failures.values())}
             self.reports = {
                 source: {
-                    name: make_report(
-                        entries, days, today, len(entries), failure_counts.get(source, 0), session_metadata, now=now
-                    )
+                    name: (make_report(entries, days, today, len(entries), failure_counts.get(source, 0),
+                                       session_metadata, now=now, cycle=cycle)
+                           if rebuilt or name == "cycle" else self.reports[source][name])
                     for name, days in RANGES.items()
                 }
                 for source, entries in by_source.items()
             }
+            self.previous_cycle_key = cycle_key
+            self.next_event = _cycle_time(self.reports["all"]["cycle"].get("_next_event"), now)
         return {
             "version": SNAPSHOT_VERSION,
+            "cycle_key": cycle_key,
             "gemini_root": str(self.root),
             "generated_at": now.isoformat(),
             "reports": self.reports,
@@ -1010,8 +1057,21 @@ def select_report(snapshot, source, usage_range):
     return None
 
 
-def cached_report(root, now, source, usage_range):
-    return select_report(load_snapshot(root, now), source, usage_range)
+def _matches_cycle(snapshot, cycle, now):
+    if not snapshot or snapshot.get("version") != SNAPSHOT_VERSION or snapshot.get("cycle_key") != _cycle_key(cycle):
+        return False
+    report = select_report(snapshot, "all", "cycle")
+    if not report or not isinstance(report.get("cycle"), dict):
+        return False
+    event = _cycle_time(report.get("_next_event"), now)
+    return event is None or now < event
+
+
+def cached_report(root, now, source, usage_range, *, cycle=None):
+    snapshot = load_snapshot(root, now)
+    if usage_range == "cycle" and not _matches_cycle(snapshot, cycle, now):
+        return None
+    return select_report(snapshot, source, usage_range)
 
 
 def serve(root, timezone, sync_config_path=None):
@@ -1038,7 +1098,8 @@ def serve(root, timezone, sync_config_path=None):
             while not stopped.is_set():
                 try:
                     now = datetime.now(timezone)
-                    snapshot = scanner.scan(now)
+                    cycle = cycle_for_report(root, now, accounts=(), config_path=sync_config_path)
+                    snapshot = scanner.scan(now, cycle=cycle)
                     sync_worker.update_cache(
                         dict(scanner.cache),
                         sum(scanner.last_failures.values()),
@@ -1835,7 +1896,7 @@ def _write_private_json_atomic(path, payload, restrict_dir=True):
 
 
 def _read_private_json(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
@@ -2744,6 +2805,8 @@ def push_remote_sync_payload(payload, endpoint_url, token="", opener=None):
             body_bytes = error.read(REMOTE_SYNC_MAX_ERROR_BYTES)
         except (OSError, http.client.HTTPException):
             body_bytes = b""
+        finally:
+            error.close()
         detail = _extract_sync_error_detail(body_bytes)
         if 300 <= status <= 399:
             raise RemoteSyncError(f"服务器返回重定向（HTTP {status}），请填写最终接收地址", status_code=status) from None
@@ -2817,6 +2880,499 @@ def _persist_account_cache_if_needed(
         return False, None
 
 
+# ---- Weekly cycle summaries ---------------------------------------------------------------
+
+def _cycle_time(value, now):
+    try:
+        parsed = _parse_timestamp(value)
+        return parsed.astimezone(now.tzinfo) if parsed else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _week_start(now):
+    return now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
+
+
+def _cycle_family(model, label=""):
+    # Keep the standalone script in sync with Panel/backend/app/pricing.py.
+    probe = f"{model or ''} {label or ''}".lower()
+    if any(key in probe for key in ("gemini", "argon", "carbon", "neon", "hydrogen", "orchestrator")):
+        return "gemini"
+    if (any(key in probe for key in ("claude", "gpt", "codex", "openai", "third-party", "third_party"))
+            or re.search(r"(?<![a-z0-9])3p(?![a-z0-9])|(?:^|[ -])o[134]", probe)):
+        return "claude_gpt"
+    return "other"
+
+
+def _local_rates(model):
+    """Schema v1 reference USD per million input, output and cache-read tokens."""
+    probe = f"{model or ''} {format_model_display_name(model)}".lower()
+
+    def has(*parts):
+        return any(part in probe for part in parts)
+
+    if "claude" in probe:
+        if "opus" in probe:
+            return (5, 25, .5) if re.search(r"4[.-][567]", probe) else (15, 75, 1.5)
+        if "haiku" in probe:
+            return (1, 5, .1) if re.search(r"4[.-][56]", probe) else (.8, 4, .08)
+        return (3, 15, .3)
+    if _cycle_family(probe) == "gemini":
+        if "flash" in probe:
+            return (.1, .4, .025) if has("flash-lite", "flash lite", "2.0", "2-0") else (.3, 2.5, .075)
+        return (2, 12, .2) if re.search(r"3(?:\.[01])?[ -]pro", probe) else (1.25, 10, .3125)
+    if has("gpt", "codex", "openai") or re.search(r"(?:^|[ -])o[134]", probe):
+        if "nano" in probe:
+            return .05, .4, .005
+        if "mini" in probe:
+            return (1.1, 4.4, .275) if "o4" in probe else (.25, 2, .025)
+        if has("gpt-5", "gpt 5", "codex"):
+            return 1.25, 10, .125
+        if has("gpt-4.1", "gpt 4.1", "o3"):
+            return 2, 8, .5
+        return (15, 60, 7.5) if "o1" in probe else (2.5, 10, 1.25)
+    return 2, 10, .25
+
+
+def _number(value, default=0):
+    return value if type(value) in (int, float) and 0 <= value < 1e30 else default
+
+
+def _cycle_amounts(bucket, tokens, cost, *, local=False):
+    state, used = bucket["cycle_state"], bucket["used_fraction"]
+    estimated = estimated_cost = None
+    if state == "reset_idle":
+        tokens, cost = 0, 0.0
+    elif state == "exhausted":
+        estimated, estimated_cost = tokens, round(cost, 2)
+    elif state == "active" and used and tokens:
+        estimated = round(tokens / used)
+        estimated_cost = round(cost / used, 2)
+        if not local:
+            estimated = _number(bucket.get("estimated_full_week_tokens"), estimated)
+            estimated_cost = _number(bucket.get("estimated_full_week_api_cost_usd"), estimated_cost)
+    bucket.update(cycle_tokens=tokens, cycle_api_cost_usd=round(cost, 2),
+                  estimated_full_week_tokens=estimated, estimated_full_week_api_cost_usd=estimated_cost,
+                  low_confidence=estimated is not None and used < .05)
+
+
+def _cycle_bucket(raw, now, observed):
+    family = raw.get("family")
+    if not isinstance(family, str) or family not in CYCLE_FAMILIES:
+        family = _cycle_family(raw.get("bucket_id"), raw.get("label"))
+    reset = _cycle_time(raw.get("reset_time"), now) or _cycle_time(raw.get("cycle_reset_at"), now)
+    start = _cycle_time(raw.get("cycle_start"), now)
+    used = _number(raw.get("used_fraction"), None)
+    remaining = _number(raw.get("remaining_fraction"), None)
+    if remaining is None and used is not None:
+        remaining = max(0, 1 - used)
+    if remaining is not None:
+        remaining = min(1, remaining)
+        used = round(1 - remaining if used is None else min(1, used), 6)
+    exhausted = _cycle_time(raw.get("exhausted_at"), now)
+    state = raw.get("cycle_state")
+    expired = bool(raw.get("is_expired") or (reset and reset <= now))
+    previous = raw.get("previous_cycle")
+    tokens = int(_number(raw.get("cycle_tokens")))
+    cost = _number(raw.get("cycle_api_cost_usd"))
+    if expired or (remaining is not None and remaining >= .9999 and not reset):
+        if expired and reset and state != "reset_idle" and "cycle_tokens" in raw:
+            previous = {"cycle_start": raw.get("cycle_start"), "cycle_end": reset.isoformat(),
+                        "cycle_tokens": tokens, "cycle_api_cost_usd": cost, "used_fraction": used,
+                        "exhausted_at": raw.get("exhausted_at")}
+        state = "reset_idle"
+    elif state not in ("active", "reset_idle", "exhausted", "calendar_week"):
+        if raw.get("is_exhausted") or exhausted or remaining == 0:
+            state = "exhausted"
+        elif raw.get("cycle_source") == "calendar_week" or not (reset or start):
+            state = "calendar_week"
+        else:
+            state = "active"
+
+    if state == "reset_idle":
+        if raw.get("cycle_source") == "calendar_week":
+            start = None
+        start = reset if reset and reset <= now else start or observed
+        remaining, used, reset = 1.0, 0.0, None
+    elif state == "calendar_week":
+        start, reset = _week_start(now), None
+    else:
+        if not start and reset:
+            start = min(reset - timedelta(days=7), observed)
+        start = start or _week_start(now)
+        if state == "exhausted":
+            remaining, used = 0.0, 1.0
+            exhausted = exhausted or observed
+
+    bucket = dict(raw, family=family, cycle_state=state, cycle_start=start.isoformat(),
+                  cycle_source="calendar_week" if state == "calendar_week" else "live_quota",
+                  remaining_fraction=remaining, used_fraction=used, is_expired=expired,
+                  reset_time=reset.isoformat() if reset else None,
+                  cycle_reset_at=reset.isoformat() if reset else None,
+                  reset_in_seconds=int((reset - now).total_seconds()) if reset else None,
+                  is_exhausted=state == "exhausted",
+                  exhausted_at=exhausted.isoformat() if state == "exhausted" else None,
+                  previous_cycle=previous if isinstance(previous, dict) else None)
+    if state == "reset_idle":
+        bucket.update(segments=[], unattributed_used_fraction=0.0)
+    _cycle_amounts(bucket, tokens, cost)
+    return bucket
+
+
+def _pool_estimates(pool):
+    buckets = pool["buckets"]
+    estimates = [b for b in buckets if b["estimated_full_week_tokens"] is not None]
+    pool.update(
+        estimated_full_week_tokens=sum(b["estimated_full_week_tokens"] for b in estimates) if estimates else None,
+        estimated_full_week_api_cost_usd=round(sum(b["estimated_full_week_api_cost_usd"] for b in estimates), 2)
+        if estimates else None,
+        is_partial_estimate=0 < len(estimates) < len(buckets),
+        low_confidence=any(b["low_confidence"] for b in estimates),
+        overall_used_fraction=buckets[0]["used_fraction"] if len(buckets) == 1 else None,
+        overall_remaining_fraction=buckets[0]["remaining_fraction"] if len(buckets) == 1 else None,
+    )
+
+
+def _cycle_participant(item, buckets, segments):
+    tokens = int(_number(item.get("cycle_tokens")))
+    cost = _number(item.get("cycle_api_cost_usd"))
+    by_family = {}
+    stats = item.get("by_family")
+    uid = item.get("user_id")
+    for bucket in buckets:
+        family = bucket["family"]
+        row = stats.get(family) if isinstance(stats, dict) else None
+        if not isinstance(row, dict):
+            row = segments[family].get(uid) if uid is None or type(uid) is int else None
+        if not row:
+            continue
+        count = int(_number(row.get("tokens")))
+        amount = _number(row.get("api_cost_usd"))
+        fraction = count / bucket["cycle_tokens"] if bucket["cycle_tokens"] else 0
+        share = min(1, _number(row.get("share_of_used"), fraction))
+        quota = min(1, _number(row.get("share_of_quota"), round(share * (bucket["used_fraction"] or 0), 6)))
+        if bucket["cycle_state"] == "reset_idle":
+            tokens, cost = max(0, tokens - count), max(0, cost - amount)
+            count = amount = share = quota = 0
+        by_family[family] = dict(tokens=count, api_cost_usd=amount, share_of_used=share, share_of_quota=quota)
+    weekly = None
+    if len(buckets) == 1:
+        single = buckets[0]
+        weekly = by_family.get(single["family"], {}).get("share_of_quota", item.get("share_of_weekly_quota"))
+        if single["cycle_state"] == "reset_idle":
+            weekly = 0
+    return dict(item, cycle_tokens=tokens, cycle_api_cost_usd=round(cost, 2),
+                by_family=by_family, share_of_weekly_quota=weekly)
+
+
+def _cycle_pool(raw, now, generated):
+    observed = _cycle_time(raw.get("observed_at"), now) or generated
+    buckets = []
+    segments = {}
+    removed_tokens = removed_cost = 0
+    for item in raw.get("buckets", []):
+        bucket = _cycle_bucket(item, now, observed)
+        family = bucket["family"]
+        if family in segments:
+            continue
+        buckets.append(bucket)
+        # Older servers supplied member splits only on the bucket.
+        segments[family] = {}
+        rows = item.get("segments")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and "user_id" in row:
+                    uid = row["user_id"]
+                    if uid is None or type(uid) is int:
+                        segments[family][uid] = row
+        if bucket["cycle_state"] == "reset_idle":
+            removed_tokens += int(_number(item.get("cycle_tokens")))
+            removed_cost += _number(item.get("cycle_api_cost_usd"))
+
+    members = [_cycle_participant(item, buckets, segments) for item in raw.get("participants", [])]
+    # Keep usage from families without a weekly bucket. Only remove the just-reset family.
+    total = _number(raw.get("cycle_total_tokens"), None)
+    cost = _number(raw.get("cycle_api_cost_usd"), None)
+    if total is None:
+        total = sum(m["cycle_tokens"] for m in members) if members else sum(b["cycle_tokens"] for b in buckets)
+    else:
+        total = max(0, total - removed_tokens)
+    if cost is None:
+        cost = sum(b["cycle_api_cost_usd"] for b in buckets)
+    else:
+        cost = max(0, cost - removed_cost)
+    for member in members:
+        if not total and removed_tokens:
+            member.update(cycle_tokens=0, cycle_api_cost_usd=0)
+        share = min(1, round(member["cycle_tokens"] / total, 6)) if total else 0
+        member["share_of_used"] = share if removed_tokens else _number(member.get("share_of_used"), share)
+    pool = dict(raw, buckets=buckets, participants=members, participant_count=len(members),
+                cycle_total_tokens=total, cycle_api_cost_usd=round(cost, 2))
+    _pool_estimates(pool)
+    if buckets:
+        resets = [b["reset_in_seconds"] for b in buckets if b["reset_in_seconds"] is not None]
+        times = {b["reset_time"] for b in buckets if b["reset_time"]}
+        pool.update(reset_in_seconds=min(resets, default=None),
+                    cycle_reset_at=next(iter(times)) if len(times) == 1 else None)
+        if removed_tokens or not pool.get("cycle_start"):
+            pool["cycle_start"] = min(b["cycle_start"] for b in buckets)
+    return pool
+
+
+def normalize_cycle_summary(summary, now):
+    generated = _cycle_time(summary.get("generated_at"), now) or now
+    return dict(summary, pools=[_cycle_pool(p, now, generated) for p in summary["pools"]])
+
+
+def _selected_pool(summary):
+    pools = summary["pools"]
+    default = summary.get("default_pool_id")
+    if default is not None:
+        for pool in pools:
+            if pool.get("pool_id") == default:
+                return pool
+    return next((p for p in pools if p.get("is_current_device_pool")), pools[0] if pools else None)
+
+
+def _apply_local_observation(bucket, prior, now):
+    old_reset = _cycle_time(prior.get("reset_time"), now)
+    old_start = _cycle_time(prior.get("cycle_start"), now)
+    reset = _cycle_time(bucket["reset_time"], now)
+    if bucket["cycle_state"] == "reset_idle":
+        if old_reset and old_reset <= now:
+            bucket["cycle_start"] = old_reset.isoformat()
+        elif prior.get("cycle_state") == "reset_idle" and old_start:
+            bucket["cycle_start"] = old_start.isoformat()
+        return
+    if reset and prior.get("cycle_state") == "reset_idle":
+        if old_start and old_start <= now:
+            bucket["cycle_start"] = max(bucket["cycle_start"], old_start.isoformat())
+        return
+    same_reset = reset and old_reset and abs(reset - old_reset) <= timedelta(minutes=10)
+    if same_reset or (not reset and not old_reset and bucket["cycle_state"] == "exhausted"):
+        if old_start:
+            bucket["cycle_start"] = old_start.isoformat()
+        locked = _cycle_time(prior.get("exhausted_at"), now)
+        if locked:
+            bucket.update(cycle_state="exhausted", exhausted_at=locked.isoformat(),
+                          is_exhausted=True, remaining_fraction=0, used_fraction=1)
+
+
+@contextmanager
+def _cycle_cache_lock(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not is_directory(path.parent):
+        raise OSError("本期缓存目录不能是符号链接")
+    with _remote_sync_lock(path):
+        yield
+
+
+def _local_cycle_buckets(root, accounts, now):
+    latest = {}
+    for account in accounts:
+        quota = account.get("quota")
+        if not isinstance(quota, dict):
+            continue
+        observed = _cycle_time(quota.get("observed_at"), now) or now
+        for raw in quota.get("buckets") or []:
+            if not isinstance(raw, dict) or raw.get("window") != "weekly":
+                continue
+            bucket = _cycle_bucket(raw, now, observed)
+            family = bucket["family"]
+            if family not in latest or observed > latest[family][0]:
+                latest[family] = observed, account.get("email", "").casefold(), bucket
+
+    # Without a server, remember the first zero across launches. Never cache accounts or logs.
+    buckets = [item[2] for item in latest.values()]
+    if not buckets:
+        return []
+    path = root / "antigravity-usage" / "cycle-observations.json"
+    try:
+        with _cycle_cache_lock(path):
+            try:
+                previous = _read_private_json(path)
+            except (OSError, ValueError, RecursionError):
+                previous = {}
+            if not isinstance(previous, dict):
+                previous = {}
+            records = {key: row for key, row in previous.items() if isinstance(row, dict)
+                       and (_cycle_time(row.get("reset_time"), now) or now) > now}
+            for family, (_, email, bucket) in latest.items():
+                key = hashlib.sha256(f"{email}:{family}".encode()).hexdigest()
+                prior = previous.get(key)
+                if isinstance(prior, dict):
+                    _apply_local_observation(bucket, prior, now)
+                records[key] = {k: bucket[k] for k in ("cycle_start", "cycle_state", "reset_time", "exhausted_at")}
+            if records != previous:
+                _write_private_json_atomic(path, records)
+    except OSError:
+        pass  # Read-only homes can still use the live observation.
+    return buckets
+
+
+def _cycle_config(config_path=None):
+    return resolve_effective_sync_config(load_remote_sync_config(config_path, create_if_missing=False))
+
+
+def cycle_for_report(root, now, accounts=None, config_path=None):
+    config = _cycle_config(config_path)
+    if config["enabled"]:
+        summary = load_cycle_summary(root, config)
+        if summary:
+            pool = _selected_pool(summary)
+            if pool:
+                pool = _cycle_pool(pool, now, _cycle_time(summary.get("generated_at"), now) or now)
+                return dict(pool, source="remote", generated_at=summary.get("generated_at"))
+    if accounts is None:
+        accounts = current_accounts(root)
+    buckets = _local_cycle_buckets(root, accounts, now)
+    return {"source": "local" if buckets else "calendar_week", "buckets": buckets, "participants": []}
+
+
+def _cycle_key(cycle):
+    # Time remaining changes on every scan. Only invalidate on new data or a window transition.
+    if not cycle or cycle["source"] == "calendar_week":
+        return None
+    payload = dict(cycle, reset_in_seconds=None,
+                   buckets=[dict(b, reset_in_seconds=None) for b in cycle["buckets"]])
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _cycle_windows(cycle, now):
+    by_family = {b["family"]: b for b in cycle["buckets"]}
+    all_models = set(by_family) == {"other"}
+    windows = {}
+    for family in CYCLE_FAMILIES:
+        bucket = by_family.get("other" if all_models else family, {})
+        state = bucket.get("cycle_state", "calendar_week")
+        start = _cycle_time(bucket.get("cycle_start"), now) or _week_start(now)
+        end = min(now, _cycle_time(bucket.get("exhausted_at"), now) or now)
+        windows[family] = (state, start, end)
+    return windows
+
+
+def _report_cycle(cycle, windows, models=None):
+    result = dict(cycle, windows={
+        family: {"cycle_state": state, "start": start.isoformat(),
+                 "end": end.isoformat() if state != "reset_idle" else None}
+        for family, (state, start, end) in windows.items()
+    })
+    if cycle["source"] == "remote" or models is None:
+        return result
+    result["buckets"] = [dict(b) for b in cycle["buckets"]]
+    totals, costs = Counter(), Counter()
+    for model, subtotal in models.items():
+        family = _cycle_family(model, format_model_display_name(model))
+        totals[family] += subtotal.total_tokens
+        costs[family] += sum(getattr(subtotal, field) * rate for field, rate in zip(TOKEN_FIELDS, _local_rates(model))) / 1e6
+    for bucket in result["buckets"]:
+        family = bucket["family"]
+        if len(result["buckets"]) == 1 and family == "other":
+            _cycle_amounts(bucket, sum(totals.values()), sum(costs.values()), local=True)
+        else:
+            _cycle_amounts(bucket, totals[family], costs[family], local=True)
+    result.update(cycle_total_tokens=sum(totals.values()), cycle_api_cost_usd=round(sum(costs.values()), 2))
+    _pool_estimates(result)
+    return result
+
+
+def _validate_cycle_summary(data, device_id):
+    def objects(items):
+        return isinstance(items, list) and all(isinstance(item, dict) for item in items)
+
+    if (not isinstance(data, dict) or data.get("ok", True) is not True
+            or data.get("schema_version", 1) != 1 or data.get("device_id", device_id) != device_id
+            or not objects(data.get("pools"))):
+        raise RemoteSyncError("本期汇总无效，或设备 ID 不匹配")
+    groups = list(data["pools"])
+    if data.get("fallback_group") is not None:
+        groups.append(data["fallback_group"])
+    for pool in groups:
+        if (not isinstance(pool, dict) or not objects(pool.get("buckets", []))
+                or not objects(pool.get("participants", []))):
+            raise RemoteSyncError("本期汇总的订阅池格式无效")
+    return data
+
+
+def fetch_cycle_summary(endpoint_url, device_id, token="", opener=None):
+    url = cycle_summary_url_from_push(endpoint_url, device_id)
+    token, error = validate_sync_token(token)
+    if error or not token:
+        raise RemoteSyncError(error or "本期汇总需要配置远程同步 Token")
+    headers = {"Accept": "application/json", "X-Device-Id": device_id, "Authorization": f"Bearer {token}"}
+    request = urllib_request.Request(url, headers=headers, method="GET")
+    if opener is None:
+        opener = urllib_request.build_opener(_SyncNoRedirectHandler(),
+                                             urllib_request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def http_error(status):
+        auth = status in (401, 403)
+        reason = "鉴权失败" if auth else "获取本期汇总失败"
+        return RemoteSyncError(f"{reason}（HTTP {status}）", status_code=status,
+                               is_auth_error=auth, is_transient=status == 429 or status >= 500)
+
+    try:
+        with opener.open(request, timeout=REMOTE_SYNC_TIMEOUT) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            if status != 200:
+                raise http_error(status)
+            body = response.read(ACCOUNT_LIMIT + 1)
+        if len(body) > ACCOUNT_LIMIT:
+            raise RemoteSyncError("本期汇总超过大小限制")
+        data = json.loads(body.decode("utf-8"))
+        return _validate_cycle_summary(data, device_id)
+    except urllib_error.HTTPError as exc:
+        exc.close()
+        raise http_error(exc.code) from None
+    except (OSError, http.client.HTTPException):
+        raise RemoteSyncError("获取本期汇总失败，请检查网络连接或服务器地址", is_transient=True) from None
+    except (ValueError, RecursionError):
+        raise RemoteSyncError("服务端未返回有效的本期汇总 JSON") from None
+
+
+def _cycle_scope(config):
+    # A different token can see a different set of pools even on the same device.
+    identity = [config[k].strip() for k in ("endpoint_url", "device_id", "token")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def cycle_summary_path(root):
+    return root / "antigravity-usage" / "cycle-summary.json"
+
+
+def load_cycle_summary(root, config):
+    try:
+        path = cycle_summary_path(root)
+        if not is_directory(path.parent):
+            return None
+        cached = _read_private_json(path)
+        if isinstance(cached, dict) and cached.get("scope") == _cycle_scope(config):
+            return _validate_cycle_summary(cached.get("summary"), config["device_id"])
+    except (OSError, ValueError, RecursionError, RemoteSyncError):
+        pass
+    return None
+
+
+def save_cycle_summary(root, config, summary):
+    path = cycle_summary_path(root)
+    _validate_cycle_summary(summary, config["device_id"])
+    with _cycle_cache_lock(path):
+        previous = load_cycle_summary(root, config)
+        if previous:
+            now = datetime.now(dt_timezone.utc)
+            old = _cycle_time(previous.get("generated_at"), now)
+            new = _cycle_time(summary.get("generated_at"), now)
+            if old and new and old > new:
+                return previous
+        payload = {"scope": _cycle_scope(config), "summary": summary}
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(data) > ACCOUNT_LIMIT:
+            raise RemoteSyncError("本期汇总超过缓存大小限制")
+        _write_private_bytes_atomic(path, data)
+    return summary
+
+
 class RemoteSyncWorker(Thread):
     """Background pusher owned by `agy-usage serve`, decoupled from the 5s local scan loop."""
 
@@ -2853,28 +3409,46 @@ class RemoteSyncWorker(Thread):
         self._cache = None
         self._read_failures = 0
         self._has_data = Event()
+        self._cycle_attempt = None
 
     def _push_with_deadline(self, payload, endpoint_url, token):
+        return self._with_deadline(push_remote_sync_payload, payload, endpoint_url, token)
+
+    def _refresh_cycle(self, config, now_mono):
+        if self.stopped.is_set() or not config["token"].strip():
+            return
+        scope = _cycle_scope(config)
+        if self._cycle_attempt is not None:
+            previous, attempted_at = self._cycle_attempt
+            if previous == scope and now_mono - attempted_at < CYCLE_REFRESH_INTERVAL:
+                return
+        self._cycle_attempt = scope, now_mono
+        try:
+            summary = self._with_deadline(fetch_cycle_summary, config["endpoint_url"],
+                                          config["device_id"], config["token"])
+            if summary is not None:
+                save_cycle_summary(self.root, config, summary)
+        except Exception as error:
+            # The POST has already succeeded. Never retry it because the optional GET failed.
+            detail = error.message if isinstance(error, RemoteSyncError) else type(error).__name__
+            print(f"agy-usage serve cycle: {detail}", file=sys.stderr)
+
+    def _with_deadline(self, operation, *args):
         deadline_seconds = float(
             (REMOTE_SYNC_TIMEOUT + 5) if self.push_timeout is None else self.push_timeout
         )
         outcome = {}
         done = Event()
 
-        def _run_push():
+        def _request():
             try:
-                outcome["result"] = push_remote_sync_payload(
-                    payload,
-                    endpoint_url,
-                    token,
-                    opener=self.opener,
-                )
+                outcome["result"] = operation(*args, opener=self.opener)
             except BaseException as exc:
                 outcome["error"] = exc
             finally:
                 done.set()
 
-        helper = Thread(target=_run_push, name="agy-remote-sync-push", daemon=True)
+        helper = Thread(target=_request, name="agy-remote-sync-request", daemon=True)
         helper.start()
         deadline = monotonic() + max(0.0, deadline_seconds)
         while not done.is_set():
@@ -3171,6 +3745,7 @@ class RemoteSyncWorker(Thread):
                     else:
                         delay = remote_sync_backoff_seconds(effective["interval_minutes"], 0)
                     next_push_at = last_push_done_mono + delay
+                    self._refresh_cycle(effective, last_push_done_mono)
                 except RemoteSyncError as error:
                     has_sent_startup = True
                     last_push_done_mono = self.clock_source()[0]
@@ -3424,6 +3999,41 @@ def export_remote_sync_import_uri(config, panel_name=None):
     return f"{REMOTE_SYNC_IMPORT_SCHEME}://v1?{urlencode(params, quote_via=quote)}"
 
 
+def _run_sync_cycle(args, config_path):
+    root = args.gemini_root.expanduser().absolute()
+    try:
+        base, error = load_remote_sync_config_checked(config_path, create_if_missing=False)
+        if error:
+            raise RemoteSyncError(error)
+        config = resolve_effective_sync_config(base)
+        if not config["enabled"] or not config["endpoint_url"] or not config["token"].strip():
+            raise RemoteSyncError("未配置或未开启远程同步，请先用 agy-usage sync config 设置地址和 Token 并启用")
+        summary = None if args.refresh else load_cycle_summary(root, config)
+        if summary is None:
+            summary = fetch_cycle_summary(config["endpoint_url"], config["device_id"], config["token"])
+            summary = save_cycle_summary(root, config, summary)
+        now = datetime.now(ZoneInfo(REMOTE_SYNC_TIMEZONE))
+        summary = normalize_cycle_summary(summary, now)
+    except (RemoteSyncError, OSError, ValueError, ZoneInfoNotFoundError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "status_code": getattr(exc, "status_code", None)},
+                             ensure_ascii=False))
+        else:
+            print(f"agy-usage sync cycle: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        pool = _selected_pool(summary) or summary.get("fallback_group")
+        if pool:
+            cycle = dict(pool, source="remote", generated_at=summary.get("generated_at"))
+            print("\n".join(_cycle_lines(cycle, now)))
+        else:
+            print("当前设备没有可见的订阅池。")
+    return 0
+
+
 def run_sync_command(argv):
     parser = argparse.ArgumentParser(
         prog="agy-usage sync",
@@ -3440,6 +4050,10 @@ def run_sync_command(argv):
 
     status_parser = subparsers.add_parser("status", help="查看当前推送配置与最近同步状态")
     add_common(status_parser)
+
+    cycle_parser = subparsers.add_parser("cycle", help="查看远程本期汇总，缓存缺失时自动拉取")
+    add_common(cycle_parser)
+    cycle_parser.add_argument("--refresh", action="store_true", help="忽略缓存，立即拉取本期汇总")
 
     config_parser = subparsers.add_parser("config", help="修改远程推送配置")
     add_common(config_parser)
@@ -3488,6 +4102,9 @@ def run_sync_command(argv):
         return 1
 
     config_path = remote_sync_config_path(args.config)
+
+    if args.action == "cycle":
+        return _run_sync_cycle(args, config_path)
 
     if args.action == "config":
         raw_token_update = None
@@ -4727,7 +5344,7 @@ def get_quota_guard_status(guard_dir=None, hooks_path=None):
     }
 
 
-def quota_check_url_from_push(endpoint_url, device_id):
+def _device_url_from_push(endpoint_url, device_id, resource):
     valid_url, url_error = validate_sync_url(endpoint_url)
     if url_error is not None:
         raise RemoteSyncError(url_error)
@@ -4737,21 +5354,29 @@ def quota_check_url_from_push(endpoint_url, device_id):
     parts = urlsplit(valid_url)
     path = (parts.path or "").rstrip("/")
     if path.endswith("/api/v1/usage/push"):
-        next_path = path[: -len("/api/v1/usage/push")] + "/api/v1/quota/check"
+        next_path = path[: -len("/api/v1/usage/push")] + "/api/v1/" + resource
     elif path.endswith("/usage/push"):
-        next_path = path[: -len("/usage/push")] + "/quota/check"
+        next_path = path[: -len("/usage/push")] + "/" + resource
     elif path.endswith("/push"):
-        next_path = path[: -len("/push")] + "/quota/check"
+        next_path = path[: -len("/push")] + "/" + resource
     elif "/api/v1/" in path:
-        next_path = path[: path.index("/api/v1/")] + "/api/v1/quota/check"
+        next_path = path[: path.index("/api/v1/")] + "/api/v1/" + resource
     elif path.endswith("/api/v1"):
-        next_path = path + "/quota/check"
+        next_path = path + "/" + resource
     else:
-        next_path = "/api/v1/quota/check"
+        next_path = "/api/v1/" + resource
     qs = parse_qs(parts.query, keep_blank_values=True)
     qs["device_id"] = [clean_device_id]
     flat_items = [(k, v) for k, vals in qs.items() for v in vals]
     return urlunsplit((parts.scheme, parts.netloc, next_path, urlencode(flat_items), ""))
+
+
+def quota_check_url_from_push(endpoint_url, device_id):
+    return _device_url_from_push(endpoint_url, device_id, "quota/check")
+
+
+def cycle_summary_url_from_push(endpoint_url, device_id):
+    return _device_url_from_push(endpoint_url, device_id, "cycle/summary")
 
 
 def fetch_quota_policy(endpoint_url, device_id, token="", opener=None):
@@ -5649,8 +6274,93 @@ def run_update_command(args):
         return 1
 
 
+def _cycle_lines(cycle, now, width=None, *, exact=False):
+    """Share wording between the plain report and the two-row TUI family summaries."""
+    remote = cycle["source"] == "remote"
+    pool = _clean_optional_text(cycle.get("pool_name")) or "团队"
+    title = printable(pool) if remote else "本机"
+    total = format_tokens(_number(cycle.get("cycle_total_tokens")), not exact)
+    lines = [f"本期周额度 · {title} · {total} Token"]
+    generated = _cycle_time(cycle.get("generated_at"), now)
+    if remote and generated:
+        lines[0] += f" · 汇总于 {generated:%m-%d %H:%M}"
+    buckets = cycle.get("buckets") or []
+    if not buckets:
+        lines.append(f"无周额度 · 自然周一 {_week_start(now):%m-%d %H:%M} 起")
+    for b in buckets:
+        family = b["family"]
+        name = "全部模型" if family == "other" and len(buckets) == 1 else CYCLE_FAMILIES[family]
+        state = b["cycle_state"]
+        start = _cycle_time(b["cycle_start"], now)
+        reset = _cycle_time(b["reset_time"], now)
+        timing = f"{start:%m-%d %H:%M} 起"
+        short_time = f"{start:%m-%d}"
+        if reset:
+            minutes = max(0, math.ceil((reset - now).total_seconds() / 60))
+            hours, minutes = divmod(minutes, 60)
+            days, hours = divmod(hours, 24)
+            timing += f" · {days}天{hours:02}时{minutes:02}分后刷新"
+            short_time = f"{days}天{hours}时" if days else f"{hours}时{minutes}分"
+        used = b["used_fraction"]
+        if used is None or state == "calendar_week":
+            meter = "自然周"
+        else:
+            slots = 18 if width is None or width >= 88 else 10 if width >= 68 else 6
+            filled = min(slots, max(1, round(slots * used))) if used else 0
+            bar = "█" * filled + "─" * (slots - filled)
+            meter = f"[{bar}] {used:.2%}" if width and width < 48 else f"[{bar}] 已用 {used:.2%}"
+        if state == "reset_idle":
+            detail = "已刷新 · 暂未消耗 · 剩 100%"
+            previous = b["previous_cycle"]
+            if previous and (not width or width >= 60):
+                tokens = format_tokens(_number(previous.get("cycle_tokens")), not exact)
+                detail += f" · 上期实耗 {tokens} · ${_number(previous.get('cycle_api_cost_usd')):.2f}"
+        elif state == "exhausted":
+            detail = f"已用完 · 实耗 {format_tokens(b['cycle_tokens'], not exact)} · ${b['cycle_api_cost_usd']:.2f}"
+        elif state == "calendar_week":
+            detail = "自然周一 00:00 起算"
+        elif b["estimated_full_week_tokens"] is not None:
+            estimate = format_tokens(b["estimated_full_week_tokens"], not exact)
+            detail = f"活跃 · 满周估 ≈ {estimate} · ≈ ${b['estimated_full_week_api_cost_usd']:.2f}"
+            if b["low_confidence"]:
+                detail += " · 用量不足 5%，仅供参考"
+        else:
+            detail = "活跃 · 暂无满周估算"
+        first = f"{name}{' ' * (11 - cells(name))}{meter}"
+        if width and cells(first + "  " + timing) > width:
+            first += " " + short_time
+        else:
+            first += "  " + timing
+        lines.extend([first, "  " + detail])
+
+    members = sorted(cycle.get("participants") or [], key=lambda m: -_number(m.get("cycle_tokens")))
+    if members and width:
+        prefix = "Top3 " if width < 48 else "成员 Top3  "
+        room = (width - cells(prefix) - 4) // 3
+        parts = []
+        for member in members[:3]:
+            name = printable(_clean_optional_text(member.get("user_name")) or "未分配")
+            fraction = _number(member.get("share_of_used"))
+            share = f"{fraction:.0%}" if width < 48 else f"{fraction:.1%}"
+            parts.append(f"{ellipsize(name, max(2, room - len(share) - 1))} {share}")
+        lines.append(prefix + "  ".join(parts))
+    elif members:
+        lines.append("本期成员 · 占池内已用")
+        for member in members:
+            name = printable(_clean_optional_text(member.get("user_name")) or "未分配")
+            tokens = format_tokens(_number(member.get("cycle_tokens")), not exact)
+            line = f'  {name}  {tokens} Token · {_number(member.get("share_of_used")):.2%}'
+            for family, stats in member.get("by_family", {}).items():
+                if stats["tokens"]:
+                    line += f' · {CYCLE_FAMILIES[family]} 占整周 {stats["share_of_quota"]:.2%}'
+            lines.append(line)
+    return [ellipsize(line, width) for line in lines] if width else lines
+
+
 def public_report(report):
     cleaned = {field: report[field] for field in REPORT_FIELDS if field in report}
+    if "cycle" in report:
+        cleaned["cycle"] = report["cycle"]
     for key in ("models", "sources", "tasks"):
         if key in cleaned:
             cleaned[key] = [{k: v for k, v in item.items() if k != "trend"} for item in cleaned[key]]
@@ -5668,6 +6378,9 @@ def display_usage(report, usage_range, source, exact=False):
     tool_calls = overall.get("tool_calls", 0)
     user_prompts = overall.get("user_prompts", 0)
     print(f"Antigravity 用量 · {usage_range} · {SOURCES.get(source, '全部来源')} · 上海时间")
+    if usage_range == "cycle":
+        print("\n".join(_cycle_lines(report["cycle"], datetime.now(ZoneInfo(REMOTE_SYNC_TIMEZONE)), exact=exact)))
+        print("\n本机 · 本期")
     summary_line = f'总 Token  {total_text}  ·  模型调用  {overall["responses"]:,}'
     if tool_calls:
         summary_line += f"  ·  工具调用  {tool_calls:,}"
@@ -5729,7 +6442,7 @@ ASCII_FALLBACK = str.maketrans({
     "▪": ".", "╱": "/", "╲": "\\", "↳": ">", "⚙": "*",
 })
 HELP_LINES = (
-    ("1 2 3 4 5", "今天 / 近 24h / 7 天 / 30 天 / 全部"),
+    ("1-6", "本期 / 今天 / 24h / 7天 / 30天 / 全部"),
     ("S", "全部来源 / App / CLI"),
     ("U", "切换 K/M/B/T 与精确个位"),
     ("Tab", "切换走势/调用过程 与 排行焦点"),
@@ -6049,8 +6762,9 @@ class Dashboard:
         def read():
             try:
                 now = datetime.now(self.timezone)
+                cycle = cycle_for_report(self.root, now, accounts=self.accounts or ())
                 snapshot = None if force else load_snapshot(self.root, now)
-                if snapshot is not None and snapshot["version"] == SNAPSHOT_VERSION and all(
+                if _matches_cycle(snapshot, cycle, now) and all(
                     (select_report(snapshot, source, usage_range) or {}).get("trend")
                     and "tasks" in (select_report(snapshot, source, usage_range) or {})
                     for source in ("all", *SOURCES)
@@ -6058,7 +6772,7 @@ class Dashboard:
                 ):
                     self.work.put(("usage", (snapshot, True)))
                 else:
-                    self.work.put(("usage", (self.scanner.scan(now), False)))
+                    self.work.put(("usage", (self.scanner.scan(now, cycle=cycle), False)))
             except Exception:
                 self.work.put(("usage", None))
 
@@ -6127,6 +6841,8 @@ class Dashboard:
             if kind == "account":
                 self.pending_accounts = False
                 if result is not None:
+                    if result != self.accounts and (result or self.accounts):
+                        self.next_refresh = 0
                     self.accounts = result
                 elif self.accounts is None:
                     self.accounts = []
@@ -6578,10 +7294,14 @@ class Dashboard:
 
     def tabs(self, row, left, width, now):
         screen = self.screen
-        gap = 3 if width >= 68 else 2 if width >= 54 else 1
-        source_gap = 2 if width >= 42 else 1
+        gap = 3 if width >= 76 else 2 if width >= 54 else 1
+        source_gap = 2 if width >= 48 else 1
         col, active = left, (0, 0)
-        for name, label in RANGE_LABELS.items():
+        for index, (name, label) in enumerate(RANGE_LABELS.items(), 1):
+            if width >= 72:
+                label = f"{index} {label}"
+            elif width < 46:
+                label = ("本期", "今", "近 24h", "7d", "30d", "全")[index - 1]
             chosen = name == self.range
             used = screen.put(row, col, label, "strong" if chosen else "label", bold=chosen)
             if chosen:
@@ -6596,7 +7316,7 @@ class Dashboard:
         end_x = min(left + width, left + x + w + 1)
         screen.hline(row + 1, start_x, end_x - start_x, "━", "accent")
 
-        choices = (("all", "全部"), *SOURCES.items())
+        choices = (("all", "全" if width < 46 else "全部"), *SOURCES.items())
         label = "来源  " if width >= 60 else ""
         needed = cells(label) + sum(cells(text) for _, text in choices) + source_gap * (len(choices) - 1)
         col = left + width - needed
@@ -6612,7 +7332,7 @@ class Dashboard:
         screen = self.screen
         overall, values, task = view["overall"], view["values"], view["task"]
         col = screen.parts(row, left, [
-            ("总 Token", "label"),
+            ("本机 · 本期 Token" if self.range == "cycle" else "总 Token", "label"),
             ("  [K/M]" if self.compact_units else "  [精确]", "faint"),
         ])
         if self.drill is not None:
@@ -7114,7 +7834,7 @@ class Dashboard:
         if progress <= 0.01:
             return
         screen = self.screen
-        width = min(44, columns - 2)
+        width = min(52, columns - 2)
         left = columns - round(width * progress)
         for row in range(height):
             screen.put(row, left, "│" + " " * width, "accent_dim")
@@ -7145,7 +7865,7 @@ class Dashboard:
             width = min(110, columns - 4)
             left = (columns - width) // 2
             show_banner = self._should_show_update_banner(now)
-            compact_header = (wide and height < 26) or (stacked and height < 35) or (not wide and not stacked and height < 20)
+            compact_header = self.range == "cycle" or (wide and height < 26) or (stacked and height < 35) or (not wide and not stacked and height < 20)
             top = 1 if height >= ((28 if show_banner else 27) if wide else (37 if show_banner else 36) if stacked else (21 if show_banner else 20)) else 0
             self.header(top, left, width, now)
             self.account_line(top + 1, left, width, now)
@@ -7167,11 +7887,28 @@ class Dashboard:
                 digits = sum(len(BIG_DIGITS.get(character, ("   ",))[0]) + 1 for character in (sample_text or "0"))
                 stat_room = 30 if width >= 78 else 26
                 big_room = (wide and height >= (25 if show_banner else 24)) or (stacked and height >= (34 if show_banner else 33))
-                big = not screen.ascii and big_room and digits + stat_room <= width
+                cycle = view["report"].get("cycle")
+                if cycle:
+                    body = tabs_row + 2
+                    lines = _cycle_lines(cycle, self.snapshot_now(), width, exact=not self.compact_units)
+                    # Reserve two rows for the local total, four for the ranking and two for the footer.
+                    budget = max(1, height - body - 8)
+                    if len(lines) > budget:
+                        lines = lines[1:]
+                    for line in lines[:budget]:
+                        color = "accent" if "[" in line else "label" if line.startswith("  ") else "strong"
+                        screen.put(body, left, line, color, width=width)
+                        body += 1
+                    available = height - body - 5
+                    wide = wide and available >= 6
+                    stacked = stacked and available >= 12
+                    self.chart_visible = wide or stacked
+                big = not cycle and not screen.ascii and big_room and digits + stat_room <= width
                 self.hero(body, left, width, view, now, big)
-                body += 5 if big else 3
-                self.composition_bar(body, left, width, view, now)
-                body += 3
+                body += 5 if big else 2 if cycle and height - body < 9 else 3
+                if not cycle:
+                    self.composition_bar(body, left, width, view, now)
+                    body += 3
                 footer = height - 1
                 available = footer - 1 - body
                 if wide:
@@ -7293,7 +8030,7 @@ def _main_impl():
     parser.add_argument("command", nargs="?", choices=("account", "serve", "sync", "guard", "update"),
                         help="account 查看当前账号，serve 启动后台采集与推送进程，sync 管理远程推送，guard 管理本机预算拦截 Hook，update 检查或安装新版本")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {APP_VERSION}")
-    parser.add_argument("--range", choices=RANGES, default="today", help="用量时间范围，默认 today")
+    parser.add_argument("--range", choices=RANGES, help="用量时间范围，交互模式开启同步时默认 cycle，否则默认 today")
     parser.add_argument("--source", choices=("all", *SOURCES), default="all", help="用量来源，默认 all")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="输出 JSON")
@@ -7339,13 +8076,19 @@ def _main_impl():
     if (not args.plain and not args.json and curses is not None
             and sys.stdin.isatty() and sys.stdout.isatty()
             and os.environ.get("TERM", "dumb") not in ("", "dumb")
-            and show_dashboard(root, timezone, args.range, args.source)):
+            and show_dashboard(root, timezone, args.range or ("cycle" if _cycle_config()["enabled"] else "today"),
+                               args.source)):
         return 0
 
     now = datetime.now(timezone)
-    report = cached_report(root, now, args.source, args.range)
+    args.range = args.range or "today"
+    cycle = cycle_for_report(root, now) if args.range == "cycle" else None
+    report = cached_report(root, now, args.source, args.range, cycle=cycle)
     if report is None:
-        report = Scanner(root).scan(now)["reports"][args.source][args.range]
+        report = Scanner(root).scan(now, cycle=cycle)["reports"][args.source][args.range]
+    elif cycle:
+        metadata = cycle if cycle["source"] == "remote" else report["cycle"]
+        report = dict(report, cycle=_report_cycle(metadata, _cycle_windows(cycle, now)))
     if args.json:
         print(json.dumps(public_report(report), ensure_ascii=False))
     else:

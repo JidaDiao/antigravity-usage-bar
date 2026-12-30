@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,13 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import agy_usage as usage
+
+
+class CycleResponse(io.BytesIO):
+    status = 200
+
+    def __init__(self, data=None):
+        super().__init__(json.dumps(data if data is not None else {"pools": []}).encode())
 
 
 class FakeWindow:
@@ -60,7 +68,9 @@ class UsageTests(unittest.TestCase):
         self.app_path = self.gemini / "antigravity/brain/same/.system_generated/logs/transcript_full.jsonl"
         self.cli_path = self.gemini / "antigravity-cli/brain/same/.system_generated/logs/transcript_full.jsonl"
         self.now = datetime(2026, 1, 2, 8, tzinfo=ZoneInfo("Asia/Shanghai"))
-        cache_patch = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "xdg-cache")})
+        cache_patch = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "xdg-cache"),
+                                              "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
+                                              "AGY_SYNC_ENABLED": "0"})
         cache_patch.start()
         self.addCleanup(cache_patch.stop)
 
@@ -272,7 +282,7 @@ class UsageTests(unittest.TestCase):
         self.assertNotIn("▛".encode(), initial)
         if "当前账号不可用".encode() not in initial:
             read_until("当前账号不可用".encode())
-        os.write(master, b"5")
+        os.write(master, b"6")
         read_until(b"OLD-BUCKET")
         os.write(master, b"s\t\r")
         read_until("Esc 返回".encode())
@@ -1245,7 +1255,7 @@ class UsageTests(unittest.TestCase):
             self.assertIsNotNone(usage.load_snapshot(self.gemini, t0 + timedelta(seconds=3)))
             self.assertIsNone(usage.load_snapshot(self.gemini, t0 + timedelta(seconds=10)))
 
-        # TUI switches to 24h via '2' key and renders cleanly on wide and narrow windows.
+        # TUI switches to 24h via '3' key and renders cleanly on wide and narrow windows.
         with patch.object(usage.curses, "has_colors", lambda: False), \
                 patch.object(usage.curses, "doupdate", lambda: None), \
                 patch.object(usage.curses, "set_escdelay", lambda _value: None, create=True):
@@ -1256,7 +1266,7 @@ class UsageTests(unittest.TestCase):
             board.snapshot = snap
             board.accounts = [{"name": "Alice", "email": "alice@example.com"}]
             board.retarget(0, "intro")
-            board.handle_key(ord("2"), 1.0)
+            board.handle_key(ord("3"), 1.0)
             self.assertEqual(board.range, "24h")
             board.render(5.0)
             rendered = "\n".join(win.lines())
@@ -1272,6 +1282,407 @@ class UsageTests(unittest.TestCase):
             board_narrow.render(5.0)
             self.assertIn("近 24h", narrow.lines()[4])
             self.assertIn("CLI", narrow.lines()[4])
+
+
+class TtyOutput(io.StringIO):
+    def isatty(self):
+        return True
+
+
+
+class CycleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.gemini = self.root / ".gemini"
+        self.tz = ZoneInfo("Asia/Shanghai")
+        self.now = datetime(2026, 12, 25, 17, 0, 20, tzinfo=self.tz)
+        self.start = self.now - timedelta(days=3, seconds=3)
+        self.reset = self.start + timedelta(days=7)
+        env = patch.dict(os.environ, {"HOME": str(self.root), "TERM": "xterm-256color",
+                                      "AGY_NO_UPDATE_CHECK": "1", "XDG_RUNTIME_DIR": str(self.root)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.config = dict(usage.default_remote_sync_config("dev-one"), enabled=True, token="secret-token",
+                           endpoint_url="https://panel.example/prefix/api/v1/usage/push")
+        usage.save_remote_sync_config(self.config)
+        self.gem = {"family": "gemini", "cycle_start": self.start.isoformat(), "cycle_state": "active",
+                    "reset_time": self.reset.isoformat(), "remaining_fraction": .9475,
+                    "cycle_tokens": 105000, "cycle_api_cost_usd": .34,
+                    "estimated_full_week_tokens": 2000000, "estimated_full_week_api_cost_usd": 6.41}
+        self.claude = {"family": "claude_gpt", "cycle_start": (self.now - timedelta(hours=1)).isoformat(),
+                       "cycle_state": "reset_idle", "remaining_fraction": 1, "reset_time": None,
+                       "previous_cycle": {"cycle_tokens": 720000, "cycle_api_cost_usd": 3.83}}
+        self.pool = {"pool_id": 9, "pool_name": "家庭主池", "cycle_total_tokens": 105000, "cycle_api_cost_usd": .34,
+                     "buckets": [self.gem, self.claude], "observed_at": self.now.isoformat(),
+                     "participants": [{"user_name": "小明", "user_id": 1, "cycle_tokens": 105000, "share_of_used": 1,
+                                       "cycle_api_cost_usd": .34, "by_family": {
+                                           "gemini": {"tokens": 105000, "api_cost_usd": .34, "share_of_used": 1,
+                                                      "share_of_quota": .0525}}}]}
+        self.summary = {"ok": True, "schema_version": 1, "device_id": "dev-one", "generated_at": self.now.isoformat(),
+                        "default_pool_id": 9, "pools": [{"pool_id": 2, "pool_name": "副池"}, self.pool]}
+
+    def cli(self, *args, status=0):
+        with patch.object(sys, "argv", ["agy-usage", *args]), patch.object(sys, "stdout", io.StringIO()) as out, \
+                patch.object(sys, "stderr", io.StringIO()) as err, patch.object(usage, "datetime", wraps=datetime) as dt:
+            dt.now.return_value = self.now
+            code = usage._main_impl()
+            self.assertEqual(code, status, err.getvalue())
+            return out.getvalue() or err.getvalue()
+
+    def write_log(self, events, app=True):
+        folder = "antigravity" if app else "antigravity-cli"
+        path = self.gemini / folder / "brain/s1/.system_generated/logs" / usage.TRANSCRIPT
+        UsageTests.write(path, "".join(UsageTests.response(t.isoformat(), model, input_tokens=n) + "\n"
+                                        for t, model, n in events))
+
+    def test_remote_cycle_inclusive_boundaries_idle_and_reports(self):
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        self.write_log([(self.start - timedelta(seconds=1), "Gemini", 999),
+                        (self.start, "Gemini", 10), (self.now, "MODEL_ARGON", 20),
+                        (self.now + timedelta(seconds=1), "Gemini", 999),
+                        (self.now, "claude", 1234), (self.now, "gpt-5", 1234)])
+        self.write_log([(self.now, "Gemini", 5)], app=False)
+        with patch.object(usage, "current_accounts", side_effect=AssertionError("remote wins")):
+            report = json.loads(self.cli("--range", "cycle", "--json"))
+            text = self.cli("--range", "cycle", "--plain")
+        self.assertEqual(report["overall"]["total_tokens"], 35)
+        self.assertEqual(sum(t["total_tokens"] for t in report["tasks"]), 35)
+        self.assertEqual(sum(s["total_tokens"] for s in report["sources"]), 35)
+        cycle = report["cycle"]
+        self.assertEqual(cycle["pool_id"], 9)
+        self.assertEqual(cycle["windows"]["gemini"]["start"], self.start.isoformat())
+        self.assertEqual(cycle["windows"]["gemini"]["end"], self.now.isoformat())
+        self.assertIsNone(cycle["windows"]["claude_gpt"]["end"])
+        self.assertIsNone(cycle["overall_used_fraction"])
+        self.assertIsNone(cycle["participants"][0]["share_of_weekly_quota"])
+        self.assertEqual(cycle["participants"][0]["by_family"]["gemini"]["share_of_quota"], .0525)
+        self.assertEqual(cycle["buckets"][1]["cycle_tokens"], 0)
+        self.assertEqual(cycle["buckets"][1]["previous_cycle"]["cycle_tokens"], 720000)
+        for value in ("家庭主池", "Gemini", "5.25%", "Claude/GPT", "已刷新 · 暂未消耗", "上期实耗",
+                      "满周估 ≈", "≈ $6.41", "小明", "占整周 5.25%", "本机 · 本期", "总 Token  35"):
+            self.assertIn(value, text)
+        self.assertNotIn("2.62%", text)
+        self.assertEqual(json.loads(self.cli("--range", "cycle", "--json", "--source", "app"))
+                         ["overall"]["total_tokens"], 30)
+
+    def test_exhausted_cutoff_and_missing_family_calendar(self):
+        stop = self.now - timedelta(seconds=2)
+        self.claude.update(cycle_state="exhausted", remaining_fraction=0, exhausted_at=stop.isoformat(),
+                           cycle_tokens=3000, cycle_api_cost_usd=1.23)
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        monday = datetime(2026, 12, 21, tzinfo=self.tz)
+        self.write_log([(stop, "MODEL_3P", 30), (stop + timedelta(seconds=1), "o3", 999),
+                        (self.now, "Gemini", 2), (monday, None, 5), (monday - timedelta(seconds=1), None, 999)])
+        report = json.loads(self.cli("--range", "cycle", "--json"))
+        self.assertEqual(report["overall"]["total_tokens"], 37)
+        b = report["cycle"]["buckets"][1]
+        self.assertTrue(b["is_exhausted"])
+        self.assertEqual(b["estimated_full_week_tokens"], 3000)
+        self.assertEqual(b["estimated_full_week_api_cost_usd"], 1.23)
+        self.assertEqual(report["cycle"]["windows"]["claude_gpt"]["end"], stop.isoformat())
+        self.assertEqual(report["cycle"]["windows"]["other"]["start"], monday.isoformat())
+        self.assertIn("已用完 · 实耗 3K · $1.23", self.cli("--range", "cycle", "--plain"))
+
+    def test_legacy_segments_no_false_average_and_projection_at_reset(self):
+        self.gem.pop("cycle_state")
+        self.gem.pop("estimated_full_week_tokens")
+        self.gem["segments"] = [{"user_id": 1, **self.pool["participants"][0].pop("by_family")["gemini"]}]
+        self.pool.update(overall_used_fraction=.02625, overall_remaining_fraction=.97375)
+        self.pool["participants"][0]["share_of_weekly_quota"] = .02625
+        self.claude.pop("cycle_state")
+        self.claude.update(remaining_fraction=.9999, cycle_source="calendar_week")
+        current = usage.normalize_cycle_summary(self.summary, self.now)["pools"][1]
+        self.assertIsNone(current["overall_remaining_fraction"])
+        self.assertEqual(current["participants"][0]["by_family"]["gemini"]["share_of_quota"], .0525)
+        self.assertEqual(current["buckets"][0]["estimated_full_week_tokens"], 2000000)
+        self.assertEqual([b["cycle_state"] for b in current["buckets"]], ["active", "reset_idle"])
+        self.gem["cycle_state"] = "active"
+        projected = usage.normalize_cycle_summary(self.summary, self.reset)["pools"][1]
+        self.assertEqual(projected["cycle_total_tokens"], 0)
+        self.assertEqual(projected["cycle_api_cost_usd"], 0)
+        self.assertEqual(projected["participants"][0]["share_of_used"], 0)
+        self.assertEqual(projected["participants"][0]["by_family"]["gemini"]["tokens"], 0)
+        bucket = projected["buckets"][0]
+        self.assertEqual(bucket["cycle_start"], self.reset.isoformat())
+        self.assertEqual(bucket["previous_cycle"]["cycle_tokens"], 105000)
+        self.assertIsNone(bucket["estimated_full_week_tokens"])
+        self.assertEqual(self.gem["cycle_tokens"], 105000)
+
+    def test_local_quota_exhaustion_survives_restart_and_calendar_fallback(self):
+        quota = {"observed_at": self.now.isoformat(), "buckets": [
+            {"label": "Gemini", "window": "weekly", "remaining_fraction": .96, "reset_time": self.reset.isoformat()},
+            {"label": "3p", "window": "weekly", "remaining_fraction": 0, "reset_time": self.reset.isoformat()},
+            {"label": "Gemini", "window": "daily", "remaining_fraction": 0}]}
+        accounts = [{"email": "local@example.invalid", "quota": quota}]
+        self.write_log([(self.now, "Gemini", 1000000), (self.now, "Claude", 2000000),
+                        (self.now + timedelta(seconds=1), "GPT", 9000000)])
+        with patch.object(usage, "current_accounts", return_value=accounts):
+            report = json.loads(self.cli("--range", "cycle", "--json"))
+            self.assertEqual(report["cycle"]["source"], "local")
+            gem, claude = report["cycle"]["buckets"]
+            self.assertTrue(gem["low_confidence"])
+            self.assertEqual(gem["estimated_full_week_api_cost_usd"], 31.25)
+            self.assertEqual(claude["cycle_api_cost_usd"], 6)
+            self.assertEqual(claude["exhausted_at"], self.now.isoformat())
+            self.now += timedelta(minutes=1)
+            quota["observed_at"] = self.now.isoformat()
+            later = json.loads(self.cli("--range", "cycle", "--json"))
+            self.assertEqual(later["overall"]["total_tokens"], 3000000)
+            quota["buckets"][1].update(remaining_fraction=.9999, reset_time=None)
+            idle = json.loads(self.cli("--range", "cycle", "--json"))
+            self.assertEqual(idle["overall"]["total_tokens"], 1000000)
+        self.assertNotIn("local@example", (self.gemini / "antigravity-usage/cycle-observations.json").read_text())
+        fallback = json.loads(self.cli("--range", "cycle", "--json"))
+        self.assertEqual(fallback["cycle"]["source"], "calendar_week")
+        self.assertEqual(fallback["overall"]["total_tokens"], 12000000)
+
+
+    def test_sync_cycle_get_cache_refresh_error_and_credentials(self):
+        requests = []
+
+        def get(request, timeout):
+            requests.append(request)
+            self.assertEqual(timeout, usage.REMOTE_SYNC_TIMEOUT)
+            return CycleResponse(self.summary)
+
+        url = usage.cycle_summary_url_from_push(self.config["endpoint_url"] + "/?a=b&device_id=old#x", "dev+1")
+        self.assertEqual(url, "https://panel.example/prefix/api/v1/cycle/summary?a=b&device_id=dev%2B1")
+        with patch.object(usage.urllib_request, "build_opener", return_value=SimpleNamespace(open=get)):
+            self.assertEqual(json.loads(self.cli("sync", "cycle", "--json"))["default_pool_id"], 9)
+            self.assertIn("家庭主池", self.cli("sync", "cycle"))
+            self.assertEqual(len(requests), 1)
+            self.cli("sync", "cycle", "--refresh", "--json")
+        self.assertEqual(len(requests), 2)
+        request = requests[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.full_url, "https://panel.example/prefix/api/v1/cycle/summary?device_id=dev-one")
+        self.assertEqual(request.get_header("X-device-id"), "dev-one")
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+        cache = self.gemini / "antigravity-usage/cycle-summary.json"
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("secret-token", cache.read_text())
+        previous = cache.read_bytes()
+        with patch.object(usage, "fetch_cycle_summary", side_effect=usage.RemoteSyncError("网络不可用")):
+            error = json.loads(self.cli("sync", "cycle", "--refresh", "--json", status=1))
+            self.assertFalse(error["ok"])
+            self.assertIn("网络不可用", error["error"])
+            self.assertEqual(cache.read_bytes(), previous)
+            self.assertIn("家庭主池", self.cli("sync", "cycle"))
+        for field in ("endpoint_url", "token", "device_id"):
+            changed = dict(self.config, **{field: "other"})
+            self.assertIsNone(usage.load_cycle_summary(self.gemini, changed))
+        with patch.dict(os.environ, {"AGY_SYNC_ENABLED": "0"}):
+            self.assertIn("未开启", self.cli("sync", "cycle", status=1))
+            self.assertEqual(json.loads(self.cli("--range", "cycle", "--json"))["cycle"]["source"], "calendar_week")
+        with patch.object(usage.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        self.assertEqual(cache.read_bytes(), previous)
+        self.assertFalse(list(cache.parent.glob("*.tmp")))
+        cache.write_text("{")
+        self.assertIsNone(usage.load_cycle_summary(self.gemini, self.config))
+
+    def test_sync_cycle_rejects_invalid_data_and_late_response(self):
+        def fetch(response):
+            opener = SimpleNamespace(open=lambda request, timeout: response)
+            return usage.fetch_cycle_summary(self.config["endpoint_url"], "dev-one", "secret-token", opener)
+
+        for data in ({"ok": False}, {"pools": [None]}, {"pools": [], "device_id": "dev-other"},
+                     {"pools": [{"buckets": "invalid"}]}, {"pools": [], "schema_version": 2}):
+            with self.assertRaises(usage.RemoteSyncError):
+                fetch(CycleResponse(data))
+        for code in (302, 401, 403, 429):
+            response = CycleResponse()
+            response.status = code
+            with self.assertRaises(usage.RemoteSyncError) as error:
+                fetch(response)
+            self.assertEqual(error.exception.status_code, code)
+            self.assertEqual(error.exception.is_auth_error, code in (401, 403))
+        with patch.object(usage.urllib_request, "build_opener") as build:
+            build.return_value.open.side_effect = TimeoutError("secret-token")
+            message = self.cli("sync", "cycle", "--refresh", status=1)
+            self.assertIn("网络连接", message)
+            self.assertNotIn("secret-token", message)
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        late = dict(self.summary, generated_at=self.start.isoformat(), pools=[])
+        usage.save_cycle_summary(self.gemini, self.config, late)
+        self.assertEqual(usage.load_cycle_summary(self.gemini, self.config), self.summary)
+
+    def test_unconfigured_sync_and_symlink_cache_directory(self):
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "empty")}), \
+                patch.object(usage, "fetch_cycle_summary") as fetch:
+            result = json.loads(self.cli("sync", "cycle", "--json", status=1))
+            self.assertFalse(result["ok"])
+            self.assertIn("未配置", result["error"])
+            fetch.assert_not_called()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        self.gemini.mkdir()
+        usage.cycle_summary_path(self.gemini).parent.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(OSError):
+            usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertIsNone(usage.load_cycle_summary(self.gemini, self.config))
+
+    def test_worker_fetch_after_push_throttle_and_failure_isolation(self):
+        requests = []
+        stopped = usage.Event()
+
+        def request(req, timeout):
+            requests.append(req.get_method())
+            if req.get_method() == "POST":
+                return CycleResponse({"ok": True})
+            return CycleResponse(self.summary)
+
+        worker = usage.RemoteSyncWorker(self.gemini, self.tz, stopped, opener=SimpleNamespace(open=request))
+        worker.update_cache({}, 0)
+        with patch.object(usage, "current_accounts", return_value=[]):
+            worker.start()
+            try:
+                deadline = time.monotonic() + 3
+                while not usage.load_cycle_summary(self.gemini, self.config) and time.monotonic() < deadline:
+                    time.sleep(.01)
+            finally:
+                stopped.set()
+                worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(requests, ["POST", "GET"])
+        self.assertEqual(usage.load_remote_sync_state()["status"], "ok")
+        worker = usage.RemoteSyncWorker(self.gemini, self.tz, usage.Event())
+        with patch.object(usage, "fetch_cycle_summary", side_effect=usage.RemoteSyncError("offline")) as get, \
+                patch.object(sys, "stderr", io.StringIO()):
+            worker._refresh_cycle(self.config, 100)
+            worker._refresh_cycle(self.config, 101)
+            self.assertEqual(get.call_count, 1)
+            worker._refresh_cycle(self.config, 100 + usage.CYCLE_REFRESH_INTERVAL)
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual(usage.load_cycle_summary(self.gemini, self.config), self.summary)
+
+    def test_192_complete_hours_for_usage_and_prompts(self):
+        self.assertEqual(usage.REMOTE_SYNC_HOURLY_WINDOW_HOURS, 192)
+        hour = self.now.replace(minute=0, second=0)
+        times = [hour - timedelta(hours=h) for h in range(192)]
+        times += [times[-1] - timedelta(seconds=1), hour + timedelta(hours=1)]
+        responses = [usage.Response(t, "Gemini", (5, 0, 0)) for t in times]
+        inputs = [usage.UserInput(t) for t in times]
+        data = usage.build_remote_usage({("x", "app", "s"): (1, (responses, inputs))}, 0, self.now, self.tz)
+        payload = usage.build_remote_sync_payload(self.config, data, self.tz, live_accounts=[], now=self.now)
+        self.assertEqual(payload["schema_version"], 1)
+        buckets = payload["usage"]["buckets"]
+        self.assertEqual(buckets["hourly_window_hours"], 192)
+        expected = [t.isoformat() for t in reversed(times[:192])]
+        for name in ("hourly", "hourly_prompts"):
+            self.assertEqual([b["bucket_start"] for b in buckets[name]], expected)
+
+    def test_defaults_interactive_plain_json_and_fallback(self):
+        self.write_log([(self.now, "Gemini", 10), (self.now - timedelta(days=1), "Gemini", 90)])
+        with patch.object(usage, "show_dashboard", return_value=True) as show, \
+                patch.object(sys.stdin, "isatty", return_value=True), patch.object(io, "StringIO", TtyOutput):
+            for enabled, default in (("0", "today"), ("1", "cycle")):
+                with patch.dict(os.environ, {"AGY_SYNC_ENABLED": enabled}):
+                    self.cli()
+                    self.assertEqual(show.call_args.args[2], default)
+                    self.cli("--range", "30d")
+                    self.assertEqual(show.call_args.args[2], "30d")
+                    show.reset_mock()
+                    self.assertIn("· today ·", self.cli("--plain"))
+                    result = json.loads(self.cli("--json"))
+                    self.assertNotIn("cycle", result)
+                    self.assertEqual(result["overall"]["total_tokens"], 10)
+                    self.assertEqual(json.loads(self.cli("--range", "all", "--json"))["overall"]["total_tokens"], 100)
+                    show.assert_not_called()
+            show.return_value = False
+            self.assertIn("· today ·", self.cli())
+
+    @unittest.skipIf(usage.curses is None, "curses unavailable")
+    def test_tui_range_keys_widths_bars_and_top_three(self):
+        self.pool["participants"] = [{"user_name": name, "cycle_tokens": n, "share_of_used": n / 100}
+                                     for name, n in (("第四", 10), ("小明", 40), ("Alice", 30), ("Bob", 20))]
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        self.write_log([(self.now, "Gemini", 35)])
+        snapshot = usage.Scanner(self.gemini).scan(self.now, cycle=usage.cycle_for_report(self.gemini, self.now))
+        with patch.object(usage.curses, "has_colors", return_value=False), \
+                patch.object(usage.curses, "doupdate"), patch.object(usage.curses, "set_escdelay", create=True):
+            for rows, columns in ((30, 120), (24, 80), (18, 40)):
+                win = FakeWindow(rows, columns)
+                board = usage.Dashboard(win, self.gemini, self.tz, "today", "all")
+                board.snapshot = snapshot
+                board.screen.ascii = False
+                board.retarget(0, "intro")
+                for i, name in enumerate(("cycle", "today", "24h", "7d", "30d", "all"), 1):
+                    board.handle_key(ord(str(i)), i)
+                    self.assertEqual(board.range, name)
+                board.handle_key(ord("1"), 7)
+                board.render(9)
+                text = "\n".join(win.lines())
+                self.assertTrue(all(usage.cells(line) < columns for line in win.lines()))
+                for value in ("Gemini", "Claude/GPT", "5.25%", "已刷新", "Q 退出"):
+                    self.assertIn(value, text)
+                if columns >= 80:
+                    for value in ("1 本期", "6 全部", "1-6", "后刷新", "满周估 ≈", "12-22 17:00", "12-25 16:00",
+                                  "成员 Top3", "小明 40.0%", "Alice 30.0%", "Bob 20.0%", "本机 · 本期", "Token 排行"):
+                        self.assertIn(value, text)
+                    self.assertNotIn("第四", text)
+                    self.assertEqual(text.count("] 已用"), 2)
+
+    def test_snapshot_version_and_clock_rollover_without_log_changes(self):
+        scanner = usage.Scanner(self.gemini)
+        self.gem["reset_time"] = (self.now + timedelta(seconds=2)).isoformat()
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        self.write_log([(self.now, "Gemini", 10), (self.now + timedelta(seconds=1), "Gemini", 5)])
+        for offset, expected in enumerate((10, 15, 0)):
+            current = self.now + timedelta(seconds=offset)
+            cycle = usage.cycle_for_report(self.gemini, current)
+            snapshot = scanner.scan(current, cycle=cycle)
+            report = snapshot["reports"]["all"]["cycle"]
+            self.assertEqual(report["overall"]["total_tokens"], expected)
+            self.assertEqual(sum(report["trend"]["values"]), expected)
+        directory = usage.runtime_directory(create=True)
+        usage.write_snapshot(directory, dict(snapshot, version=4))
+        self.assertIsNone(usage.cached_report(self.gemini, current, "all", "cycle", cycle=cycle))
+        self.assertGreater(usage.SNAPSHOT_VERSION, 4)
+        usage.write_snapshot(directory, snapshot)
+        self.assertIsNotNone(usage.cached_report(self.gemini, current, "all", "cycle", cycle=cycle))
+        self.assertIsNone(usage.cached_report(self.gemini, current, "all", "cycle", cycle=None))
+
+
+
+    def test_all_models_bucket_filters_prompts_and_both_sources_once(self):
+        bucket = dict(self.gem, family="other", label="All Models")
+        self.pool["buckets"] = [bucket]
+        self.pool["participants"][0]["by_family"] = {"other": {"tokens": 105000, "share_of_quota": .0525}}
+        usage.save_cycle_summary(self.gemini, self.config, self.summary)
+        cycle = usage.cycle_for_report(self.gemini, self.now)
+        responses = [usage.Response(self.start, model, (10, 0, 0)) for model in ("Gemini", "Claude", None)]
+        prompts = [usage.UserInput(self.start - timedelta(seconds=1)), usage.UserInput(self.start)]
+        entries = [(source, "s", responses, prompts) for source in ("app", "cli")]
+        today = self.now.replace(hour=0, second=0)
+        report = usage.make_report(entries, "cycle", today, 2, 0, now=self.now, cycle=cycle)
+        self.assertEqual(report["overall"]["total_tokens"], 60)
+        self.assertEqual(report["overall"]["user_prompts"], 2)
+        self.assertEqual(report["cycle"]["overall_used_fraction"], .0525)
+        self.assertEqual(report["cycle"]["participants"][0]["share_of_weekly_quota"], .0525)
+        after = usage.cycle_for_report(self.gemini, self.reset)
+        reset_day = self.reset.replace(hour=0, minute=0, second=0)
+        report = usage.make_report(entries, "cycle", reset_day, 2, 0, now=self.reset, cycle=after)
+        self.assertEqual(report["overall"], usage.Subtotal().fields())
+        self.assertEqual(report["tasks"], [])
+
+    def test_local_idle_to_active_respects_observed_floor(self):
+        bucket = {"label": "Gemini Models", "window": "weekly", "remaining_fraction": 1, "reset_time": None}
+        accounts = [{"email": "one@example.invalid", "quota": {"buckets": [bucket]}}]
+        idle = usage.cycle_for_report(self.gemini, self.now, accounts)
+        self.assertEqual(idle["buckets"][0]["cycle_state"], "reset_idle")
+        bucket.update(remaining_fraction=.9, reset_time=self.reset.isoformat())
+        for offset in (1, 10):
+            live = usage.cycle_for_report(self.gemini, self.now + timedelta(seconds=offset), accounts)
+            self.assertEqual(live["buckets"][0]["cycle_start"], self.now.isoformat())
+        accounts[0]["email"] = "other@example.invalid"
+        other = usage.cycle_for_report(self.gemini, self.now + timedelta(seconds=20), accounts)
+        self.assertEqual(other["buckets"][0]["cycle_start"], self.start.isoformat())
+
 
 
 class RemoteSyncTests(unittest.TestCase):
@@ -1390,8 +1801,8 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertEqual(usage_data["summary"]["7d"]["overall"]["total_tokens"], 785)
         self.assertEqual(usage_data["summary"]["all"]["overall"]["total_tokens"], 1785)
         self.assertEqual(set(usage_data["summary"]), {"today", "7d", "30d", "all"})
-        self.assertEqual(usage_data["buckets"]["hourly_window_hours"], 48)
-        self.assertEqual(len(usage_data["buckets"]["hourly"]), 3)
+        self.assertEqual(usage_data["buckets"]["hourly_window_hours"], 192)
+        self.assertEqual(len(usage_data["buckets"]["hourly"]), 4)
         self.assertEqual(len(usage_data["buckets"]["hourly_prompts"]), 2)
         self.assertEqual(usage_data["buckets"]["daily_window_days"], 90)
         self.assertEqual(len(usage_data["buckets"]["daily"]), 4)
@@ -1458,11 +1869,11 @@ class RemoteSyncTests(unittest.TestCase):
         self.assertNotIn("authorization", headers_lower)
 
         # 401 extracts server JSON error
+        auth_body = io.BytesIO(b'{"error":"bad family token"}')
         def raise_401(_req):
-            import io
             raise usage.urllib_error.HTTPError(
                 "https://panel.example.com/ingest", 401, "Unauthorized", {},
-                io.BytesIO(b'{"error":"bad family token"}'),
+                auth_body,
             )
         with self.assertRaises(usage.RemoteSyncError) as ctx:
             usage.push_remote_sync_payload(
@@ -1471,13 +1882,14 @@ class RemoteSyncTests(unittest.TestCase):
             )
         self.assertTrue(ctx.exception.is_auth_error)
         self.assertIn("bad family token", ctx.exception.message)
+        self.assertTrue(auth_body.closed)
 
         # 302 redirect is rejected
+        redirect_body = io.BytesIO(b"")
         def raise_302(_req):
-            import io
             raise usage.urllib_error.HTTPError(
                 "https://panel.example.com/ingest", 302, "Found", {"Location": "https://evil.test"},
-                io.BytesIO(b""),
+                redirect_body,
             )
         with self.assertRaises(usage.RemoteSyncError) as ctx302:
             usage.push_remote_sync_payload(
@@ -1486,6 +1898,7 @@ class RemoteSyncTests(unittest.TestCase):
             )
         self.assertEqual(ctx302.exception.status_code, 302)
         self.assertIn("重定向", ctx302.exception.message)
+        self.assertTrue(redirect_body.closed)
 
     def test_cli_sync_config_status_and_dry_run_and_worker(self):
         script = Path(usage.__file__).resolve()
@@ -1536,6 +1949,8 @@ class RemoteSyncTests(unittest.TestCase):
 
         class DummyOpener:
             def open(self, req, timeout=None):
+                if req.get_method() == "GET":
+                    return CycleResponse()
                 pushed.append(json.loads(req.data.decode("utf-8")))
                 return DummyResp()
 
@@ -2464,6 +2879,8 @@ class QuotaGuardTests(unittest.TestCase):
                 def __init__(self):
                     self.mode = "ok_policy"
                 def open(self, req, timeout=10):
+                    if req.get_method() == "GET":
+                        return CycleResponse()
                     calls.append(self.mode)
                     if self.mode == "fail":
                         raise usage.urllib_error.URLError("boom")
@@ -2643,6 +3060,8 @@ class QuotaGuardTests(unittest.TestCase):
 
             class _Opener:
                 def open(self, req, timeout=10):
+                    if req.get_method() == "GET":
+                        return CycleResponse()
                     calls.append(mode["value"])
                     if mode["value"] == "net_fail":
                         raise usage.urllib_error.URLError("network down")
@@ -2813,6 +3232,8 @@ class LinuxHardeningAndReliabilityTests(unittest.TestCase):
 
             class _Opener:
                 def open(self, req, timeout=10):
+                    if req.get_method() == "GET":
+                        return CycleResponse()
                     calls.append(time.monotonic())
                     return _Resp()
 
@@ -2934,6 +3355,8 @@ class LinuxHardeningAndReliabilityTests(unittest.TestCase):
 
             class _Opener:
                 def open(self, req, timeout=10):
+                    if req.get_method() == "GET":
+                        return CycleResponse()
                     calls.append(mode["value"])
                     if mode["value"] == "auth_fail":
                         raise usage.urllib_error.HTTPError(
@@ -3169,7 +3592,7 @@ class LinuxHardeningAndReliabilityTests(unittest.TestCase):
                 board.scale = usage.Tween(0, 0, 90.0, 0.1)
                 board.bars = [usage.Tween(0, 0, 90.0, 0.1)]
                 board.composition = [usage.Tween(0, 0, 90.0, 0.1) for _ in range(3)]
-                board.underline = (usage.Tween(0, 0, 90.0, 0.1), usage.Tween(0, 0, 90.0, 0.1))
+                board.tabs(3, 2, 96, 90.0)  # Settle the active range at its actual tab position.
                 board.hero_text = board.fmt(0)
                 board.flash.clear()
                 win.erase_calls = 0
