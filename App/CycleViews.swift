@@ -6,6 +6,7 @@ struct CycleSummaryCard: View {
     let onOpenRemoteSettings: (() -> Void)?
 
     @Environment(\.palette) private var palette
+    @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
     private var summary: RemoteCycleSummary? { remoteSync.latestCycleSummary }
 
     var body: some View {
@@ -199,12 +200,15 @@ struct CycleSummaryCard: View {
         buckets: [RemoteCycleBucket]
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(TokenFormatter.compact(Decimal(total)))
+            Text(formatTokens(Decimal(total), compact: compactNumbers))
                 .font(.system(size: 28, weight: .semibold))
                 .monospacedDigit()
                 .kerning(-0.5)
                 .lineLimit(1)
                 .minimumScaleFactor(0.55)
+                .onTapGesture { compactNumbers.toggle() }
+                .help("\(exactTokensText(Decimal(total)))\n点击切换 K/M ↔ 精确")
+                .accessibilityAddTraits(.isButton)
             Text("tokens")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.muted)
@@ -613,6 +617,7 @@ private struct CycleMemberRow: View {
     let selected: RemoteCycleBucket?
     let buckets: [RemoteCycleBucket]
     let now: Date
+    @AppStorage(PanelDefaults.compactNumbers) private var compactNumbers = true
     @Environment(\.palette) private var palette
 
     private var quotas: [(family: CycleFamily, value: Double)] {
@@ -653,7 +658,9 @@ private struct CycleMemberRow: View {
             }
             .foregroundStyle(isZero ? palette.faint : palette.foreground)
             HStack(spacing: 6) {
-                Text("\(TokenFormatter.exact(tokens)) tokens").foregroundStyle(isZero ? palette.faint : palette.muted)
+                Text("\(formatTokens(Decimal(tokens), compact: compactNumbers)) tokens")
+                    .foregroundStyle(isZero ? palette.faint : palette.muted)
+                    .help(exactTokensText(Decimal(tokens)))
                 Spacer(minLength: 0)
                 if let weekly, !isZero || selected != nil {
                     Text(weekly)
