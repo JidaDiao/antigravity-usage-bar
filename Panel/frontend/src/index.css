@@ -25,6 +25,7 @@
   --accent-soft: #ecebfb;
   --segment-track: #ece8df;
   --segment-thumb: #ffffff;
+  --quota-others: #c8c2b5;
   --tok-input: #4f46e5;
   --tok-output: #12a27a;
   --tok-cache: #d6d3f2;
@@ -90,6 +91,7 @@
   --accent-soft: #2b2944;
   --segment-track: rgba(255, 246, 228, 0.055);
   --segment-thumb: rgba(255, 246, 228, 0.13);
+  --quota-others: #524e46;
   --tok-input: #a9a4ff;
   --tok-output: #5fd6a8;
   --tok-cache: #46436e;

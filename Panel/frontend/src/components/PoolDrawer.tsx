@@ -32,7 +32,7 @@ import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { LiveQuotaCard } from './LiveQuotaPanel';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
-import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
+import { computeQuotaBarSegments, QuotaBarLegend, QuotaShareBar } from './ui/QuotaShareBar';
 import { OverlayShell } from './ui/OverlayShell';
 import { formatCycleDateShanghai, resolveBucketCycleState } from '../lib/cycle';
 import { hasQuotaTrack } from './ui/FamilyMeter';
@@ -357,10 +357,16 @@ export function PoolDrawer({
                 const fairShare = computeFairShareReference(
                   Math.max(detail.pool.participant_count, wq?.participants.length ?? 0)
                 );
-                const overallUsedPct =
-                  useWeeklyContext && wq?.overall_used_fraction != null
-                    ? Math.min(Math.max(wq.overall_used_fraction * 100, 0), 100)
-                    : null;
+                const bucketExhausted = single != null && resolveBucketCycleState(single, nowMs) === 'exhausted';
+                const hasOthersInBreakdown =
+                  useWeeklyContext &&
+                  detail.user_breakdown.some((u) => {
+                    const wkP = wkParticipantById.get(u.user_id ?? null);
+                    return (
+                      wkP?.share_of_weekly_quota != null &&
+                      computeQuotaBarSegments(wkP.share_of_weekly_quota, wq?.overall_used_fraction).hasOthers
+                    );
+                  });
 
                 return (
                   <div className="space-y-2.5">
@@ -375,15 +381,19 @@ export function PoolDrawer({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-3">
-                        {useWeeklyContext && <FairShareLegendBadge fairShare={fairShare} />}
-                        {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
-                          <span className="text-[12px] text-[var(--muted)] tabular-nums">
-                            本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
-                          </span>
-                        )}
-                      </div>
+                      {detail.pool.monthly_cost !== null && detail.pool.monthly_cost > 0 && (
+                        <span className="text-[12px] text-[var(--muted)] tabular-nums">
+                          本池月费 {formatCurrency(detail.pool.monthly_cost, detail.pool.cost_currency)}
+                        </span>
+                      )}
                     </div>
+                    {useWeeklyContext && (
+                      <QuotaBarLegend
+                        memberLabel="彩色 = 该成员占整周"
+                        showOthers={hasOthersInBreakdown}
+                        fairShare={fairShare}
+                      />
+                    )}
                     {detail.user_breakdown.length === 0 ? (
                       <div className="text-[12px] text-[var(--faint)] py-3">当前范围内无使用记录</div>
                     ) : (
@@ -423,7 +433,7 @@ export function PoolDrawer({
                                   {hasWeeklyQuotaShare && wkP ? (
                                     <>
                                       <span className="text-[12px] font-semibold text-[var(--fg)]">
-                                        占总用量 {formatPercent(u.share, 1)}
+                                        占池已用 {formatPercent(u.share, 1)}
                                       </span>
                                       <span className="text-[11px] text-[var(--muted)]">
                                         · 占整周 {formatQuotaPercent(wkP.share_of_weekly_quota)}
@@ -431,7 +441,7 @@ export function PoolDrawer({
                                     </>
                                   ) : (
                                     <span className="text-[12px] font-semibold text-[var(--fg)]">
-                                      占总用量 {formatPercent(u.share, 1)}
+                                      占池已用 {formatPercent(u.share, 1)}
                                     </span>
                                   )}
                                   {u.estimated_cost !== null && (
@@ -441,35 +451,24 @@ export function PoolDrawer({
                                   )}
                                 </div>
                               </div>
-                              {hasWeeklyQuotaShare && wkP ? (
-                                <div
-                                  className="relative py-[2px]"
-                                  title={`${u.user_name}：占总用量 ${formatPercent(u.share, 1)} · 占整周额度 ${formatQuotaPercent(wkP.share_of_weekly_quota)}${fairShare ? ` · ${fairShare.label}` : ''}`}
-                                >
-                                  <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
-                                    {overallUsedPct !== null && overallUsedPct > 0 && (
-                                      <div
-                                        className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10"
-                                        style={{ width: `${overallUsedPct}%` }}
-                                      />
-                                    )}
-                                    <div
-                                      className="h-full rounded-full relative"
-                                      style={{
-                                        width: `${Math.min(
-                                          Math.max(
-                                            (wkP.share_of_weekly_quota ?? 0) * 100,
-                                            (wkP.share_of_weekly_quota ?? 0) > 0 ? 0.8 : 0
-                                          ),
-                                          100
-                                        )}%`,
-                                        backgroundColor: memberColorVar(u.user_color),
-                                      }}
-                                    />
-                                  </div>
-                                  <FairShareTick fairShare={fairShare} />
-                                </div>
-                              ) : (
+                              {hasWeeklyQuotaShare && wkP ? (() => {
+                                const seg = computeQuotaBarSegments(
+                                  wkP.share_of_weekly_quota ?? 0,
+                                  wq?.overall_used_fraction
+                                );
+                                return (
+                                  <QuotaShareBar
+                                    memberFraction={wkP.share_of_weekly_quota ?? 0}
+                                    poolUsedFraction={wq?.overall_used_fraction}
+                                    color={memberColorVar(u.user_color)}
+                                    fairShare={fairShare}
+                                    exhausted={bucketExhausted}
+                                    title={`${u.user_name}：占池已用 ${formatPercent(u.share, 1)} · 占整周 ${formatQuotaPercent(wkP.share_of_weekly_quota)}${
+                                      seg.hasOthers ? ` · 同池他人 ${formatQuotaPercent(seg.others)}` : ''
+                                    }${fairShare ? ` · ${fairShare.label}` : ''}`}
+                                  />
+                                );
+                              })() : (
                                 <div className="h-1.5 w-full overflow-hidden" title="所选区间已消耗占比（非额度上限）">
                                   <div
                                     className="h-full rounded-full"

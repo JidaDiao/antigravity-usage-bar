@@ -54,6 +54,17 @@ describe('weekly leaderboard denominator', () => {
     expect(html).not.toMatch(/占整周 —|2.6%/);
   });
 
+  it('shows the neutral others legend and segment only when other pool members also consumed quota', () => {
+    const shared = render([{ ...pool, weekly_quota_share: 0.052, pool_weekly_used_fraction: 0.1, pool_weekly_remaining_fraction: 0.9 }]);
+    expect(shared).toContain('同池他人');
+    expect(shared).toContain('bg-[var(--quota-others)]');
+    expect(shared).toContain('background-color:var(--mc-coral)');
+
+    const soloUsage = render([pool]);
+    expect(soloUsage).not.toContain('同池他人');
+    expect(soloUsage).not.toContain('bg-[var(--quota-others)]');
+  });
+
   it('omits both ticks and legend for ambiguous, idle or non-weekly usage', () => {
     for (const html of [
       render([pool, { ...pool, pool_id: null }]), render([pool, { ...pool, pool_id: 2 }]),

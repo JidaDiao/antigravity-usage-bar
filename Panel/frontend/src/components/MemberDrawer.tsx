@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Info, Laptop, Layers, Lock, Server, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import type { RangeKey, SourceFilter, UserDetailResponse } from '../types/api';
+import type { RangeKey, SourceFilter, UserDetailResponse, UserPoolBadge } from '../types/api';
 import {
   accountRoleLabel,
   detectModelFamily,
@@ -19,9 +19,252 @@ import {
 import { computeFairShareReference, formatQuotaPercent } from '../lib/quota';
 import { TrendChart } from './TrendChart';
 import { isMultiFamily } from '../lib/cycle';
-import { FamilyMeter, hasQuotaTrack } from './ui/FamilyMeter';
-import { FairShareTick } from './ui/FairShareTick';
+import { FamilyMeter, hasQuotaTrack, remainingTone } from './ui/FamilyMeter';
+import { computeQuotaBarSegments, QuotaBarLegend, QuotaShareBar } from './ui/QuotaShareBar';
 import { OverlayShell } from './ui/OverlayShell';
+
+interface MemberPoolsSectionProps {
+  userColorToken: string;
+  subscribedPoolCount: number;
+  pools: UserPoolBadge[];
+  compact: boolean;
+  onSelectPool?: (poolId: number) => void;
+}
+
+export function MemberPoolsSection({
+  userColorToken,
+  subscribedPoolCount,
+  pools,
+  compact,
+  onSelectPool,
+}: MemberPoolsSectionProps) {
+  if (pools.length === 0) return null;
+  const userColor = memberColorVar(userColorToken);
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
+          <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
+          参与的订阅与额度占比（共 {subscribedPoolCount} 个订阅）
+        </h4>
+      </div>
+      <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
+        {pools.map((p) => {
+          const poolShare = p.pool_share ?? p.share;
+          const pColor = memberColorVar(p.pool_color);
+          const families = p.weekly_by_family ?? [];
+          const multi = isMultiFamily(families);
+          const hasWeeklyShare =
+            !multi &&
+            p.pool_id !== null &&
+            p.weekly_quota_share != null &&
+            families[0]?.cycle_state !== 'calendar_week';
+          const fairShare =
+            multi || (hasWeeklyShare && hasQuotaTrack(families[0]?.cycle_state))
+              ? computeFairShareReference(p.pool_member_count)
+              : null;
+          const weeklySeg = hasWeeklyShare
+            ? computeQuotaBarSegments(p.weekly_quota_share ?? 0, p.pool_weekly_used_fraction)
+            : null;
+          const multiHasOthers =
+            multi &&
+            families.some(
+              (f) => hasQuotaTrack(f.cycle_state) && f.used_fraction - (f.user_share_of_quota ?? 0) > 0.0005
+            );
+          const showWeighted =
+            p.cost_split_mode === 'weighted_usage' &&
+            Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
+          return (
+            <div key={p.pool_id ?? 'unassigned'} className="px-3.5 py-3 space-y-2.5 text-[12.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: pColor }}
+                  />
+                  {p.pool_id !== null && onSelectPool ? (
+                    <button
+                      type="button"
+                      onClick={() => onSelectPool(p.pool_id!)}
+                      className="font-semibold text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
+                    >
+                      {p.pool_name}
+                    </button>
+                  ) : (
+                    <span className="font-semibold text-[var(--fg)] truncate">{p.pool_name}</span>
+                  )}
+                  {p.plan_type && (
+                    <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium uppercase shrink-0">
+                      {planTypeLabel(p.plan_type)}
+                    </span>
+                  )}
+                  {p.pool_member_count > 0 && (
+                    <span className="text-[11px] text-[var(--faint)] shrink-0">
+                      {p.pool_member_count}人拼
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-baseline justify-end gap-x-2 gap-y-0.5 tabular-nums shrink-0">
+                  {p.pool_id !== null ? (
+                    <>
+                      <span className="inline-flex items-baseline gap-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">占池已用</span>
+                        <span className="text-[13.5px] font-semibold text-[var(--fg)]">
+                          {formatPercent(poolShare, 1)}
+                        </span>
+                      </span>
+                      <span
+                        className="text-[11px] text-[var(--faint)]"
+                        title={`本期本人 ${formatExact(p.usage.total_tokens)} / 全池已用 ${formatExact(p.pool_total_tokens)} Token`}
+                      >
+                        {formatTokens(p.usage.total_tokens, compact)} / {formatTokens(p.pool_total_tokens, compact)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-[13px] font-semibold text-[var(--fg)]">待归池</span>
+                      <span className="text-[11px] text-[var(--faint)]">
+                        {formatTokens(p.usage.total_tokens, compact)}
+                      </span>
+                    </>
+                  )}
+                  {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                    <span className="text-[12px] font-medium text-[var(--accent)]">
+                      {formatCurrency(p.estimated_cost, p.cost_currency)}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {p.pool_id !== null &&
+                (multi ? (
+                  <FamilyMeter items={families} color={userColor} fairShare={fairShare} drawer />
+                ) : hasWeeklyShare && weeklySeg ? (
+                  <QuotaShareBar
+                    memberFraction={p.weekly_quota_share ?? 0}
+                    poolUsedFraction={p.pool_weekly_used_fraction}
+                    color={userColor}
+                    fairShare={fairShare}
+                    exhausted={families[0]?.cycle_state === 'exhausted'}
+                    title={`本人占整周 ${formatQuotaPercent(p.weekly_quota_share)}${
+                      weeklySeg.hasOthers ? ` · 同池他人 ${formatQuotaPercent(weeklySeg.others)}` : ''
+                    } · 池周余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${
+                      fairShare ? ` · ${fairShare.label}` : ''
+                    }`}
+                  />
+                ) : (
+                  <div
+                    className="h-1.5 w-full rounded-full bg-[var(--segment-track)] overflow-hidden"
+                    title={`占池已用 ${formatPercent(poolShare, 1)}（${formatExact(p.usage.total_tokens)} / ${formatExact(p.pool_total_tokens)} Token）`}
+                  >
+                    <div
+                      className="h-full rounded-full fill-transition"
+                      style={{
+                        width: `${Math.min(Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0), 100)}%`,
+                        backgroundColor: userColor,
+                      }}
+                    />
+                  </div>
+                ))}
+
+              {hasWeeklyShare && weeklySeg ? (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="inline-flex items-center gap-1.5 text-[var(--fg)] font-medium">
+                      <span
+                        aria-hidden="true"
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: userColor }}
+                      />
+                      <span>本人占整周 {formatQuotaPercent(p.weekly_quota_share)}</span>
+                    </span>
+                    {weeklySeg.hasOthers && (
+                      <span className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+                        <span
+                          aria-hidden="true"
+                          className="w-2 h-2 rounded-full shrink-0 bg-[var(--quota-others)]"
+                        />
+                        <span>同池他人 {formatQuotaPercent(weeklySeg.others)}</span>
+                      </span>
+                    )}
+                    {fairShare && (
+                      <span
+                        className="inline-flex items-center gap-1.5 text-[var(--faint)]"
+                        title={`${fairShare.participantCount} 人同拼 · 单人人均周额度参考 ${fairShare.pctText}`}
+                      >
+                        <svg
+                          aria-hidden="true"
+                          width="2"
+                          height="10"
+                          viewBox="0 0 2 10"
+                          className="shrink-0 text-[var(--secondary)]/65"
+                        >
+                          <line
+                            x1="1"
+                            y1="0"
+                            x2="1"
+                            y2="10"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeDasharray="2.5 2"
+                          />
+                        </svg>
+                        <span>{fairShare.label}</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[var(--faint)]">
+                    {p.pool_weekly_remaining_fraction != null && (
+                      <span
+                        className={
+                          p.pool_weekly_remaining_fraction <= 0.4
+                            ? remainingTone(p.pool_weekly_remaining_fraction * 100, false)
+                            : 'text-[var(--muted)]'
+                        }
+                      >
+                        池周余 {formatQuotaPercent(p.pool_weekly_remaining_fraction, 0)}
+                      </span>
+                    )}
+                    {showWeighted && <span>加权 AA 占 {formatPercent(p.pool_cost_share)}</span>}
+                    {p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                      <span>池月费 {formatCurrency(p.pool_monthly_cost, p.cost_currency)}</span>
+                    )}
+                  </div>
+                </div>
+              ) : multi ? (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums">
+                  <QuotaBarLegend
+                    memberLabel="本人占该类整周"
+                    memberColor={userColor}
+                    showOthers={multiHasOthers}
+                    fairShare={fairShare}
+                  />
+                  {(showWeighted || (p.pool_monthly_cost !== null && p.pool_monthly_cost > 0)) && (
+                    <div className="flex items-center gap-2 text-[var(--faint)]">
+                      {showWeighted && <span>加权 AA 占 {formatPercent(p.pool_cost_share)}</span>}
+                      {p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                        <span>池月费 {formatCurrency(p.pool_monthly_cost, p.cost_currency)}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                (showWeighted || (p.pool_monthly_cost !== null && p.pool_monthly_cost > 0)) && (
+                  <div className="flex flex-wrap items-center justify-end gap-2 text-[11px] text-[var(--faint)] tabular-nums">
+                    {showWeighted && <span>加权 AA 占 {formatPercent(p.pool_cost_share)}</span>}
+                    {p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
+                      <span>池月费 {formatCurrency(p.pool_monthly_cost, p.cost_currency)}</span>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 interface MemberDrawerProps {
   memberId: number | null;
@@ -228,154 +471,13 @@ export function MemberDrawer({
               </div>
 
               {/* My Subscribed Pools & Share Inside Each Pool */}
-              {detail.pools.length > 0 && (
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="text-[12.5px] font-semibold text-[var(--secondary)] flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
-                      参与的订阅与额度占比（共 {detail.user.subscribed_pool_count} 个订阅）
-                    </h4>
-                    <span className="text-[11px] text-[var(--faint)]">
-                      {detail.pools.some((p) => isMultiFamily(p.weekly_by_family))
-                        ? '主显占总用量，按模型族附带占整周 · 虚线为人均参考'
-                        : detail.pools.some((p) => p.weekly_quota_share != null)
-                        ? '主显占总用量，附带占整周额度 · 虚线为人均参考'
-                        : '百分比 = 本人 ÷ 该池本期总用量'}
-                    </span>
-                  </div>
-                  <div className="rounded-xl border border-[var(--separator)] divide-y divide-[var(--separator)]">
-                    {detail.pools.map((p) => {
-                      const poolShare = p.pool_share ?? p.share;
-                      const pColor = memberColorVar(p.pool_color);
-                      const families = p.weekly_by_family ?? [];
-                      const multi = isMultiFamily(families);
-                      const hasWeeklyShare = !multi && p.pool_id !== null && p.weekly_quota_share != null
-                        && families[0]?.cycle_state !== 'calendar_week';
-                      const fairShare = multi || (hasWeeklyShare && hasQuotaTrack(families[0]?.cycle_state))
-                        ? computeFairShareReference(p.pool_member_count)
-                        : null;
-                      const showWeighted =
-                        p.cost_split_mode === 'weighted_usage' &&
-                        Math.abs((p.pool_cost_share ?? poolShare) - poolShare) > 0.005;
-                      return (
-                        <div key={p.pool_id ?? 'unassigned'} className="px-3.5 py-3 space-y-2 text-[12.5px]">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: pColor }}
-                              />
-                              {p.pool_id !== null && onSelectPool ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onSelectPool(p.pool_id!)}
-                                  className="font-semibold text-[var(--fg)] hover:text-[var(--accent)] truncate cursor-pointer"
-                                >
-                                  {p.pool_name}
-                                </button>
-                              ) : (
-                                <span className="font-semibold text-[var(--fg)] truncate">{p.pool_name}</span>
-                              )}
-                              {p.plan_type && (
-                                <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium uppercase shrink-0">
-                                  {planTypeLabel(p.plan_type)}
-                                </span>
-                              )}
-                              {p.pool_member_count > 0 && (
-                                <span className="text-[11px] text-[var(--faint)] shrink-0">
-                                  {p.pool_member_count}人拼
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-2 tabular-nums shrink-0">
-                              {hasWeeklyShare ? (
-                                <>
-                                  <span className="text-[13.5px] font-semibold text-[var(--fg)]">
-                                    占总用量 {formatPercent(poolShare, 1)}
-                                  </span>
-                                  <span className="text-[11px] text-[var(--muted)]">
-                                    · 占整周 {formatQuotaPercent(p.weekly_quota_share)}
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="text-[13.5px] font-semibold text-[var(--fg)]">
-                                  {p.pool_id !== null ? `占总用量 ${formatPercent(poolShare, 1)}` : '待归池'}
-                                </span>
-                              )}
-                              {p.estimated_cost !== null && p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
-                                <span className="text-[12px] font-medium text-[var(--accent)]">
-                                  {formatCurrency(p.estimated_cost, p.cost_currency)}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          {p.pool_id !== null &&
-                            (multi ? (
-                              <FamilyMeter items={families} color={memberColorVar(detail.user.color)} fairShare={fairShare} drawer />
-                            ) : hasWeeklyShare ? (
-                              <div
-                                className="relative py-[2px]"
-                                title={`占整周额度 ${formatQuotaPercent(p.weekly_quota_share)}（全池本周已用 ${formatQuotaPercent(p.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(p.pool_weekly_remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}）`}
-                              >
-                                <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
-                                  {(p.pool_weekly_used_fraction ?? 0) > 0 && (
-                                    <div
-                                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10 transition-all duration-300"
-                                      style={{
-                                        width: `${Math.min(Math.max((p.pool_weekly_used_fraction ?? 0) * 100, 0), 100)}%`,
-                                      }}
-                                    />
-                                  )}
-                                  <div
-                                    className="h-full rounded-full relative transition-all duration-300"
-                                    style={{
-                                      width: `${Math.min(
-                                        Math.max((p.weekly_quota_share ?? 0) * 100, (p.weekly_quota_share ?? 0) > 0 ? 0.8 : 0),
-                                        100
-                                      )}%`,
-                                      backgroundColor: pColor,
-                                    }}
-                                  />
-                                </div>
-                                <FairShareTick fairShare={fairShare} />
-                              </div>
-                            ) : (
-                              <div className="h-1.5 w-full overflow-hidden" title="本期已消耗占比（非总额度）">
-                                <div
-                                  className="h-full rounded-full transition-all duration-300"
-                                  style={{
-                                    width: `${Math.min(Math.max(poolShare * 100, p.total_tokens > 0 ? 1.5 : 0), 100)}%`,
-                                    backgroundColor: pColor,
-                                  }}
-                                />
-                              </div>
-                            ))}
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--faint)] tabular-nums">
-                            <span>
-                              本期本人 {formatTokens(p.usage.total_tokens, compact)}
-                              {p.pool_id !== null && ` / 全池已用 ${formatTokens(p.pool_total_tokens, compact)}`}
-                              {hasWeeklyShare && p.pool_weekly_remaining_fraction != null && (
-                                <> · 池周余 {formatQuotaPercent(p.pool_weekly_remaining_fraction, 0)}</>
-                              )}
-                              {fairShare && <> · {fairShare.label}</>}
-                            </span>
-                            <span className="flex items-center gap-2">
-                              {showWeighted && (
-                                <span>加权 AA 占 {formatPercent(p.pool_cost_share)}</span>
-                              )}
-                              {p.pool_monthly_cost !== null && p.pool_monthly_cost > 0 && (
-                                <span>池月费 {formatCurrency(p.pool_monthly_cost, p.cost_currency)}</span>
-                              )}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+              <MemberPoolsSection
+                userColorToken={detail.user.color}
+                subscribedPoolCount={detail.user.subscribed_pool_count}
+                pools={detail.pools}
+                compact={compact}
+                onSelectPool={onSelectPool}
+              />
 
               {/* Trend Chart */}
               <TrendChart

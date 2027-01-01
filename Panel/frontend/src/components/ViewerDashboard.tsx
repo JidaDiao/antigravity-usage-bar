@@ -31,7 +31,7 @@ import { TrendChart, type StackEntityMeta } from './TrendChart';
 import { WeeklyQuotaDistribution } from './WeeklyQuotaDistribution';
 import { QuotaChargeStrip, type ChargeSource } from './QuotaCharge';
 import { AnimatedNumber } from './ui/AnimatedNumber';
-import { FairShareLegendBadge, FairShareTick } from './ui/FairShareTick';
+import { computeQuotaBarSegments, QuotaBarLegend, QuotaShareBar } from './ui/QuotaShareBar';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { PreviousCycle, SampleHint } from './ui/CycleStateTag';
 import { FamilyShareDots } from './ui/FamilyShareDots';
@@ -789,6 +789,11 @@ function WeeklyMembers({ wk, count, compact, currency }: {
   }).sort((a, b) => b.tokens - a.tokens || a.p.user_name.localeCompare(b.p.user_name, 'zh-CN'));
   const fairShare = rows.some((row) => row.share != null) ? computeFairShareReference(count) : null;
   const empty = idle || !rows.some((row) => row.tokens > 0);
+  const hasWeeklyShareBar = !empty && bucket != null && rows.some((row) => row.share != null);
+  const hasOthersInRows =
+    hasWeeklyShareBar &&
+    bucket != null &&
+    rows.some((row) => row.share != null && computeQuotaBarSegments(row.share, bucket.used_fraction).hasOthers);
   const fullTokens = exhausted ? bucket.cycle_tokens : bucket?.estimated_full_week_tokens;
   const missingUsage = bucket && quota && bucket.used_fraction > 0;
 
@@ -808,7 +813,13 @@ function WeeklyMembers({ wk, count, compact, currency }: {
             />
           )}
         </div>
-        {!empty && <FairShareLegendBadge fairShare={fairShare} />}
+        {hasWeeklyShareBar && (
+          <QuotaBarLegend
+            memberLabel="彩色 = 该成员占整周"
+            showOthers={hasOthersInRows}
+            fairShare={fairShare}
+          />
+        )}
       </div>
       {bucket && quota && !empty && (
         <div className="text-[11.5px] text-[var(--muted)] tabular-nums">
@@ -864,16 +875,27 @@ function WeeklyMembers({ wk, count, compact, currency }: {
                   )}
                 </div>
               </div>
-              <div className="relative py-[2px]">
-                <div className="relative h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
-                  {share != null && bucket && (
-                    <div className={`absolute inset-y-0 ${exhausted ? 'bg-[var(--red-soft)]' : 'bg-[var(--fg)]/10'}`}
-                      style={{ width: `${bucket.used_fraction * 100}%` }} />
-                  )}
-                  <div className="relative h-full rounded-full fill-transition" style={{ width: `${width}%`, backgroundColor: color }} />
+              {share != null && bucket ? (() => {
+                const seg = computeQuotaBarSegments(share, bucket.used_fraction);
+                return (
+                  <QuotaShareBar
+                    memberFraction={share}
+                    poolUsedFraction={bucket.used_fraction}
+                    color={color}
+                    fairShare={fairShare}
+                    exhausted={exhausted}
+                    title={`${p.user_name}${p.is_self ? '（我）' : ''}：占整周 ${formatQuotaPercent(share)}${
+                      seg.hasOthers ? ` · 同池他人 ${formatQuotaPercent(seg.others)}` : ''
+                    }${fairShare ? ` · ${fairShare.label}` : ''}`}
+                  />
+                );
+              })() : (
+                <div className="relative py-[2px]">
+                  <div className="relative h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
+                    <div className="relative h-full rounded-full fill-transition" style={{ width: `${width}%`, backgroundColor: color }} />
+                  </div>
                 </div>
-                {share != null && <FairShareTick fairShare={fairShare} />}
-              </div>
+              )}
             </div>
           );
         })}

@@ -25,7 +25,7 @@ import { isMultiFamily } from '../lib/cycle';
 import { FamilyMeter, hasQuotaTrack } from './ui/FamilyMeter';
 import { FamilyShareDots } from './ui/FamilyShareDots';
 import { useFlip } from '../lib/motion';
-import { FairShareTick } from './ui/FairShareTick';
+import { computeQuotaBarSegments, QuotaBarLegend, QuotaShareBar } from './ui/QuotaShareBar';
 import { SegmentedControl } from './ui/SegmentedControl';
 
 interface MemberLeaderboardProps {
@@ -117,7 +117,17 @@ export function MemberLeaderboard({
     const hasTick = families.length === 0 || families.some((f) => f.user_share_of_quota != null && hasQuotaTrack(f.cycle_state));
     return { pool, multi, families, fairShare: hasTick ? computeFairShareReference(pool.pool_member_count) : null };
   });
+  const hasWeeklyQuotaBar = weeklyRows.some((row) => row !== null);
   const hasFairShareBar = weeklyRows.some((row) => row?.fairShare);
+  const hasOthersSegment = weeklyRows.some((row) => {
+    if (!row) return false;
+    if (row.multi) {
+      return row.families.some(
+        (f) => hasQuotaTrack(f.cycle_state) && f.used_fraction - (f.user_share_of_quota ?? 0) > 0.0005
+      );
+    }
+    return computeQuotaBarSegments(row.pool.weekly_quota_share ?? 0, row.pool.pool_weekly_used_fraction).hasOthers;
+  });
 
   return (
     <section className="panel-card overflow-hidden anim-rise" style={{ ['--i' as string]: 3 }}>
@@ -125,8 +135,17 @@ export function MemberLeaderboard({
         <div>
           <h2 className="section-title">谁用了多少</h2>
           <p className="text-[12px] text-[var(--faint)] mt-0.5">
-            按本期 Token 排序 · 百分比为占全组本期总用量，点一行看个人明细{hasFairShareBar ? ' · 虚线为人均周额度参考' : ''}
+            按本期 Token 排序 · 百分比为占全组本期总用量，点一行看个人明细
           </p>
+          {hasWeeklyQuotaBar && (
+            <div className="mt-1.5">
+              <QuotaBarLegend
+                memberLabel="彩色 = 本人占整周"
+                showOthers={hasOthersSegment}
+                genericFairShareLabel={hasFairShareBar ? '虚线为人均周额度参考' : undefined}
+              />
+            </div>
+          )}
         </div>
         <ViewModeToggle viewMode={viewMode} userCount={users.length} poolCount={poolCount} onChange={onViewModeChange} />
       </div>
@@ -291,28 +310,23 @@ export function MemberLeaderboard({
                     ) : singleWeeklyPool !== null ? (
                       (() => {
                         const userQuotaShare = singleWeeklyPool.weekly_quota_share!;
-                        const poolUsedFrac = Math.max(0, Math.min(1, singleWeeklyPool.pool_weekly_used_fraction ?? 0));
-                        const userWidthPct =
-                          userQuotaShare > 0 ? Math.min(Math.max(userQuotaShare * 100, 0.8), 100) : 0;
+                        const seg = computeQuotaBarSegments(
+                          userQuotaShare,
+                          singleWeeklyPool.pool_weekly_used_fraction
+                        );
                         return (
-                          <div
-                            className="relative py-[2px]"
-                            title={`占整周额度 ${formatQuotaPercent(userQuotaShare)}（全池本周已用 ${formatQuotaPercent(singleWeeklyPool.pool_weekly_used_fraction)}，余 ${formatQuotaPercent(singleWeeklyPool.pool_weekly_remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}）`}
-                          >
-                            <div className="h-2 w-full rounded-full bg-[var(--segment-track)] overflow-hidden relative">
-                              {poolUsedFrac > 0 && (
-                                <div
-                                  className="absolute inset-y-0 left-0 rounded-full bg-[var(--fg)]/10 fill-transition"
-                                  style={{ width: `${poolUsedFrac * 100}%` }}
-                                />
-                              )}
-                              <div
-                                className="h-full rounded-full relative fill-transition"
-                                style={{ width: `${userWidthPct}%`, backgroundColor: colorCss }}
-                              />
-                            </div>
-                            <FairShareTick fairShare={fairShare} />
-                          </div>
+                          <QuotaShareBar
+                            memberFraction={userQuotaShare}
+                            poolUsedFraction={singleWeeklyPool.pool_weekly_used_fraction}
+                            color={colorCss}
+                            fairShare={fairShare}
+                            exhausted={singleWeeklyPool.weekly_by_family?.[0]?.cycle_state === 'exhausted'}
+                            title={`本人占整周 ${formatQuotaPercent(userQuotaShare)}${
+                              seg.hasOthers ? ` · 同池他人 ${formatQuotaPercent(seg.others)}` : ''
+                            } · 池周余 ${formatQuotaPercent(singleWeeklyPool.pool_weekly_remaining_fraction)}${
+                              fairShare ? ` · ${fairShare.label}` : ''
+                            }`}
+                          />
                         );
                       })()
                     ) : (

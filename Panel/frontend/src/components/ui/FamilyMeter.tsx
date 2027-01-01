@@ -4,6 +4,7 @@ import { formatQuotaPercent, type FairShareReference } from '../../lib/quota';
 import type { CycleState, UserPoolWeeklyFamilyItem, WeeklyQuotaBucketBreakdown } from '../../types/api';
 import { FairShareTick } from './FairShareTick';
 import { FamilyDot } from './FamilyShareDots';
+import { computeQuotaBarSegments, QuotaShareBar } from './QuotaShareBar';
 
 type Item = UserPoolWeeklyFamilyItem | (WeeklyQuotaBucketBreakdown & { cycle_state: CycleState });
 
@@ -34,9 +35,12 @@ export function FamilyMeter({ items, fairShare, color, drawer = false }: {
         const remaining = formatQuotaPercent(item.remaining_fraction, 0);
         const share = 'user_share_of_quota' in item ? item.user_share_of_quota : null;
         const label = familyLabel(item.family);
-        const details = `池已用 ${formatQuotaPercent(used)}，余 ${formatQuotaPercent(item.remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}`;
+        const seg = share != null ? computeQuotaBarSegments(idle ? 0 : share, used) : null;
+        const details = seg?.hasOthers
+          ? `同池他人 ${formatQuotaPercent(seg.others)}，池余 ${formatQuotaPercent(item.remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}`
+          : `池已用 ${formatQuotaPercent(used)}，余 ${formatQuotaPercent(item.remaining_fraction)}${fairShare ? `，${fairShare.label}` : ''}`;
         const title = !hasQuotaTrack(state) ? `${label} ${idle ? '已刷新，暂未消耗' : '按自然周'}`
-          : share == null ? `${label} ${details}` : `占 ${label} 整周 ${formatQuotaPercent(share)}（${details}）`;
+          : share == null ? `${label} ${details}` : `${label} 本人占整周 ${formatQuotaPercent(share)}（${details}）`;
         return (
           <div key={item.family} title={title} className={`grid items-center gap-2 h-5 text-[11.5px] tabular-nums ${
             drawer ? 'grid-cols-[76px_minmax(0,1fr)_112px]' : 'grid-cols-[76px_minmax(0,1fr)_52px]'
@@ -46,24 +50,27 @@ export function FamilyMeter({ items, fairShare, color, drawer = false }: {
             </span>
             {state === 'calendar_week' ? <span className="col-span-2 text-right text-[var(--muted)]">按自然周</span> : (
               <>
-                <div className="relative py-[2px]">
-                  <div className="relative h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
-                    {'segments' in item ? (
+                {'segments' in item ? (
+                  <div className="relative py-[2px]">
+                    <div className="relative h-2 rounded-full bg-[var(--segment-track)] overflow-hidden">
                       <div className="h-full flex overflow-hidden" style={{ width: `${used * 100}%`, backgroundColor: item.segments.length ? undefined : color }}>
                         {item.segments.map((s) => (
                           <span key={s.user_id ?? 'unassigned'} title={`${s.user_name} 占已用 ${formatQuotaPercent(s.share_of_used)}`}
                             style={{ width: `${s.share_of_used * 100}%`, backgroundColor: memberColorVar(s.user_color) }} />
                         ))}
                       </div>
-                    ) : (
-                      <>
-                        <div className={`absolute inset-y-0 ${exhausted ? 'bg-[var(--red-soft)]' : 'bg-[var(--fg)]/10'}`} style={{ width: `${used * 100}%` }} />
-                        <div className="relative h-full rounded-full" style={{ width: `${!idle && share ? Math.max(0.8, share * 100) : 0}%`, backgroundColor: color }} />
-                      </>
-                    )}
+                    </div>
+                    {!idle && <FairShareTick fairShare={fairShare} />}
                   </div>
-                  {!idle && <FairShareTick fairShare={fairShare} />}
-                </div>
+                ) : (
+                  <QuotaShareBar
+                    memberFraction={idle ? 0 : (share ?? 0)}
+                    poolUsedFraction={used}
+                    color={color}
+                    fairShare={idle ? null : fairShare}
+                    exhausted={exhausted}
+                  />
+                )}
                 <span className="text-right whitespace-nowrap">
                   {share == null ? (
                     <span className={item.remaining_fraction > 0.4 && !idle ? 'text-[var(--muted)]' : remainingTone(item.remaining_fraction * 100, idle)}>
